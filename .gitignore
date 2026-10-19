@@ -1,0 +1,48 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Node (UI tooling)
+node_modules/
+
+# Build and packaging output
+build/
+dist/
+*.spec.bak
+
+# Runtime data: never commit user data
+data/
+logs/
+backups/
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+portable.flag
+
+# Secrets and credentials
+.env
+.env.*
+*.key
+*.pem
+secrets/
+config.local.*
+
+# Editors and OS
+.vscode/*
+!.vscode/settings.json
+.idea/
+.cursor/
+.DS_Store
+Thumbs.db
+desktop.ini
