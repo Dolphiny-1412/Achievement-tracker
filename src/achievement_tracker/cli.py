@@ -1,0 +1,315 @@
+"""Command-line interface.
+
+Commands map one-to-one onto the core modules so each can be exercised by
+hand on real hardware (``processes`` exists purely to inspect what the OS
+reveals, which is how game rules are written and Windows behaviour checked).
+"""
+
+from __future__ import annotations
+
+import argparse
+import sqlite3
+import sys
+import threading
+from pathlib import Path
+from typing import Callable, Sequence
+
+from . import __version__
+from .db import open_database, transaction
+from .paths import default_db_path
+from .processes import ProcessProvider, ProviderError, PsutilProcessProvider
+from .registry import (
+    RegistryError,
+    add_alias,
+    add_executable,
+    add_game,
+    find_game,
+    list_games,
+    list_rules,
+)
+from .sessions import SessionTracker, playtime_seconds
+
+ProviderFactory = Callable[[], ProcessProvider]
+
+
+def format_duration(seconds: float) -> str:
+    seconds = int(round(seconds))
+    hours, rest = divmod(seconds, 3600)
+    minutes, secs = divmod(rest, 60)
+    if hours:
+        return f"{hours}h {minutes:02d}m"
+    if minutes:
+        return f"{minutes}m {secs:02d}s"
+    return f"{secs}s"
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="achievement-tracker",
+        description="Local, launcher-independent game session and achievement tracker.",
+    )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    parser.add_argument("--db", type=Path, default=None, help="database file (default: per-user data dir)")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p = sub.add_parser("add-game", help="register a game and how to recognise it")
+    p.add_argument("name")
+    p.add_argument("--process", action="append", default=[], help="process name, e.g. Game.exe (repeatable)")
+    p.add_argument("--exe", action="append", default=[], help="full executable path (repeatable)")
+    p.add_argument("--exclude-process", action="append", default=[], help="process name that must NOT count")
+    p.add_argument("--exclude-exe", action="append", default=[], help="executable path that must NOT count")
+    p.add_argument("--alias", action="append", default=[], help="alternative name (repeatable)")
+
+    p = sub.add_parser("add-rule", help="add a match rule to an existing game")
+    p.add_argument("game", help="game name or alias")
+    p.add_argument("--process")
+    p.add_argument("--exe")
+    p.add_argument("--exclude", action="store_true", help="make this an exclusion rule")
+
+    sub.add_parser("list-games", help="list registered games, rules and playtime")
+
+    p = sub.add_parser("processes", help="show running processes as the tracker sees them")
+    p.add_argument("--filter", default="", help="case-insensitive substring of name or path")
+
+    p = sub.add_parser("monitor", help="watch processes and record sessions")
+    p.add_argument("--interval", type=float, default=2.0, help="seconds between polls")
+    p.add_argument("--grace", type=float, default=10.0, help="seconds a game may be missing before its session ends")
+    p.add_argument("--once", action="store_true", help="poll once and exit")
+
+    p = sub.add_parser("sessions", help="list recent sessions")
+    p.add_argument("--game", help="only this game (name or alias)")
+    p.add_argument("--limit", type=int, default=20)
+
+    p = sub.add_parser("serve", help="open the local dashboard in a browser tab")
+    p.add_argument("--port", type=int, default=8765)
+    p.add_argument("--no-browser", action="store_true")
+    p.add_argument("--with-monitor", action="store_true", help="also run the process monitor")
+    p.add_argument("--interval", type=float, default=2.0)
+    p.add_argument("--grace", type=float, default=10.0)
+    return parser
+
+
+def main(argv: Sequence[str] | None = None, *, provider_factory: ProviderFactory | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    db_path: Path = args.db or default_db_path()
+    factory = provider_factory or PsutilProcessProvider
+    handler = _COMMANDS[args.command]
+    try:
+        return handler(args, db_path, factory)
+    except (RegistryError, ProviderError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+
+# -- command handlers ---------------------------------------------------------
+
+
+def _cmd_add_game(args, db_path: Path, _factory) -> int:
+    if not (args.process or args.exe):
+        raise RegistryError("give at least one --process or --exe so the game can be detected")
+    conn = open_database(db_path)
+    try:
+        with transaction(conn):
+            game_id = add_game(conn, args.name)
+            for name in args.process:
+                add_executable(conn, game_id, process_name=name)
+            for path in args.exe:
+                add_executable(conn, game_id, exe_path=path)
+            for name in args.exclude_process:
+                add_executable(conn, game_id, process_name=name, excluded=True)
+            for path in args.exclude_exe:
+                add_executable(conn, game_id, exe_path=path, excluded=True)
+            for alias in args.alias:
+                add_alias(conn, game_id, alias)
+    finally:
+        conn.close()
+    print(f"added game {args.name!r} (id {game_id})")
+    return 0
+
+
+def _cmd_add_rule(args, db_path: Path, _factory) -> int:
+    conn = open_database(db_path)
+    try:
+        game = find_game(conn, args.game)
+        if game is None:
+            raise RegistryError(f"no game named {args.game!r}")
+        add_executable(conn, game.id, process_name=args.process, exe_path=args.exe, excluded=args.exclude)
+    finally:
+        conn.close()
+    kind = "exclusion" if args.exclude else "match"
+    print(f"added {kind} rule to {game.name!r}")
+    return 0
+
+
+def _cmd_list_games(args, db_path: Path, _factory) -> int:
+    conn = open_database(db_path)
+    try:
+        games = list_games(conn)
+        if not games:
+            print("no games registered yet (use: achievement-tracker add-game NAME --process GAME.exe)")
+            return 0
+        for game in games:
+            print(f"[{game.id}] {game.name}  playtime {format_duration(playtime_seconds(conn, game.id))}")
+            for rule in list_rules(conn, game.id):
+                parts = []
+                if rule.process_name:
+                    parts.append(f"process={rule.process_name}")
+                if rule.exe_path:
+                    parts.append(f"exe={rule.exe_path}")
+                prefix = "  exclude " if rule.excluded else "  match   "
+                print(prefix + " ".join(parts))
+    finally:
+        conn.close()
+    return 0
+
+
+def _cmd_processes(args, _db_path: Path, factory: ProviderFactory) -> int:
+    needle = args.filter.casefold()
+    procs = factory().list_processes()
+    shown = 0
+    for proc in sorted(procs, key=lambda p: (p.name.casefold(), p.pid)):
+        haystack = f"{proc.name} {proc.exe_path or ''}".casefold()
+        if needle and needle not in haystack:
+            continue
+        print(f"{proc.pid:>7}  {proc.name:<32}  {proc.exe_path or '<exe path hidden>'}")
+        shown += 1
+    hidden = sum(1 for p in procs if p.exe_path is None)
+    print(f"-- {shown} shown, {len(procs)} total, {hidden} with hidden exe path")
+    return 0
+
+
+def _report(conn: sqlite3.Connection, tracker: SessionTracker, result) -> None:
+    names = {g.id: g.name for g in list_games(conn)}
+    for game_id, session_id in result.started:
+        print(f"started session {session_id}: {names.get(game_id, game_id)}", flush=True)
+    for game_id, session_id in result.ended:
+        print(f"ended session {session_id}: {names.get(game_id, game_id)}", flush=True)
+    if result.error:
+        print(f"warning: poll skipped: {result.error}", file=sys.stderr, flush=True)
+    for identity, games in tracker.pending.items():
+        labels = ", ".join(sorted(str(names.get(g, g)) for g in games))
+        print(f"ambiguous: pid {identity[0]} matches several games ({labels}); not started", flush=True)
+
+
+def run_monitor(
+    db_path: Path,
+    provider: ProcessProvider,
+    *,
+    interval: float,
+    grace: float,
+    stop: threading.Event,
+    once: bool = False,
+) -> None:
+    """Poll until ``stop`` is set. Owns its own connection (SQLite
+    connections must not be shared across threads)."""
+    conn = open_database(db_path)
+    try:
+        tracker = SessionTracker(conn, provider, end_grace_seconds=grace)
+        recovery = tracker.recover()
+        if recovery.error:
+            print(f"warning: recovery deferred: {recovery.error}", file=sys.stderr, flush=True)
+        else:
+            if recovery.adopted:
+                print(f"adopted running session(s): {recovery.adopted}", flush=True)
+            if recovery.interrupted:
+                print(f"closed interrupted session(s): {recovery.interrupted}", flush=True)
+        while True:
+            _report(conn, tracker, tracker.poll())
+            if once or stop.wait(interval):
+                break
+    finally:
+        conn.close()
+
+
+def _cmd_monitor(args, db_path: Path, factory: ProviderFactory) -> int:
+    if args.interval <= 0:
+        raise ValueError("--interval must be > 0")
+    provider = factory()
+    stop = threading.Event()
+    if not args.once:
+        print(f"monitoring (database: {db_path}); press Ctrl+C to stop", flush=True)
+    try:
+        run_monitor(db_path, provider, interval=args.interval, grace=args.grace, stop=stop, once=args.once)
+    except KeyboardInterrupt:
+        print("stopped")
+    return 0
+
+
+def _cmd_sessions(args, db_path: Path, _factory) -> int:
+    conn = open_database(db_path)
+    try:
+        sql = """
+            SELECT s.id, g.name, s.started_at, s.ended_at, s.last_seen_at, s.end_reason
+            FROM sessions s JOIN games g ON g.id = s.game_id
+        """
+        params: list = []
+        if args.game:
+            game = find_game(conn, args.game)
+            if game is None:
+                raise RegistryError(f"no game named {args.game!r}")
+            sql += " WHERE s.game_id = ?"
+            params.append(game.id)
+        sql += " ORDER BY s.started_at DESC, s.id DESC LIMIT ?"
+        params.append(max(1, args.limit))
+        rows = conn.execute(sql, params).fetchall()
+    finally:
+        conn.close()
+    if not rows:
+        print("no sessions recorded yet")
+        return 0
+    for r in rows:
+        status = r["end_reason"] if r["ended_at"] else "PLAYING"
+        end = r["ended_at"] or r["last_seen_at"] or "-"
+        print(f"[{r['id']}] {r['name']:<28} {r['started_at']} -> {end}  ({status})")
+    return 0
+
+
+def _cmd_serve(args, db_path: Path, factory: ProviderFactory) -> int:
+    from .server import make_server  # imported lazily: only needed here
+
+    open_database(db_path).close()  # create/migrate before anything reads it
+    server = make_server(db_path, port=args.port)
+    port = server.server_address[1]
+    url = f"http://127.0.0.1:{port}/"
+    stop = threading.Event()
+    monitor_thread = None
+    if args.with_monitor:
+        provider = factory()
+        monitor_thread = threading.Thread(
+            target=run_monitor,
+            args=(db_path, provider),
+            kwargs={"interval": args.interval, "grace": args.grace, "stop": stop},
+            name="monitor",
+            daemon=True,
+        )
+        monitor_thread.start()
+    print(f"dashboard at {url}  (database: {db_path}); press Ctrl+C to stop", flush=True)
+    if not args.no_browser:
+        import webbrowser
+
+        webbrowser.open(url)
+    try:
+        server.serve_forever(poll_interval=0.5)
+    except KeyboardInterrupt:
+        print("stopping")
+    finally:
+        stop.set()
+        server.server_close()
+        if monitor_thread is not None:
+            monitor_thread.join(timeout=5)
+    return 0
+
+
+_COMMANDS = {
+    "add-game": _cmd_add_game,
+    "add-rule": _cmd_add_rule,
+    "list-games": _cmd_list_games,
+    "processes": _cmd_processes,
+    "monitor": _cmd_monitor,
+    "sessions": _cmd_sessions,
+    "serve": _cmd_serve,
+}
+
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(main())

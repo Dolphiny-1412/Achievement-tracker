@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "achievement-tracker"
+version = "0.1.0"
+description = "Launcher-independent, portable, local-first game achievement tracker."
+readme = "README.md"
+requires-python = ">=3.12"
+license = { text = "MIT" }
+authors = [{ name = "Dolph" }]
+dependencies = []
+
+[project.optional-dependencies]
+# psutil is only needed for real process monitoring; the core and tests
+# that use the fake provider run without it.
+monitor = ["psutil>=5.9"]
+dev = ["pytest>=8", "psutil>=5.9"]
+
+[project.scripts]
+achievement-tracker = "achievement_tracker.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+achievement_tracker = ["migrations/*.sql", "ui/*"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+addopts = "-ra"

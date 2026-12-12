@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>Achievement Tracker</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header>
+    <h1>Achievement Tracker</h1>
+    <p class="muted">Local dashboard. Read-only. Data never leaves this computer.</p>
+  </header>
+
+  <main>
+    <section class="cards">
+      <div class="card">
+        <div class="label">Total playtime</div>
+        <div class="value" id="total-playtime">-</div>
+      </div>
+      <div class="card">
+        <div class="label">Games</div>
+        <div class="value" id="game-count">-</div>
+      </div>
+      <div class="card wide">
+        <div class="label">Playing now</div>
+        <ul id="playing-now" class="plain"><li class="muted">-</li></ul>
+      </div>
+    </section>
+
+    <section>
+      <h2>Last 14 days</h2>
+      <p class="muted small">Days are split in this browser's local time; the database stores UTC.</p>
+      <div id="strip" class="strip" aria-label="Playtime per day"></div>
+    </section>
+
+    <section>
+      <h2>Games</h2>
+      <table>
+        <thead><tr><th>Game</th><th>Playtime</th><th>Sessions</th><th>Last played</th><th>Status</th></tr></thead>
+        <tbody id="games"></tbody>
+      </table>
+    </section>
+
+    <section>
+      <h2>Recent sessions</h2>
+      <table>
+        <thead><tr><th>Game</th><th>Started</th><th>Ended</th><th>Duration</th><th>End reason</th></tr></thead>
+        <tbody id="sessions"></tbody>
+      </table>
+    </section>
+  </main>
+
+  <footer class="muted small" id="status">Loading...</footer>
+</body>
+</html>

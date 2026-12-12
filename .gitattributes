@@ -1,0 +1,10 @@
+# Normalise line endings in the repo so Windows checkouts (core.autocrlf)
+# and Linux checkouts produce identical files and diffs.
+* text=auto
+*.py text eol=lf
+*.sql text eol=lf
+*.md text eol=lf
+*.toml text eol=lf
+*.html text eol=lf
+*.js text eol=lf
+*.css text eol=lf

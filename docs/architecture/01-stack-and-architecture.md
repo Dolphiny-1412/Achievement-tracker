@@ -1,0 +1,96 @@
+# 01 — Stack and architecture
+
+> Status: describes the code as rebuilt on 2026-12-12 (see `docs/STATUS.md`).
+> Sections marked *planned* are design only.
+
+## Decisions (owner-approved)
+
+| Decision | Choice | Why |
+|---|---|---|
+| Core language | Python 3.12+ | Owner's strongest language; good OS/process libraries; easy to test. |
+| Storage | SQLite (WAL) in one file | Zero setup, portable (USB), transactional, one-file backup. |
+| UI | Local web UI in a browser tab | No GUI toolkit dependency; a native window wrapper can come later. |
+| Process listing | psutil behind a `ProcessProvider` protocol | Cross-platform today; swappable for stricter providers later. |
+
+## The four separate operations
+
+```mermaid
+flowchart LR
+    A["(a) Game/process detection<br/>processes.py + registry.py"] --> S["Sessions<br/>sessions.py"]
+    S --> D["(b) Achievement detection<br/>rules engine - planned"]
+    C["Connectors - planned"] --> V["(c) Verification<br/>validator - planned"]
+    V --> R["(d) Recording<br/>events.py"]
+    D --> R
+    R --> DB[("SQLite")]
+    S --> DB
+```
+
+They are separate modules on purpose: a wrong rule can be fixed and re-run over
+recorded data; a spoofed connector event fails verification without touching
+detection; recording is idempotent so re-delivery is harmless.
+
+## Modules (implemented)
+
+| Module | Responsibility |
+|---|---|
+| `timeutil.py` | UTC only, fixed-width `YYYY-MM-DDTHH:MM:SS.mmmZ` text so SQL string order = time order. |
+| `db.py` | `connect()` (foreign keys ON, WAL, busy timeout), `transaction()` (BEGIN IMMEDIATE), `migrate()` (numbered SQL files, each in one transaction with the `user_version` bump; refuses newer schemas). |
+| `migrations/` | `001_initial.sql` (games, executables, aliases, sessions, achievements, events, unlocks), `002_session_heartbeat.sql` (`sessions.last_seen_at`). |
+| `processes.py` | `ProcessInfo`, `ProcessProvider` protocol, `FakeProcessProvider`, `PsutilProcessProvider`. |
+| `registry.py` | Games, rules, aliases, and the `Matcher` (returns *all* candidate games for a process). |
+| `sessions.py` | `SessionTracker.recover()` / `poll()`, `playtime_seconds()`. |
+| `events.py` | `record_event()` with idempotency-key dedup. |
+| `cli.py` | `add-game`, `add-rule`, `list-games`, `processes`, `monitor`, `sessions`, `serve`. |
+| `server.py`, `ui/` | Read-only dashboard. |
+| `paths.py` | Default DB location (`%LOCALAPPDATA%\AchievementTracker\tracker.db`, or `$ACHIEVEMENT_TRACKER_DB`). |
+
+## Key data invariants (enforced by the schema, not just code)
+
+- At most one open session per game: partial unique index on `sessions(game_id) WHERE ended_at IS NULL`.
+- `ended_at >= started_at`; `ended_at` and `end_reason` are both set or both NULL.
+- `achievements.source` is one of `platform_import, community, emulator, game_connector, tracker_auto, tracker_manual, unknown`.
+- One unlock per achievement: `achievement_unlocks.achievement_id` is the PRIMARY KEY.
+- Unlocks always carry `verification_level` and `origin` (CHECK-constrained).
+- Event payloads must be valid JSON; idempotency keys are UNIQUE.
+
+## Session tracking rules
+
+1. A process matching exactly one game starts/continues that game's session.
+   Multi-game matches go to `tracker.pending` and start nothing.
+2. Processes are identified by `(pid, create_time)` because Windows recycles pids.
+3. A session ends only after the game is missing for `end_grace_seconds` (default 10),
+   and `ended_at` is the last time it was seen.
+4. A failed process snapshot changes nothing.
+5. At startup, open sessions are adopted if the same `(pid, create_time)` is still
+   running, otherwise closed as `interrupted` at `last_seen_at`.
+6. Playtime counts only observed time (open sessions count to their last heartbeat).
+
+## Dashboard security
+
+- Binds to `127.0.0.1` only; other bind hosts raise.
+- GET only; other methods → 405.
+- `Host` must be `127.0.0.1:<port>` or `localhost:<port>` (DNS-rebinding defence) → else 403.
+- CSP `default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'`
+  plus `nosniff`, `X-Frame-Options: DENY`, `no-referrer`, `no-store`.
+- No external fonts/scripts; UI sets text via `textContent` only.
+- Each request uses its own `PRAGMA query_only` connection.
+
+## Anti-cheat policy
+
+Anti-cheat titles (Vanguard, EAC, BattlEye) get process-list detection only.
+
+> **Open question (UNVERIFIED):** `psutil` reads `exe` via
+> `NtQuerySystemInformation` (no process handle), but `create_time` is believed
+> to use `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` with a snapshot
+> fallback. That is the same access Task Manager uses, but it *is* a handle.
+> Before VALORANT testing, confirm from psutil's C source and, if needed, add a
+> snapshot-only provider (Toolhelp32 / `NtQuerySystemInformation` only) for
+> games on an anti-cheat list.
+
+## Planned (design only)
+
+- **Rules engine** (milestone 1): declarative JSON rules, pure evaluation inside one
+  transaction, `INSERT ... ON CONFLICT DO NOTHING` into `achievement_unlocks`.
+- **Connector protocol** (milestone 2): loopback TCP + per-session random token;
+  threat model (spoofed events, local port abuse, token leakage) to be written here first.
+- **Portable mode** (milestone 3): `portable.flag` next to the app selects the base data dir.
