@@ -25,7 +25,7 @@ achievement-tracker = "achievement_tracker.cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-achievement_tracker = ["migrations/*.sql", "ui/*"]
+achievement_tracker = ["migrations/*.sql", "ui/*", "rulesets/*.json"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]

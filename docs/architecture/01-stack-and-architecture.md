@@ -17,9 +17,9 @@
 ```mermaid
 flowchart LR
     A["(a) Game/process detection<br/>processes.py + registry.py"] --> S["Sessions<br/>sessions.py"]
-    S --> D["(b) Achievement detection<br/>rules engine - planned"]
+    S --> D["(b) Achievement detection<br/>rules.py"]
     C["Connectors - planned"] --> V["(c) Verification<br/>validator - planned"]
-    V --> R["(d) Recording<br/>events.py"]
+    V --> R["(d) Recording<br/>events.py + unlocks.py"]
     D --> R
     R --> DB[("SQLite")]
     S --> DB
@@ -40,7 +40,9 @@ detection; recording is idempotent so re-delivery is harmless.
 | `registry.py` | Games, rules, aliases, and the `Matcher` (returns *all* candidate games for a process). |
 | `sessions.py` | `SessionTracker.recover()` / `poll()`, `playtime_seconds()`. |
 | `events.py` | `record_event()` with idempotency-key dedup. |
-| `cli.py` | `add-game`, `add-rule`, `list-games`, `processes`, `monitor`, `sessions`, `serve`. |
+| `rules.py`, `rulesets/default_rules.json` | Declarative Layer 1 JSON rule schema, strict validation (no `eval`/user Python), and pure `evaluate_rules()`. |
+| `unlocks.py` | Transactional recording (`evaluate_database()`, `record_rule_matches()`, `list_unlocks()`) with provenance (`tracker_auto` / `rule_derived` / `rules_engine`). |
+| `cli.py` | `add-game`, `add-rule`, `list-games`, `processes`, `monitor`, `sessions`, `evaluate`, `achievements`, `serve`. |
 | `server.py`, `ui/` | Read-only dashboard. |
 | `paths.py` | Default DB location (`%LOCALAPPDATA%\AchievementTracker\tracker.db`, or `$ACHIEVEMENT_TRACKER_DB`). |
 
@@ -89,8 +91,8 @@ Anti-cheat titles (Vanguard, EAC, BattlEye) get process-list detection only.
 
 ## Planned (design only)
 
-- **Rules engine** (milestone 1): declarative JSON rules, pure evaluation inside one
-  transaction, `INSERT ... ON CONFLICT DO NOTHING` into `achievement_unlocks`.
+- **Game auto-discovery (optional milestone 1.5):** offline Steam/Epic/folder scanner
+  and install-folder matching with title waterfall (prototyped on Windows).
 - **Connector protocol** (milestone 2): loopback TCP + per-session random token;
   threat model (spoofed events, local port abuse, token leakage) to be written here first.
 - **Portable mode** (milestone 3): `portable.flag` next to the app selects the base data dir.

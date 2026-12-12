@@ -1,0 +1,213 @@
+"""Recording and querying rule-derived achievement unlocks (operation (d)).
+
+Kept separate from :mod:`rules` (operation (b): pure achievement detection):
+
+* :func:`evaluate_database` opens one transaction, reads session facts,
+  calls the pure :func:`rules.evaluate_rules`, and records any new unlocks.
+* Every rule-derived achievement keeps ``source = 'tracker_auto'`` and every
+  unlock keeps ``verification_level = 'rule_derived'`` and
+  ``origin = 'rules_engine'``.
+* Idempotency is enforced by the database itself: ``achievement_unlocks`` has
+  ``achievement_id`` as its primary key (``ON CONFLICT DO NOTHING``), and
+  ``achievement_events`` deduplicates on ``idempotency_key``. Evaluating
+  twice is always harmless.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+from dataclasses import dataclass
+from typing import Sequence
+
+from .db import transaction
+from .events import record_event
+from .rules import Rule, RuleMatch, SessionFact, evaluate_rules, load_default_rules
+from .timeutil import Clock, from_iso, to_iso, utc_now
+
+RULE_SOURCE = "tracker_auto"
+RULE_VERIFICATION_LEVEL = "rule_derived"
+RULE_ORIGIN = "rules_engine"
+
+
+@dataclass(frozen=True)
+class UnlockRecord:
+    achievement_id: int
+    game_id: int | None
+    game_name: str | None
+    key: str
+    title: str
+    description: str | None
+    source: str
+    verification_level: str
+    origin: str
+    unlocked_at: str
+    recorded_at: str
+    event_id: int | None
+
+
+def load_session_facts(conn: sqlite3.Connection) -> list[SessionFact]:
+    """Read sessions as immutable facts using observed stop time only."""
+    rows = conn.execute(
+        """
+        SELECT id, game_id, started_at, coalesce(ended_at, last_seen_at, started_at) AS stop_at,
+               end_reason
+        FROM sessions
+        ORDER BY started_at, id
+        """
+    ).fetchall()
+    return [
+        SessionFact(
+            session_id=int(r["id"]),
+            game_id=int(r["game_id"]),
+            started_at=from_iso(r["started_at"]),
+            stop_at=from_iso(r["stop_at"]),
+            end_reason=r["end_reason"],
+        )
+        for r in rows
+    ]
+
+
+def _ensure_rule_achievement(
+    conn: sqlite3.Connection, rule: Rule, game_id: int | None, now_iso: str
+) -> int:
+    """Insert the ``tracker_auto`` achievement definition if missing, returning its id."""
+    row = conn.execute(
+        """
+        SELECT id FROM achievements
+        WHERE ifnull(game_id, 0) = ifnull(?, 0) AND source = ? AND key = ?
+        """,
+        (game_id, RULE_SOURCE, rule.key),
+    ).fetchone()
+    if row is not None:
+        return int(row["id"])
+    cur = conn.execute(
+        """
+        INSERT INTO achievements (game_id, key, title, description, source, created_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        (game_id, rule.key, rule.title, rule.description, RULE_SOURCE, now_iso),
+    )
+    return int(cur.lastrowid)
+
+
+def record_rule_matches(
+    conn: sqlite3.Connection,
+    matches: Sequence[RuleMatch],
+    *,
+    clock: Clock = utc_now,
+) -> list[UnlockRecord]:
+    """Record satisfied rule matches transactionally; return newly unlocked rows."""
+    if not matches:
+        return []
+    now = clock()
+    now_iso = to_iso(now)
+    newly_unlocked_ids: list[int] = []
+
+    with transaction(conn):
+        for match in matches:
+            achievement_id = _ensure_rule_achievement(conn, match.rule, match.game_id, now_iso)
+            scope_tag = f"game:{match.game_id}" if match.game_id is not None else "global"
+            event_id, _ = record_event(
+                conn,
+                idempotency_key=f"rule:{scope_tag}:{match.rule.key}",
+                event_type="rule_unlocked",
+                source=RULE_ORIGIN,
+                game_id=match.game_id,
+                payload=match.evidence,
+                occurred_at=match.unlocked_at,
+                clock=clock,
+            )
+            cur = conn.execute(
+                """
+                INSERT INTO achievement_unlocks
+                    (achievement_id, unlocked_at, verification_level, origin, event_id, recorded_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT (achievement_id) DO NOTHING
+                """,
+                (
+                    achievement_id,
+                    to_iso(match.unlocked_at),
+                    RULE_VERIFICATION_LEVEL,
+                    RULE_ORIGIN,
+                    event_id,
+                    now_iso,
+                ),
+            )
+            if cur.rowcount == 1:
+                newly_unlocked_ids.append(achievement_id)
+
+    if not newly_unlocked_ids:
+        return []
+    return _fetch_unlocks_by_ids(conn, newly_unlocked_ids)
+
+
+def evaluate_database(
+    conn: sqlite3.Connection,
+    rules: Sequence[Rule] | None = None,
+    *,
+    clock: Clock = utc_now,
+) -> list[UnlockRecord]:
+    """Evaluate declarative rules against the database inside one transaction.
+
+    Returns only the achievements that unlocked on this run; calling twice in
+    a row is harmless and returns an empty list the second time.
+    """
+    active_rules = list(rules) if rules is not None else load_default_rules()
+    with transaction(conn):
+        facts = load_session_facts(conn)
+        game_ids = [int(r[0]) for r in conn.execute("SELECT id FROM games")]
+        matches = evaluate_rules(active_rules, facts, game_ids=game_ids)
+        return record_rule_matches(conn, matches, clock=clock)
+
+
+def _fetch_unlocks_by_ids(conn: sqlite3.Connection, ids: Sequence[int]) -> list[UnlockRecord]:
+    placeholders = ",".join("?" for _ in ids)
+    rows = conn.execute(
+        f"""
+        SELECT a.id AS achievement_id, a.game_id, g.name AS game_name, a.key, a.title,
+               a.description, a.source, u.verification_level, u.origin,
+               u.unlocked_at, u.recorded_at, u.event_id
+        FROM achievement_unlocks u
+        JOIN achievements a ON a.id = u.achievement_id
+        LEFT JOIN games g ON g.id = a.game_id
+        WHERE a.id IN ({placeholders})
+        ORDER BY u.unlocked_at, a.id
+        """,
+        tuple(ids),
+    ).fetchall()
+    return [_row_to_record(r) for r in rows]
+
+
+def list_unlocks(conn: sqlite3.Connection, *, game_id: int | None = None) -> list[UnlockRecord]:
+    """List recorded achievement unlocks (optionally filtered to one game)."""
+    sql = """
+        SELECT a.id AS achievement_id, a.game_id, g.name AS game_name, a.key, a.title,
+               a.description, a.source, u.verification_level, u.origin,
+               u.unlocked_at, u.recorded_at, u.event_id
+        FROM achievement_unlocks u
+        JOIN achievements a ON a.id = u.achievement_id
+        LEFT JOIN games g ON g.id = a.game_id
+    """
+    params: tuple = ()
+    if game_id is not None:
+        sql += " WHERE a.game_id = ?"
+        params = (game_id,)
+    sql += " ORDER BY u.unlocked_at DESC, a.id DESC"
+    return [_row_to_record(r) for r in conn.execute(sql, params)]
+
+
+def _row_to_record(row: sqlite3.Row) -> UnlockRecord:
+    return UnlockRecord(
+        achievement_id=int(row["achievement_id"]),
+        game_id=int(row["game_id"]) if row["game_id"] is not None else None,
+        game_name=row["game_name"],
+        key=row["key"],
+        title=row["title"],
+        description=row["description"],
+        source=row["source"],
+        verification_level=row["verification_level"],
+        origin=row["origin"],
+        unlocked_at=row["unlocked_at"],
+        recorded_at=row["recorded_at"],
+        event_id=int(row["event_id"]) if row["event_id"] is not None else None,
+    )

@@ -10,8 +10,8 @@ Last updated: 2026-12-12
 
 ## Summary
 
-- **Current phase:** Step 0 — Windows verification **COMPLETE (all items VERIFIED)**.
-- **Next milestone:** Milestone 1 — Rules engine (Layer 1).
+- **Current phase:** Milestone 1 (Layer 1 Rules Engine) — **COMPLETE (121 tests passing)**.
+- **Next milestone:** Either **Milestone 1.5 (Game Auto-Discovery + install-folder matching)** or **Milestone 2 (Connector Protocol & Test Game)**.
 
 ## Completed
 
@@ -19,10 +19,12 @@ Last updated: 2026-12-12
   - `timeutil.py`: fixed-width UTC ISO timestamps (`YYYY-MM-DDTHH:MM:SS.mmmZ`), naive-datetime rejection.
   - `db.py` + `migrations/001_initial.sql`, `002_session_heartbeat.sql`: SQLite connection (`foreign_keys=ON`, `WAL`, `busy_timeout`), explicit `BEGIN IMMEDIATE` transactions, transactional migrations with `PRAGMA user_version`, refusal of newer schemas, schema-level invariants (one active session per game, `ended_at >= started_at`, one unlock per achievement, constrained provenance columns).
   - `events.py`: `record_event()` with `idempotency_key` deduplication (first delivery wins).
+  - `rules.py` + `rulesets/default_rules.json`: Milestone 1 declarative JSON rule definitions (`first_launch`, `total_playtime_seconds`, `session_count`, `daily_streak`; `per_game` and `global` scopes), strict validation (no `eval`, no user Python), and pure `evaluate_rules()`.
+  - `unlocks.py`: transactional `evaluate_database()`, `record_rule_matches()`, and `list_unlocks()` recording `source='tracker_auto'`, `verification_level='rule_derived'`, `origin='rules_engine'` with primary-key and idempotency-key deduplication.
   - `processes.py`: `ProcessInfo`, `ProcessProvider` protocol, `FakeProcessProvider`, `PsutilProcessProvider` (read-only process list).
   - `registry.py`: games, aliases, executable rules (`process_name`, `exe_path`, `excluded`), case/slash-insensitive `Matcher` (exclusion wins; returns all candidate game IDs).
   - `sessions.py`: `SessionTracker.recover()` / `poll()`, `(pid, create_time)` process identity, heartbeat (`last_seen_at`), `end_grace_seconds` (default 10s), `pending` for ambiguous multi-game matches, no-op on provider failure, `playtime_seconds()`.
-  - `paths.py` + `cli.py`: `add-game`, `add-rule`, `list-games`, `processes`, `monitor`, `sessions`, `serve [--with-monitor] [--port] [--no-browser]`.
+  - `paths.py` + `cli.py`: `add-game`, `add-rule`, `list-games`, `processes`, `monitor`, `sessions`, `evaluate`, `achievements`, `serve [--with-monitor] [--port] [--no-browser]`.
   - `server.py` + `ui/`: read-only loopback dashboard (GET-only, `Host`-header allowlist, strict CSP, `PRAGMA query_only`, no external assets, `textContent`-only DOM rendering).
 - **Documentation:** `docs/architecture/01-stack-and-architecture.md`, `docs/research/01-feasibility-matrix.md`.
 
@@ -44,6 +46,14 @@ Environment: Windows (win32), Python 3.13.5 (`C:\Users\youss\AppData\Local\Progr
 - **UNVERIFIED (anti-cheat check):** Confirm from `psutil`'s Windows C implementation whether `create_time` opens a `PROCESS_QUERY_LIMITED_INFORMATION` handle, and if so whether a snapshot-only provider is required before testing VALORANT.
 - Typing bare `python` on this machine hits the Microsoft Store app-execution alias stub; use `.venv\Scripts\python.exe` (or `.venv\Scripts\achievement-tracker.exe`) instead.
 
+## Milestone 1: Rules Engine (Layer 1) Results
+
+| Check | Status | Details |
+|---|---|---|
+| Full automated test suite (`pytest`) | **VERIFIED** | `121 passed in 8.78s` (86 existing + 35 new tests in `tests/test_rules.py` covering JSON validation errors, pure evaluation for all 4 condition types, exact threshold crossing timestamps, UTC midnight streaks, idempotency, non-collision with `platform_import`, thresholds crossed during interrupted/adopted recovered sessions, and CLI integration). |
+| Running `achievement-tracker evaluate` / `achievements` against owner's live DB (`%LOCALAPPDATA%\AchievementTracker\tracker.db`) | **NOT RUN** | Ready for owner to run in `cmd` (expected to unlock `First Launch` for Zenless Zone Zero and `Press Start` globally). |
+
 ## Next Actions
 
-1. Begin **Milestone 1: Rules engine (Layer 1)** — declarative JSON rules (playtime thresholds, session counts, streaks, first launch), pure evaluation function inside a DB transaction, strict provenance (`source='tracker_auto'`, `verification_level='rule_derived'`, `origin='rules_engine'`), and comprehensive tests.
+1. Owner runs `achievement-tracker evaluate` and `achievement-tracker achievements` against their real DB to verify live unlocks on the recorded ZZZ session.
+2. Decide next step: **Milestone 1.5 (Game Auto-Discovery `scan` + install-folder matching)** or **Milestone 2 (Connector Protocol & Test Game)**.

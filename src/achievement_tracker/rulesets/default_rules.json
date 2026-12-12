@@ -1,0 +1,83 @@
+{
+  "schema_version": 1,
+  "rules": [
+    {
+      "key": "first_launch",
+      "title": "First Launch",
+      "description": "Start playing a game for the first time.",
+      "scope": "per_game",
+      "condition": {
+        "type": "first_launch"
+      }
+    },
+    {
+      "key": "playtime_1h",
+      "title": "Getting Started",
+      "description": "Play a game for at least 1 hour total.",
+      "scope": "per_game",
+      "condition": {
+        "type": "total_playtime_seconds",
+        "min_seconds": 3600
+      }
+    },
+    {
+      "key": "playtime_10h",
+      "title": "Dedicated",
+      "description": "Play a game for at least 10 hours total.",
+      "scope": "per_game",
+      "condition": {
+        "type": "total_playtime_seconds",
+        "min_seconds": 36000
+      }
+    },
+    {
+      "key": "sessions_5",
+      "title": "Coming Back",
+      "description": "Record at least 5 play sessions for a game.",
+      "scope": "per_game",
+      "condition": {
+        "type": "session_count",
+        "min_sessions": 5
+      }
+    },
+    {
+      "key": "streak_3d",
+      "title": "Three-Day Streak",
+      "description": "Play a game on 3 consecutive UTC days.",
+      "scope": "per_game",
+      "condition": {
+        "type": "daily_streak",
+        "min_days": 3
+      }
+    },
+    {
+      "key": "streak_7d",
+      "title": "Week-Long Streak",
+      "description": "Play a game on 7 consecutive UTC days.",
+      "scope": "per_game",
+      "condition": {
+        "type": "daily_streak",
+        "min_days": 7
+      }
+    },
+    {
+      "key": "global_first_session",
+      "title": "Press Start",
+      "description": "Record your very first play session across any game.",
+      "scope": "global",
+      "condition": {
+        "type": "first_launch"
+      }
+    },
+    {
+      "key": "global_playtime_10h",
+      "title": "Ten Hours Logged",
+      "description": "Log 10 hours of total playtime across all games.",
+      "scope": "global",
+      "condition": {
+        "type": "total_playtime_seconds",
+        "min_seconds": 36000
+      }
+    }
+  ]
+}

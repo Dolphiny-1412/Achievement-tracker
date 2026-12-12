@@ -27,7 +27,9 @@ from .registry import (
     list_games,
     list_rules,
 )
+from .rules import Rule, RuleValidationError, load_default_rules, load_rules_file
 from .sessions import SessionTracker, playtime_seconds
+from .unlocks import UnlockRecord, evaluate_database, list_unlocks
 
 ProviderFactory = Callable[[], ProcessProvider]
 
@@ -75,10 +77,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--interval", type=float, default=2.0, help="seconds between polls")
     p.add_argument("--grace", type=float, default=10.0, help="seconds a game may be missing before its session ends")
     p.add_argument("--once", action="store_true", help="poll once and exit")
+    p.add_argument("--rules", type=Path, default=None, help="custom JSON rules file (default: built-in rules)")
 
     p = sub.add_parser("sessions", help="list recent sessions")
     p.add_argument("--game", help="only this game (name or alias)")
     p.add_argument("--limit", type=int, default=20)
+
+    p = sub.add_parser("evaluate", help="evaluate Layer 1 achievement rules against recorded sessions")
+    p.add_argument("--rules", type=Path, default=None, help="custom JSON rules file (default: built-in rules)")
+
+    p = sub.add_parser("achievements", help="list unlocked achievements with provenance")
+    p.add_argument("--game", help="only this game (name or alias)")
 
     p = sub.add_parser("serve", help="open the local dashboard in a browser tab")
     p.add_argument("--port", type=int, default=8765)
@@ -86,6 +95,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--with-monitor", action="store_true", help="also run the process monitor")
     p.add_argument("--interval", type=float, default=2.0)
     p.add_argument("--grace", type=float, default=10.0)
+    p.add_argument("--rules", type=Path, default=None, help="custom JSON rules file (default: built-in rules)")
     return parser
 
 
@@ -96,7 +106,7 @@ def main(argv: Sequence[str] | None = None, *, provider_factory: ProviderFactory
     handler = _COMMANDS[args.command]
     try:
         return handler(args, db_path, factory)
-    except (RegistryError, ProviderError, ValueError) as exc:
+    except (RegistryError, ProviderError, RuleValidationError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
@@ -191,6 +201,19 @@ def _report(conn: sqlite3.Connection, tracker: SessionTracker, result) -> None:
         print(f"ambiguous: pid {identity[0]} matches several games ({labels}); not started", flush=True)
 
 
+def _load_rules_arg(path: Path | None) -> list[Rule]:
+    return load_rules_file(path) if path is not None else load_default_rules()
+
+
+def _format_unlock(u: UnlockRecord) -> str:
+    scope = u.game_name or "Global"
+    return (
+        f"[{scope}] {u.title} ({u.key})  "
+        f"unlocked={u.unlocked_at}  source={u.source}  "
+        f"verification={u.verification_level}  origin={u.origin}"
+    )
+
+
 def run_monitor(
     db_path: Path,
     provider: ProcessProvider,
@@ -199,9 +222,11 @@ def run_monitor(
     grace: float,
     stop: threading.Event,
     once: bool = False,
+    rules: Sequence[Rule] | None = None,
 ) -> None:
     """Poll until ``stop`` is set. Owns its own connection (SQLite
     connections must not be shared across threads)."""
+    active_rules = list(rules) if rules is not None else load_default_rules()
     conn = open_database(db_path)
     try:
         tracker = SessionTracker(conn, provider, end_grace_seconds=grace)
@@ -213,8 +238,16 @@ def run_monitor(
                 print(f"adopted running session(s): {recovery.adopted}", flush=True)
             if recovery.interrupted:
                 print(f"closed interrupted session(s): {recovery.interrupted}", flush=True)
+            for unlock in evaluate_database(conn, active_rules):
+                print(f"unlocked: {_format_unlock(unlock)}", flush=True)
         while True:
-            _report(conn, tracker, tracker.poll())
+            poll_result = tracker.poll()
+            _report(conn, tracker, poll_result)
+            if not poll_result.error and (
+                poll_result.started or poll_result.ended or tracker.active_sessions
+            ):
+                for unlock in evaluate_database(conn, active_rules):
+                    print(f"unlocked: {_format_unlock(unlock)}", flush=True)
             if once or stop.wait(interval):
                 break
     finally:
@@ -224,12 +257,21 @@ def run_monitor(
 def _cmd_monitor(args, db_path: Path, factory: ProviderFactory) -> int:
     if args.interval <= 0:
         raise ValueError("--interval must be > 0")
+    rules = _load_rules_arg(args.rules)
     provider = factory()
     stop = threading.Event()
     if not args.once:
         print(f"monitoring (database: {db_path}); press Ctrl+C to stop", flush=True)
     try:
-        run_monitor(db_path, provider, interval=args.interval, grace=args.grace, stop=stop, once=args.once)
+        run_monitor(
+            db_path,
+            provider,
+            interval=args.interval,
+            grace=args.grace,
+            stop=stop,
+            once=args.once,
+            rules=rules,
+        )
     except KeyboardInterrupt:
         print("stopped")
     return 0
@@ -264,9 +306,45 @@ def _cmd_sessions(args, db_path: Path, _factory) -> int:
     return 0
 
 
+def _cmd_evaluate(args, db_path: Path, _factory) -> int:
+    rules = _load_rules_arg(args.rules)
+    conn = open_database(db_path)
+    try:
+        unlocked = evaluate_database(conn, rules)
+    finally:
+        conn.close()
+    if not unlocked:
+        print("no new achievements unlocked")
+        return 0
+    for u in unlocked:
+        print(f"unlocked: {_format_unlock(u)}")
+    return 0
+
+
+def _cmd_achievements(args, db_path: Path, _factory) -> int:
+    conn = open_database(db_path)
+    try:
+        game_id = None
+        if args.game:
+            game = find_game(conn, args.game)
+            if game is None:
+                raise RegistryError(f"no game named {args.game!r}")
+            game_id = game.id
+        unlocks = list_unlocks(conn, game_id=game_id)
+    finally:
+        conn.close()
+    if not unlocks:
+        print("no achievements unlocked yet")
+        return 0
+    for u in unlocks:
+        print(_format_unlock(u))
+    return 0
+
+
 def _cmd_serve(args, db_path: Path, factory: ProviderFactory) -> int:
     from .server import make_server  # imported lazily: only needed here
 
+    rules = _load_rules_arg(args.rules) if args.with_monitor else None
     open_database(db_path).close()  # create/migrate before anything reads it
     server = make_server(db_path, port=args.port)
     port = server.server_address[1]
@@ -278,7 +356,7 @@ def _cmd_serve(args, db_path: Path, factory: ProviderFactory) -> int:
         monitor_thread = threading.Thread(
             target=run_monitor,
             args=(db_path, provider),
-            kwargs={"interval": args.interval, "grace": args.grace, "stop": stop},
+            kwargs={"interval": args.interval, "grace": args.grace, "stop": stop, "rules": rules},
             name="monitor",
             daemon=True,
         )
@@ -307,6 +385,8 @@ _COMMANDS = {
     "processes": _cmd_processes,
     "monitor": _cmd_monitor,
     "sessions": _cmd_sessions,
+    "evaluate": _cmd_evaluate,
+    "achievements": _cmd_achievements,
     "serve": _cmd_serve,
 }
 
