@@ -10,8 +10,8 @@ Last updated: 2026-12-12
 
 ## Summary
 
-- **Current phase:** Step 0 — Windows verification (automated checks complete; real-game checks remaining).
-- **Next milestone (blocked on real-game Step 0 check):** Milestone 1 — Rules engine (Layer 1).
+- **Current phase:** Step 0 — Windows verification **COMPLETE (all items VERIFIED)**.
+- **Next milestone:** Milestone 1 — Rules engine (Layer 1).
 
 ## Completed
 
@@ -34,7 +34,7 @@ Environment: Windows (win32), Python 3.13.5 (`C:\Users\youss\AppData\Local\Progr
 |---|---|---|
 | 1. `.venv` + `pip install -e ".[dev]"` + `pytest` | **VERIFIED** | `86 passed in 5.88s` (full suite) and `4 passed in 1.64s` (`tests/test_psutil_provider.py` outside sandbox). Caught and fixed a genuine Windows venv quirk in `test_psutil_provider.py`: on Windows, `.venv\Scripts\python.exe` is a redirector stub that spawns `sys._base_executable`, so `psutil` reports the base interpreter path rather than `sys.executable`. |
 | 2a. `serve --with-monitor` end-to-end with stand-in process (`cmd.exe`) | **VERIFIED** | Registered `cmd.exe`, ran `achievement-tracker serve --with-monitor --no-browser --port 8799 --interval 1 --grace 4`. Confirmed `/` → 200, `playing_now: true` while running (`playtime_seconds: 3.069`), still open 2s after exit (inside 4s grace), closed as `process_exit` after grace with `ended_at` equal to `last_seen_at` (`17:48:42.371Z`), `POST` → 405, foreign `Host` → 403. |
-| 2b. `serve --with-monitor` with a real game (Zenless Zone Zero) | **PARTIALLY VERIFIED** | Registered `ZenlessZoneZero.exe` and ran `achievement-tracker serve --with-monitor` in a normal `cmd` shell. Confirmed live detection (`started session 1: Zenless Zone Zero`) and 38s of heartbeats (`18:34:18.436Z -> 18:34:56.810Z`). Server was stopped via `Ctrl+C` before the 10s post-exit grace window completed, so session 1 remained open (`PLAYING`); clean `process_exit` end + browser "Playing now" clear on a real game is still **NOT RUN**. |
+| 2b. `serve --with-monitor` with a real game (Zenless Zone Zero) | **VERIFIED** | Registered `ZenlessZoneZero.exe` and ran `achievement-tracker serve --with-monitor` in a normal `cmd` shell. Verified full lifecycle in browser (`http://127.0.0.1:8765/`): live session start (`18:34:18Z` / `8:34:18 PM` local), session adoption across a `serve` restart (`recover()` adopted the running session instead of splitting it), "Playing now" indicator while playing, and clean shutdown after closing ZZZ ("Playing now" cleared to `Nothing detected`, session recorded as `process_exit` ending at `8:43:42 PM`, total playtime stayed accurately at `9m 24s`, 14-day bar updated for today). |
 | 3. `psutil` `exe_path` visibility on Windows (real game + protected processes) | **VERIFIED** | In normal Windows execution (`380` total processes while ZZZ + HoYoPlay + Vanguard `vgtray.exe` were running): `psutil` returned full `exe_path` for `ZenlessZoneZero.exe` (`F:\HoYoPlay\games\ZenlessZoneZero Game\ZenlessZoneZero.exe`), `HYP.exe`, `HYPHelper.exe`, `vgtray.exe`, `svchost.exe`, `lsass.exe`, `explorer.exe`. Only `2`–`3` kernel/system processes (such as `System`, PID 4) had hidden `exe_path`, and `Registry` returned a non-drive name. Active Vanguard/VALORANT game process remains **NOT RUN** (test last). |
 | 4. Zenless Zone Zero vs HoYoPlay launcher process separation | **VERIFIED** | Completely distinct. HoYoPlay runs `HYP.exe` + `HYPHelper.exe` (`D:\New folder\HoYoPlay\1.20.1.392\`). ZZZ runs `ZenlessZoneZero.exe` (`F:\HoYoPlay\games\ZenlessZoneZero Game\ZenlessZoneZero.exe`) alongside `UnityCrashHandler64.exe` and `ZFGameBrowser.exe`. Matching on `process_name="ZenlessZoneZero.exe"` does **not** match HoYoPlay or helper processes, so **no exclusion rule is needed** for process-name matching. (Note: if folder-based matching is added later, `UnityCrashHandler64.exe` and `ZFGameBrowser.exe` should be excluded.) |
 
@@ -46,5 +46,4 @@ Environment: Windows (win32), Python 3.13.5 (`C:\Users\youss\AppData\Local\Progr
 
 ## Next Actions
 
-1. Finish Step 0 item 2b: leave `achievement-tracker serve --with-monitor` running while closing Zenless Zone Zero (or Lethal Company), confirm "Playing now" clears and `ended session ...` prints ~10s later, and record it here as VERIFIED.
-2. Once Step 0 is signed off, begin **Milestone 1: Rules engine (Layer 1)**.
+1. Begin **Milestone 1: Rules engine (Layer 1)** — declarative JSON rules (playtime thresholds, session counts, streaks, first launch), pure evaluation function inside a DB transaction, strict provenance (`source='tracker_auto'`, `verification_level='rule_derived'`, `origin='rules_engine'`), and comprehensive tests.
