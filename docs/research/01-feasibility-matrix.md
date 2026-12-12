@@ -22,7 +22,7 @@
 | Game | Detection plan | Achievement plan | Notes / confidence |
 |---|---|---|---|
 | Lethal Company | Process name (check Task Manager → Details; expected `Lethal Company.exe`, UNVERIFIED) | Layer 1 now; Layer 2 BepInEx mod later via connector protocol | Unity + BepInEx is common for it: MEDIUM |
-| Zenless Zone Zero | Game process, with the HoYoPlay launcher excluded if names overlap | Layer 1 only (server-side progress) | Launcher/game process names UNVERIFIED; the game uses HoYoverse's own anti-cheat (MEDIUM) → treat as process-list only |
+| Zenless Zone Zero | `process_name="ZenlessZoneZero.exe"` (VERIFIED); no exclusion rule needed for HoYoPlay (`HYP.exe` / `HYPHelper.exe`) | Layer 1 only (server-side progress) | VERIFIED on Windows: `psutil` sees full `exe_path` (`F:\HoYoPlay\games\ZenlessZoneZero Game\ZenlessZoneZero.exe`); sidecar processes are `UnityCrashHandler64.exe` and `ZFGameBrowser.exe` (exclude if folder matching is ever added). Treat as process-list only. |
 | Elden Ring Nightreign | Process name | Layer 1; optional Steam import | Uses Easy Anti-Cheat (MEDIUM) → process-list only |
 | VALORANT | Process name only | Layer 1 only | Riot Vanguard (kernel anti-cheat). `vgtray.exe` VERIFIED running on the owner's laptop. Test last. |
 
