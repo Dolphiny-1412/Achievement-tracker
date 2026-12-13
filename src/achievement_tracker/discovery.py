@@ -585,48 +585,172 @@ def scan_steam(steam_root: Path | None = None, *, pe_reader=read_pe_version_stri
     return result
 
 
-def scan_epic(
-    manifests_dir: Path | None = None, *, pe_reader=read_pe_version_strings
-) -> ScanResult:
-    target = manifests_dir or Path(r"C:\ProgramData\Epic\EpicGamesLauncher\Data\Manifests")
-    result = ScanResult()
-    if not target.is_dir():
-        return result
-    for item in sorted(target.glob("*.item")):
-        try:
-            data = json.loads(item.read_text(encoding="utf-8", errors="replace"))
-        except (OSError, json.JSONDecodeError):
+def find_epic_v2_dir() -> Path | None:
+    """Locate the Epic Games Launcher v2 (``com.epicgames.eglv2``) data directory."""
+    if sys.platform == "win32":
+        import winreg
+
+        for hive, subkey in (
+            (winreg.HKEY_CURRENT_USER, r"SOFTWARE\Epic Games\EpicGamesLauncher"),
+            (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Epic Games\EpicGamesLauncher"),
+        ):
+            try:
+                with winreg.OpenKey(hive, subkey) as key:
+                    p = Path(str(winreg.QueryValueEx(key, "AppDataPath")[0]))
+                    if p.is_dir() and (p / "installations.jsonl").is_file():
+                        return p
+            except OSError:
+                continue
+    local_app = os.environ.get("LOCALAPPDATA")
+    if local_app:
+        fallback = Path(local_app) / "com.epicgames.eglv2"
+        if (fallback / "installations.jsonl").is_file():
+            return fallback
+    return None
+
+
+def _load_epic_v2_catalog_titles(eglv2_dir: Path) -> dict[str, str]:
+    """Read ``itemId -> official title`` from Epic v2's local ``catalog-cache.json``."""
+    cache_file = eglv2_dir / "cache" / "prod" / "catalog-cache.json"
+    if not cache_file.is_file():
+        return {}
+    try:
+        data = json.loads(cache_file.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    items = data.get("items") if isinstance(data, dict) else None
+    if not isinstance(items, dict):
+        return {}
+    titles: dict[str, str] = {}
+    for item_id, entry in items.items():
+        if not isinstance(entry, dict):
             continue
-        name = data.get("DisplayName")
-        loc = data.get("InstallLocation")
-        launch = data.get("LaunchExecutable")
-        if not name or not loc:
-            continue
-        game_dir = Path(loc)
-        if not game_dir.is_dir():
-            result.skipped.append(SkippedEntry(str(name), game_dir, "install folder missing"))
-            continue
-        exes, _ = find_exes(game_dir)
-        primary: Path | None = (game_dir / launch) if launch else None
-        if primary is not None and not primary.is_file():
-            primary = exes[0] if exes else None
-        elif primary is None and exes:
-            primary = exes[0]
-        title, src = resolve_title(primary, manifest_title=str(name), pe_reader=pe_reader)
-        cand = [primary] if primary else []
-        for e in exes:
-            if e not in cand:
-                cand.append(e)
-        result.games.append(
-            DiscoveredGame(
-                title=title,
-                title_source=src,
-                launcher="Epic",
-                install_dir=game_dir,
-                primary_exe=primary,
-                candidate_exes=tuple(cand[:6]),
-            )
+        inner = entry.get("item") if isinstance(entry.get("item"), dict) else entry
+        title = inner.get("title")
+        if isinstance(title, str) and title.strip():
+            titles[str(item_id)] = title.strip()
+    return titles
+
+
+def _append_epic_entry(
+    result: ScanResult,
+    seen_dirs: set[str],
+    *,
+    name: str,
+    game_dir: Path,
+    launch: str | None,
+    pe_reader,
+) -> None:
+    norm_dir = normalize_path(str(game_dir))
+    if norm_dir in seen_dirs:
+        return
+    if not game_dir.is_dir():
+        result.skipped.append(SkippedEntry(name, game_dir, "install folder missing"))
+        return
+    seen_dirs.add(norm_dir)
+    exes, _ = find_exes(game_dir)
+    primary: Path | None = (game_dir / launch) if launch else None
+    if primary is not None and not primary.is_file():
+        primary = exes[0] if exes else None
+    elif primary is None and exes:
+        primary = exes[0]
+    title, src = resolve_title(primary, manifest_title=name, pe_reader=pe_reader)
+    cand = [primary] if primary else []
+    for e in exes:
+        if e not in cand:
+            cand.append(e)
+    result.games.append(
+        DiscoveredGame(
+            title=title,
+            title_source=src,
+            launcher="Epic",
+            install_dir=game_dir,
+            primary_exe=primary,
+            candidate_exes=tuple(cand[:6]),
         )
+    )
+
+
+def scan_epic(
+    manifests_dir: Path | None = None,
+    *,
+    eglv2_dir: Path | None = None,
+    pe_reader=read_pe_version_strings,
+) -> ScanResult:
+    """Scan installed Epic Games from both legacy v1 ``.item`` manifests and v2 ``installations.jsonl``."""
+    result = ScanResult()
+    seen_dirs: set[str] = set()
+
+    # 1. Legacy Epic Games Launcher v1 manifests (*.item)
+    v1_target = manifests_dir if manifests_dir is not None else (
+        None if eglv2_dir is not None else Path(r"C:\ProgramData\Epic\EpicGamesLauncher\Data\Manifests")
+    )
+    if v1_target is not None and v1_target.is_dir():
+        for item in sorted(v1_target.glob("*.item")):
+            try:
+                data = json.loads(item.read_text(encoding="utf-8", errors="replace"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            name = data.get("DisplayName")
+            loc = data.get("InstallLocation")
+            launch = data.get("LaunchExecutable")
+            if not name or not loc:
+                continue
+            _append_epic_entry(
+                result,
+                seen_dirs,
+                name=str(name),
+                game_dir=Path(loc),
+                launch=str(launch) if launch else None,
+                pe_reader=pe_reader,
+            )
+
+    # 2. Modern Epic Games Launcher v2 (com.epicgames.eglv2/installations.jsonl)
+    v2_target = eglv2_dir if eglv2_dir is not None else (
+        None if manifests_dir is not None else find_epic_v2_dir()
+    )
+    if v2_target is not None:
+        jsonl = v2_target / "installations.jsonl"
+        if jsonl.is_file():
+            latest: dict[str, dict] = {}
+            try:
+                lines = jsonl.read_text(encoding="utf-8", errors="replace").splitlines()
+            except OSError:
+                lines = []
+            for raw in lines:
+                raw = raw.strip()
+                if not raw:
+                    continue
+                try:
+                    obj = json.loads(raw)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(obj, dict) or "installationId" not in obj:
+                    continue
+                inst_id = str(obj["installationId"])
+                if obj.get("removed") or obj.get("deleted") or obj.get("uninstalled"):
+                    latest.pop(inst_id, None)
+                else:
+                    latest[inst_id] = obj
+            titles_by_item = _load_epic_v2_catalog_titles(v2_target)
+            for entry in latest.values():
+                loc = entry.get("dir")
+                if not isinstance(loc, str) or not loc.strip():
+                    continue
+                item_id = str(entry.get("itemId") or "")
+                artifact = str(entry.get("artifactId") or "").strip()
+                game_dir = Path(loc)
+                name = titles_by_item.get(item_id) or artifact or game_dir.name
+                launch = entry.get("launchExecutable")
+                _append_epic_entry(
+                    result,
+                    seen_dirs,
+                    name=name,
+                    game_dir=game_dir,
+                    launch=str(launch) if isinstance(launch, str) and launch.strip() else None,
+                    pe_reader=pe_reader,
+                )
+
     return result
 
 

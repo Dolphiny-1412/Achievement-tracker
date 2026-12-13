@@ -166,6 +166,57 @@ def test_scan_epic_manifest(tmp_path: Path) -> None:
     assert res.games[0].primary_exe == exe
 
 
+def test_scan_epic_v2_installations_jsonl(tmp_path: Path) -> None:
+    fn_dir = tmp_path / "EpicGames" / "Fortnite"
+    fn_exe = _touch(fn_dir / "FortniteGame" / "Binaries" / "Win64" / "FortniteBootstrapper.exe", size=1000)
+    old_dir = tmp_path / "EpicGames" / "RemovedGame"
+    _touch(old_dir / "Removed.exe", size=500)
+
+    v2 = tmp_path / "com.epicgames.eglv2"
+    (v2 / "cache" / "prod").mkdir(parents=True)
+    (v2 / "cache" / "prod" / "catalog-cache.json").write_text(
+        json.dumps(
+            {
+                "items": {
+                    "item-fn": {"item": {"id": "item-fn", "title": "Fortnite"}},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    lines = [
+        json.dumps({"version": 1, "entries": 2}),
+        json.dumps(
+            {
+                "installationId": "AAA",
+                "dir": str(fn_dir),
+                "itemId": "item-fn",
+                "artifactId": "CodenameFn",
+                "launchExecutable": "FortniteGame/Binaries/Win64/FortniteBootstrapper.exe",
+            }
+        ),
+        # Second journal update for same installationId must not duplicate
+        json.dumps(
+            {
+                "installationId": "AAA",
+                "dir": str(fn_dir),
+                "itemId": "item-fn",
+                "artifactId": "CodenameFn",
+                "launchExecutable": "FortniteGame/Binaries/Win64/FortniteBootstrapper.exe",
+            }
+        ),
+        json.dumps({"installationId": "BBB", "dir": str(old_dir), "artifactId": "RemovedGame"}),
+        json.dumps({"installationId": "BBB", "removed": True}),
+    ]
+    (v2 / "installations.jsonl").write_text("\n".join(lines), encoding="utf-8")
+
+    res = scan_epic(eglv2_dir=v2, pe_reader=lambda _: {})
+    assert len(res.games) == 1
+    assert res.games[0].title == "Fortnite"
+    assert res.games[0].launcher == "Epic"
+    assert res.games[0].primary_exe == fn_exe
+
+
 def test_scan_folder_filters_redist_helpers_and_handles_gog(tmp_path: Path) -> None:
     games_root = tmp_path / "Games"
     # Game with _Redist\oalinst.exe + real exe
