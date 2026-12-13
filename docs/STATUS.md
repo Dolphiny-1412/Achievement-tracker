@@ -10,8 +10,8 @@ Last updated: 2026-12-13
 
 ## Summary
 
-- **Current phase:** Milestone 2 (Connector Protocol & Test Game — Layer 2 foundation) — **COMPLETE (157 tests passing)**.
-- **Next milestone:** Milestone 3 — Backup, restore, and portable mode (`portable.flag`, SQLite online backup API, versioned export, removable-drive resilience).
+- **Current phase:** Milestone 3 (Backup, Restore & Portable Mode) — **COMPLETE (167 tests passing)**.
+- **Next milestone:** Milestone 4 — Dashboard UI improvements (achievement views, live timer, CSRF-protected safe local editing).
 
 ## Completed
 
@@ -25,10 +25,11 @@ Last updated: 2026-12-13
   - `connector.py`: loopback-only TCP NDJSON server (`127.0.0.1`, per-session 256-bit random token, 5s socket timeout, 16-connection ceiling, `allow_reuse_address=False`).
   - `sdk/python_connector_client.py` + `fixtures/test_game.py`: zero-dependency protocol v1 client and runnable fake test game (`--auto` or interactive).
   - `processes.py`: `ProcessInfo`, `ProcessProvider` protocol, `FakeProcessProvider`, `PsutilProcessProvider` (read-only process list).
-  - `registry.py`: games, aliases, `rename_game()`, executable rules (`process_name`, `exe_path`, `install_dir`, `excluded`), case/slash-insensitive `Matcher` with strict directory boundary matching (exclusion wins; returns all candidate game IDs).
+  - `registry.py`: games, aliases, `rename_game()`, `relocate_drive()`, executable rules (`process_name`, `exe_path`, `install_dir`, `excluded`, plus `{DRIVE}:\...` drive-independent matching for removable drives), case/slash-insensitive `Matcher` with strict directory boundary matching.
   - `discovery.py`: Milestone 1.5 offline read-only scanner for Steam (`libraryfolders.vdf` / `appmanifest_*.acf`), Epic (`.item`), GOG (`goggame-*.info`), custom folders, 5-tier offline title waterfall (manifest → catalog → filtered Windows PE version strings → top folder → `.exe` stem), live unregistered running-game suggestions, and idempotent registration.
+  - `backup.py`: Milestone 3 safe online SQLite backup (`sqlite3.Connection.backup()` + `PRAGMA integrity_check` + atomic replace), verified restore (with automatic pre-restore safety backup and auto-migration of older schemas), and versioned JSON export (`export_version: 1`).
   - `sessions.py`: `SessionTracker.recover()` / `poll()`, `(pid, create_time)` process identity, heartbeat (`last_seen_at`), `end_grace_seconds` (default 10s), `pending` for ambiguous multi-game matches, no-op on provider failure, `playtime_seconds()`.
-  - `paths.py` + `cli.py`: `add-game`, `add-rule`, `rename-game`, `list-games`, `scan`, `processes`, `monitor`, `sessions`, `evaluate`, `achievements`, `connector`, `serve [--with-monitor] [--with-connector] [--port] [--no-browser]`.
+  - `paths.py` + `cli.py`: portable mode (`portable.flag` next to app switches only base data dir to `<app>/data/`), `add-game`, `add-rule`, `rename-game`, `relocate-drive`, `list-games`, `scan`, `processes`, `monitor`, `sessions`, `evaluate`, `achievements`, `status`, `backup`, `restore`, `export`, `connector`, `serve [--with-monitor] [--with-connector] [--port] [--no-browser]`.
   - `server.py` + `ui/`: read-only loopback dashboard (GET-only, `Host`-header allowlist, strict CSP, `PRAGMA query_only`, no external assets, `textContent`-only DOM rendering).
 - **Documentation:** `docs/architecture/01-stack-and-architecture.md`, `docs/architecture/02-connector-protocol.md`, `docs/research/01-feasibility-matrix.md`.
 
@@ -72,6 +73,13 @@ Environment: Windows (win32), Python 3.13.5 (`C:\Users\youss\AppData\Local\Progr
 | Full automated test suite (`pytest`) | **VERIFIED** | `157 passed in 10.38s` (136 existing + 21 new tests in `tests/test_connector.py` covering verification rules, constant-time auth rejection, browser HTTP probe rejection, oversized line rejection, unknown-game rejection, idempotency, provenance separation, zero token leakage into SQLite, and live subprocess execution of `fixtures/test_game.py --auto` against `ConnectorServer`). |
 | Real Lethal Company BepInEx mod over protocol v1 | **NOT RUN** | Deferred until after core milestones or when owner wants to build the C# BepInEx demo mod. |
 
+## Milestone 3: Backup, Restore & Portable Mode Results
+
+| Check | Status | Details |
+|---|---|---|
+| Full automated test suite (`pytest`) | **VERIFIED** | `167 passed in 11.21s` (157 existing + 10 new tests in `tests/test_backup_portable.py` covering `portable.flag` base-dir switching, live online SQLite backup while WAL connection is open, verified restore with pre-restore safety backup, corrupt/empty/newer-schema rejection, v2→v3 auto-migration on restore, versioned JSON export, `{DRIVE}:\` matching + `relocate-drive`, and CLI end-to-end). |
+| Physical USB stick / two-PC portable drive test | **NOT RUN** | Requires copying the app + `portable.flag` onto an actual USB drive and running on a second machine or remounted drive letter. |
+
 ## Next Actions
 
-1. Begin **Milestone 3: Backup, restore, and portable mode** (`portable.flag`, SQLite online backup API, versioned JSON export/import, and removable-drive drive-letter resilience).
+1. Begin **Milestone 4: Dashboard UI improvements** — achievement views with provenance badges & progress bars, smooth 1s client-side active session timer, and safe local editing protected by per-session CSRF tokens (keeping loopback bind, Host allowlist, and strict CSP).

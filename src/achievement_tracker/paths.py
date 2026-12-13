@@ -1,9 +1,13 @@
-"""Where the database lives.
+"""Where the database and backups live (installed vs portable mode).
 
-For now there is one rule: ``$ACHIEVEMENT_TRACKER_DB`` if set, otherwise the
-per-user application data directory. Portable mode (a ``portable.flag``
-marker next to the app) is milestone 3 and will only change the base
-directory chosen here.
+Portable mode vs installed mode differ **only** in the base data directory:
+
+* If a marker file named ``portable.flag`` exists next to the application
+  (:func:`app_root`), the tracker runs in **portable mode** and stores its
+  database and backups inside ``<app_root>/data/``.
+* Otherwise it runs in **installed mode** and uses the OS per-user data
+  directory (``%LOCALAPPDATA%\\AchievementTracker`` on Windows).
+* Setting ``$ACHIEVEMENT_TRACKER_DB`` overrides the database path explicitly.
 """
 
 from __future__ import annotations
@@ -13,10 +17,32 @@ import sys
 from pathlib import Path
 
 ENV_DB = "ACHIEVEMENT_TRACKER_DB"
+ENV_APP_DIR = "ACHIEVEMENT_TRACKER_APP_DIR"
 APP_DIR_NAME = "AchievementTracker"
+PORTABLE_FLAG_NAME = "portable.flag"
 
 
-def default_data_dir() -> Path:
+def app_root() -> Path:
+    """Directory considered "next to the app" for ``portable.flag`` lookup."""
+    override = os.environ.get(ENV_APP_DIR)
+    if override:
+        return Path(override).resolve()
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    # Editable / source checkout: <repo>/src/achievement_tracker/paths.py
+    repo_candidate = Path(__file__).resolve().parents[2]
+    if (repo_candidate / "pyproject.toml").is_file():
+        return repo_candidate
+    return Path(sys.executable).resolve().parent
+
+
+def is_portable(app_dir: Path | None = None) -> bool:
+    """Return True when ``portable.flag`` exists next to the app."""
+    root = app_dir if app_dir is not None else app_root()
+    return (root / PORTABLE_FLAG_NAME).is_file()
+
+
+def installed_data_dir() -> Path:
     if sys.platform == "win32":
         base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
         return Path(base) / APP_DIR_NAME
@@ -26,8 +52,20 @@ def default_data_dir() -> Path:
     return Path(base) / "achievement-tracker"
 
 
-def default_db_path() -> Path:
+def default_data_dir(*, app_dir: Path | None = None) -> Path:
+    """Base data directory: ``<app_dir>/data`` in portable mode, else user dir."""
+    root = app_dir if app_dir is not None else app_root()
+    if is_portable(root):
+        return root / "data"
+    return installed_data_dir()
+
+
+def default_db_path(*, app_dir: Path | None = None) -> Path:
     override = os.environ.get(ENV_DB)
     if override:
         return Path(override)
-    return default_data_dir() / "tracker.db"
+    return default_data_dir(app_dir=app_dir) / "tracker.db"
+
+
+def default_backups_dir(*, app_dir: Path | None = None) -> Path:
+    return default_data_dir(app_dir=app_dir) / "backups"

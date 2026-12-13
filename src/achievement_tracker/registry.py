@@ -12,8 +12,13 @@ import sqlite3
 from dataclasses import dataclass
 from typing import Iterable
 
+from .db import transaction
 from .processes import ProcessInfo
 from .timeutil import Clock, to_iso, utc_now
+
+PORTABLE_DRIVE_TOKEN = "{DRIVE}"
+_WIN_DRIVE_PATH = re.compile(r"^([a-z]):(/.*)$")
+_DRIVE_INPUT_PREFIX = re.compile(r"^(\{drive\}|[a-z]):([\\/].*)$", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -163,6 +168,77 @@ def list_rules(conn: sqlite3.Connection, game_id: int | None = None) -> list[Exe
     ]
 
 
+def _normalize_drive_spec(spec: str) -> str:
+    clean = spec.strip().rstrip(":\\/")
+    if clean.casefold() == PORTABLE_DRIVE_TOKEN.casefold():
+        return PORTABLE_DRIVE_TOKEN
+    if len(clean) == 1 and clean.isascii() and clean.isalpha():
+        return clean.upper()
+    raise RegistryError(f"drive must be a single letter (e.g. 'E') or {PORTABLE_DRIVE_TOKEN!r}, got {spec!r}")
+
+
+def _rewrite_drive(path: str | None, old_spec: str, new_spec: str) -> str | None:
+    if path is None:
+        return None
+    match = _DRIVE_INPUT_PREFIX.match(path.strip())
+    if not match:
+        return path
+    if match.group(1).casefold() != old_spec.casefold():
+        return path
+    return f"{new_spec}:{match.group(2)}"
+
+
+def relocate_drive(conn: sqlite3.Connection, old_drive: str, new_drive: str) -> int:
+    """Rewrite ``exe_path`` and ``install_dir`` rules from one drive to another.
+
+    Use this when Windows mounts a removable drive under a new letter
+    (for example ``E`` -> ``F``), or pass ``new_drive='{DRIVE}'`` to make
+    paths on that drive match regardless of drive letter.
+    Returns the number of rule rows updated.
+    """
+    old_spec = _normalize_drive_spec(old_drive)
+    new_spec = _normalize_drive_spec(new_drive)
+    if old_spec.casefold() == new_spec.casefold():
+        return 0
+
+    rows = conn.execute(
+        "SELECT id, exe_path, install_dir FROM game_executables WHERE exe_path IS NOT NULL OR install_dir IS NOT NULL"
+    ).fetchall()
+    updated = 0
+    with transaction(conn):
+        for r in rows:
+            new_exe = _rewrite_drive(r["exe_path"], old_spec, new_spec)
+            new_dir = _rewrite_drive(r["install_dir"], old_spec, new_spec)
+            if new_exe != r["exe_path"] or new_dir != r["install_dir"]:
+                conn.execute(
+                    "UPDATE game_executables SET exe_path = ?, install_dir = ? WHERE id = ?",
+                    (new_exe, new_dir, r["id"]),
+                )
+                updated += 1
+    return updated
+
+
+def _match_exe_path(rule_path: str, proc_path: str | None) -> bool:
+    if proc_path is None:
+        return False
+    if rule_path.startswith("{drive}:/"):
+        m = _WIN_DRIVE_PATH.match(proc_path)
+        return m is not None and m.group(2) == rule_path[len("{drive}:") :]
+    return rule_path == proc_path
+
+
+def _match_install_dir(rule_dir: str, proc_path: str | None) -> bool:
+    if proc_path is None:
+        return False
+    if rule_dir == "{drive}:" or rule_dir.startswith("{drive}:/"):
+        m = _WIN_DRIVE_PATH.match(proc_path)
+        if m is None:
+            return False
+        dir_rest = rule_dir[len("{drive}:") :]
+        return m.group(2).startswith(dir_rest + "/")
+    return proc_path.startswith(rule_dir + "/")
+
+
 class Matcher:
     """Map processes to candidate games using the executable rules.
 
@@ -170,8 +246,10 @@ class Matcher:
     ``exe_path`` or ``install_dir`` never matches a process whose path is
     hidden (None): we do not guess. ``install_dir`` checks a strict directory
     boundary (``path.startswith(dir + "/")``) so ``.../Portal`` never matches
-    ``.../Portal 2/portal2.exe``. Excluded rules win: if any excluded rule for
-    game G matches a process, G is removed from that process's candidates.
+    ``.../Portal 2/portal2.exe``. Rules starting with ``{DRIVE}:\\`` match the
+    same relative path on any Windows drive letter (for removable drives).
+    Excluded rules win: if any excluded rule for game G matches a process, G is
+    removed from that process's candidates.
     """
 
     def __init__(self, rules: Iterable[ExecutableRule]) -> None:
@@ -193,9 +271,9 @@ class Matcher:
         for rule, rule_name, rule_path, rule_dir in self._rules:
             if rule_name is not None and rule_name != name:
                 continue
-            if rule_path is not None and rule_path != path:
+            if rule_path is not None and not _match_exe_path(rule_path, path):
                 continue
-            if rule_dir is not None and (path is None or not path.startswith(rule_dir + "/")):
+            if rule_dir is not None and not _match_install_dir(rule_dir, path):
                 continue
             (excluded if rule.excluded else included).add(rule.game_id)
         return frozenset(included - excluded)

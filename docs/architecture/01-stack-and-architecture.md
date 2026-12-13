@@ -37,17 +37,18 @@ detection; recording is idempotent so re-delivery is harmless.
 | `db.py` | `connect()` (foreign keys ON, WAL, busy timeout), `transaction()` (BEGIN IMMEDIATE), `migrate()` (numbered SQL files, each in one transaction with the `user_version` bump; refuses newer schemas). |
 | `migrations/` | `001_initial.sql` (games, executables, aliases, sessions, achievements, events, unlocks), `002_session_heartbeat.sql` (`sessions.last_seen_at`), `003_install_dir.sql` (`game_executables.install_dir`). |
 | `processes.py` | `ProcessInfo`, `ProcessProvider` protocol, `FakeProcessProvider`, `PsutilProcessProvider`. |
-| `registry.py` | Games, aliases, `rename_game()`, match rules (`process_name`, `exe_path`, `install_dir`, `excluded`), and `Matcher` (returns *all* candidate games for a process). |
+| `registry.py` | Games, aliases, `rename_game()`, `relocate_drive()`, match rules (`process_name`, `exe_path`, `install_dir`, `{DRIVE}:\` portable paths, `excluded`), and `Matcher`. |
 | `discovery.py` | Offline read-only scanners (Steam, Epic, GOG, custom folders), 5-tier title waterfall, live unregistered game suggestions, and idempotent registration. |
+| `backup.py` | Live online SQLite backup (`conn.backup()`), verified restore with safety backup, and versioned JSON export (`export_version: 1`). |
 | `sessions.py` | `SessionTracker.recover()` / `poll()`, `playtime_seconds()`. |
 | `events.py` | `record_event()` with idempotency-key dedup. |
 | `rules.py`, `rulesets/default_rules.json` | Declarative Layer 1 JSON rule schema, strict validation (no `eval`/user Python), and pure `evaluate_rules()`. |
 | `unlocks.py` | Transactional recording (`evaluate_database()`, `record_rule_matches()`, `record_connector_event()`, `list_unlocks()`) with strict provenance. |
 | `verification.py` | Pure verification/validation (operation (c)) for untrusted connector NDJSON messages (token, schema, size/depth bounds). |
 | `connector.py` | Loopback-only TCP NDJSON server (`127.0.0.1`, per-session 256-bit random token, timeout & connection cap). See `02-connector-protocol.md`. |
-| `cli.py` | `add-game`, `add-rule`, `rename-game`, `list-games`, `scan`, `processes`, `monitor`, `sessions`, `evaluate`, `achievements`, `connector`, `serve`. |
+| `cli.py` | `add-game`, `add-rule`, `rename-game`, `relocate-drive`, `list-games`, `scan`, `processes`, `monitor`, `sessions`, `evaluate`, `achievements`, `status`, `backup`, `restore`, `export`, `connector`, `serve`. |
 | `server.py`, `ui/` | Read-only dashboard. |
-| `paths.py` | Default DB location (`%LOCALAPPDATA%\AchievementTracker\tracker.db`, or `$ACHIEVEMENT_TRACKER_DB`). |
+| `paths.py` | Installed (`%LOCALAPPDATA%\AchievementTracker`) vs portable (`<app_root>/data/` when `portable.flag` exists), or `$ACHIEVEMENT_TRACKER_DB`. |
 
 ## Key data invariants (enforced by the schema, not just code)
 
@@ -94,6 +95,5 @@ Anti-cheat titles (Vanguard, EAC, BattlEye) get process-list detection only.
 
 ## Planned (design only)
 
-- **Portable mode & backup** (milestone 3): `portable.flag` next to the app selects the base data dir; SQLite online backup API; drive-letter resilience.
 - **UI improvements** (milestone 4): achievement views, live timers, CSRF-protected local editing.
 - **Optional Layer 3 adapters** (milestone 5): Steam Web API, RetroAchievements, plugin manifest isolation.

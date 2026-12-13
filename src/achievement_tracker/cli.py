@@ -15,7 +15,8 @@ from pathlib import Path
 from typing import Callable, Sequence
 
 from . import __version__
-from .db import open_database, transaction
+from .backup import BackupError, backup_database, restore_database, write_export_json
+from .db import SchemaTooNewError, open_database, schema_version, transaction
 from .discovery import (
     ScanResult,
     register_discovered,
@@ -25,7 +26,7 @@ from .discovery import (
     steam_library_paths,
     suggest_running_games,
 )
-from .paths import default_db_path
+from .paths import app_root, default_backups_dir, default_data_dir, default_db_path, is_portable
 from .processes import ProcessProvider, ProviderError, PsutilProcessProvider
 from .registry import (
     RegistryError,
@@ -35,10 +36,12 @@ from .registry import (
     find_game,
     list_games,
     list_rules,
+    relocate_drive,
     rename_game,
 )
 from .rules import Rule, RuleValidationError, load_default_rules, load_rules_file
 from .sessions import SessionTracker, playtime_seconds
+from .timeutil import utc_now
 from .unlocks import UnlockRecord, evaluate_database, list_unlocks
 
 ProviderFactory = Callable[[], ProcessProvider]
@@ -113,6 +116,22 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("achievements", help="list unlocked achievements with provenance")
     p.add_argument("--game", help="only this game (name or alias)")
 
+    sub.add_parser("status", help="show portable/installed mode, paths, and database summary")
+
+    p = sub.add_parser("backup", help="create a safe online SQLite backup")
+    p.add_argument("--out", type=Path, default=None, help="output .db path (default: <data_dir>/backups/)")
+
+    p = sub.add_parser("restore", help="verify and restore a SQLite backup")
+    p.add_argument("backup_file", type=Path, help="path to backup .db file")
+    p.add_argument("--no-safety-backup", action="store_true", help="skip pre-restore safety backup")
+
+    p = sub.add_parser("export", help="write a versioned JSON export of the database")
+    p.add_argument("--out", type=Path, required=True, help="output .json file path")
+
+    p = sub.add_parser("relocate-drive", help="update game paths when a removable drive changes letters")
+    p.add_argument("old_drive", help="old drive letter (e.g. E) or {DRIVE}")
+    p.add_argument("new_drive", help="new drive letter (e.g. F) or {DRIVE} for drive-independent matching")
+
     p = sub.add_parser("connector", help="run the loopback TCP connector server for Layer 2 mods/games")
     p.add_argument("--port", type=int, default=8766)
     p.add_argument("--handshake-file", type=Path, default=None, help="optional runtime JSON file for port+token (deleted on exit)")
@@ -136,7 +155,7 @@ def main(argv: Sequence[str] | None = None, *, provider_factory: ProviderFactory
     handler = _COMMANDS[args.command]
     try:
         return handler(args, db_path, factory)
-    except (RegistryError, ProviderError, RuleValidationError, ValueError) as exc:
+    except (RegistryError, ProviderError, RuleValidationError, BackupError, SchemaTooNewError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
@@ -460,6 +479,69 @@ def _cmd_achievements(args, db_path: Path, _factory) -> int:
     return 0
 
 
+def _cmd_status(args, db_path: Path, _factory) -> int:
+    mode = "portable" if is_portable() else "installed"
+    print(f"mode:       {mode}")
+    print(f"app_dir:    {app_root()}")
+    print(f"data_dir:   {default_data_dir()}")
+    print(f"db_path:    {db_path}")
+    if db_path.is_file():
+        conn = open_database(db_path)
+        try:
+            ver = schema_version(conn)
+            games_n = conn.execute("SELECT count(*) FROM games").fetchone()[0]
+            sessions_n = conn.execute("SELECT count(*) FROM sessions").fetchone()[0]
+            unlocks_n = conn.execute("SELECT count(*) FROM achievement_unlocks").fetchone()[0]
+        finally:
+            conn.close()
+        print(f"schema:     v{ver}")
+        print(f"counts:     {games_n} games, {sessions_n} sessions, {unlocks_n} unlocks")
+    else:
+        print("database:   not created yet")
+    return 0
+
+
+def _cmd_backup(args, db_path: Path, _factory) -> int:
+    if args.out is not None:
+        dest = args.out
+    else:
+        stamp = utc_now().strftime("%Y%m%d-%H%M%S")
+        dest = default_backups_dir() / f"tracker-{stamp}.db"
+    res = backup_database(db_path, dest)
+    print(f"backup written: {res.destination} ({res.size_bytes} bytes, schema v{res.schema_version})")
+    return 0
+
+
+def _cmd_restore(args, db_path: Path, _factory) -> int:
+    res = restore_database(
+        args.backup_file, db_path, safety_backup=not args.no_safety_backup
+    )
+    if res.safety_backup is not None:
+        print(f"safety backup:  {res.safety_backup}")
+    print(f"restored:       {res.target} (schema v{res.schema_version})")
+    return 0
+
+
+def _cmd_export(args, db_path: Path, _factory) -> int:
+    conn = open_database(db_path)
+    try:
+        out = write_export_json(conn, args.out)
+    finally:
+        conn.close()
+    print(f"exported JSON:  {out}")
+    return 0
+
+
+def _cmd_relocate_drive(args, db_path: Path, _factory) -> int:
+    conn = open_database(db_path)
+    try:
+        count = relocate_drive(conn, args.old_drive, args.new_drive)
+    finally:
+        conn.close()
+    print(f"updated {count} rule(s) ({args.old_drive} -> {args.new_drive})")
+    return 0
+
+
 def _cmd_connector(args, db_path: Path, _factory) -> int:
     from .connector import make_connector_server
 
@@ -551,6 +633,11 @@ _COMMANDS = {
     "sessions": _cmd_sessions,
     "evaluate": _cmd_evaluate,
     "achievements": _cmd_achievements,
+    "status": _cmd_status,
+    "backup": _cmd_backup,
+    "restore": _cmd_restore,
+    "export": _cmd_export,
+    "relocate-drive": _cmd_relocate_drive,
     "connector": _cmd_connector,
     "serve": _cmd_serve,
 }
