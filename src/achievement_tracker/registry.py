@@ -49,6 +49,14 @@ def normalize_name(name: str) -> str:
 
 
 _SLASHES = re.compile(r"/+")
+_TRADEMARK_RE = re.compile(r"[™®©]")
+_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
+
+
+def canonical_title_key(name: str) -> str:
+    """Punctuation/trademark-insensitive title key for duplicate & cross-platform matching."""
+    cleaned = _TRADEMARK_RE.sub("", name.strip().replace("'", "").replace("’", ""))
+    return _NON_ALNUM_RE.sub(" ", cleaned.casefold()).strip()
 
 
 def normalize_path(path: str) -> str:
@@ -150,6 +158,210 @@ def find_game(conn: sqlite3.Connection, name_or_alias: str) -> Game | None:
         (key, key),
     ).fetchone()
     return Game(int(row["id"]), row["name"]) if row else None
+
+
+def find_game_loose(conn: sqlite3.Connection, title: str) -> Game | None:
+    """Match by exact name/alias first, then by punctuation/trademark-stripped canonical title."""
+    exact = find_game(conn, title)
+    if exact is not None:
+        return exact
+    want = canonical_title_key(title)
+    if not want:
+        return None
+    for g in list_games(conn):
+        if canonical_title_key(g.name) == want:
+            return g
+    return None
+
+
+@dataclass(frozen=True)
+class MergeSummary:
+    source_id: int
+    source_name: str
+    target_id: int
+    target_name: str
+    sessions_moved: int
+    achievements_moved: int
+    achievements_deduped: int
+    rules_moved: int
+    external_ids_moved: int
+
+
+def find_duplicate_candidates(conn: sqlite3.Connection) -> list[list[Game]]:
+    """Return groups of 2+ registered games that share the same canonical title key."""
+    buckets: dict[str, list[Game]] = {}
+    for g in list_games(conn):
+        key = canonical_title_key(g.name)
+        if key:
+            buckets.setdefault(key, []).append(g)
+    return [group for group in buckets.values() if len(group) > 1]
+
+
+def merge_games(conn: sqlite3.Connection, source_id: int, target_id: int) -> MergeSummary:
+    """Merge ``source_id`` into ``target_id`` atomically without losing any history.
+
+    Moves executable rules, aliases (adding ``source.name`` as an alias of
+    ``target``), external platform IDs, sessions, events, and achievements
+    (deduplicating identical ``(source, key)`` achievements while keeping the
+    earliest unlock). Refuses if both games have an active open session.
+    """
+    if source_id == target_id:
+        raise RegistryError("cannot merge a game into itself")
+    src = conn.execute("SELECT id, name FROM games WHERE id = ?", (source_id,)).fetchone()
+    dst = conn.execute("SELECT id, name FROM games WHERE id = ?", (target_id,)).fetchone()
+    if src is None:
+        raise RegistryError(f"no source game with id {source_id}")
+    if dst is None:
+        raise RegistryError(f"no target game with id {target_id}")
+
+    src_name = str(src["name"])
+    dst_name = str(dst["name"])
+
+    with transaction(conn):
+        src_open = conn.execute(
+            "SELECT 1 FROM sessions WHERE game_id = ? AND ended_at IS NULL", (source_id,)
+        ).fetchone()
+        dst_open = conn.execute(
+            "SELECT 1 FROM sessions WHERE game_id = ? AND ended_at IS NULL", (target_id,)
+        ).fetchone()
+        if src_open is not None and dst_open is not None:
+            raise RegistryError(
+                f"both {src_name!r} and {dst_name!r} have an active session; close one before merging"
+            )
+
+        # 1. Executable rules (skip exact duplicates already on target)
+        existing_rules = {
+            (r["process_name"], r["exe_path"], r["install_dir"], int(r["excluded"]))
+            for r in conn.execute(
+                "SELECT process_name, exe_path, install_dir, excluded FROM game_executables WHERE game_id = ?",
+                (target_id,),
+            )
+        }
+        rules_moved = 0
+        for r in conn.execute(
+            "SELECT id, process_name, exe_path, install_dir, excluded FROM game_executables WHERE game_id = ?",
+            (source_id,),
+        ).fetchall():
+            sig = (r["process_name"], r["exe_path"], r["install_dir"], int(r["excluded"]))
+            if sig in existing_rules:
+                conn.execute("DELETE FROM game_executables WHERE id = ?", (r["id"],))
+            else:
+                conn.execute(
+                    "UPDATE game_executables SET game_id = ? WHERE id = ?", (target_id, r["id"])
+                )
+                existing_rules.add(sig)
+                rules_moved += 1
+
+        # 2. Aliases (move existing aliases, and preserve source.name as an alias if unused)
+        conn.execute("UPDATE game_aliases SET game_id = ? WHERE game_id = ?", (target_id, source_id))
+
+        # 3. External IDs
+        ext_cur = conn.execute(
+            "UPDATE game_external_ids SET game_id = ? WHERE game_id = ?", (target_id, source_id)
+        )
+        external_ids_moved = ext_cur.rowcount
+
+        # 4. Sessions & events
+        sess_cur = conn.execute(
+            "UPDATE sessions SET game_id = ? WHERE game_id = ?", (target_id, source_id)
+        )
+        sessions_moved = sess_cur.rowcount
+        conn.execute(
+            "UPDATE achievement_events SET game_id = ? WHERE game_id = ?", (target_id, source_id)
+        )
+
+        # 5. Achievements & unlocks (handle (source, key) collisions cleanly)
+        ach_moved = 0
+        ach_deduped = 0
+        src_achs = conn.execute(
+            """
+            SELECT id, source, key, description, platform, grade,
+                   icon_url, icon_path, icon_locked_url, icon_locked_path
+            FROM achievements WHERE game_id = ?
+            """,
+            (source_id,),
+        ).fetchall()
+        for a in src_achs:
+            dst_a = conn.execute(
+                "SELECT id FROM achievements WHERE game_id = ? AND source = ? AND key = ?",
+                (target_id, a["source"], a["key"]),
+            ).fetchone()
+            if dst_a is None:
+                conn.execute(
+                    "UPDATE achievements SET game_id = ? WHERE id = ?", (target_id, a["id"])
+                )
+                ach_moved += 1
+                continue
+
+            dst_aid = int(dst_a["id"])
+            src_aid = int(a["id"])
+            conn.execute(
+                """
+                UPDATE achievements
+                SET description      = coalesce(description, ?),
+                    platform         = coalesce(platform, ?),
+                    grade            = coalesce(grade, ?),
+                    icon_url         = coalesce(icon_url, ?),
+                    icon_path        = coalesce(icon_path, ?),
+                    icon_locked_url  = coalesce(icon_locked_url, ?),
+                    icon_locked_path = coalesce(icon_locked_path, ?)
+                WHERE id = ?
+                """,
+                (
+                    a["description"],
+                    a["platform"],
+                    a["grade"],
+                    a["icon_url"],
+                    a["icon_path"],
+                    a["icon_locked_url"],
+                    a["icon_locked_path"],
+                    dst_aid,
+                ),
+            )
+            src_u = conn.execute(
+                "SELECT unlocked_at, verification_level, origin, event_id, recorded_at "
+                "FROM achievement_unlocks WHERE achievement_id = ?",
+                (src_aid,),
+            ).fetchone()
+            dst_u = conn.execute(
+                "SELECT unlocked_at FROM achievement_unlocks WHERE achievement_id = ?",
+                (dst_aid,),
+            ).fetchone()
+            if src_u is not None:
+                if dst_u is None:
+                    conn.execute(
+                        "UPDATE achievement_unlocks SET achievement_id = ? WHERE achievement_id = ?",
+                        (dst_aid, src_aid),
+                    )
+                else:
+                    if str(src_u["unlocked_at"]) < str(dst_u["unlocked_at"]):
+                        conn.execute(
+                            "UPDATE achievement_unlocks SET unlocked_at = ? WHERE achievement_id = ?",
+                            (src_u["unlocked_at"], dst_aid),
+                        )
+                    conn.execute("DELETE FROM achievement_unlocks WHERE achievement_id = ?", (src_aid,))
+            conn.execute("DELETE FROM achievements WHERE id = ?", (src_aid,))
+            ach_deduped += 1
+
+        # 6. Delete source game row, then add its old name as an alias of target if distinct
+        conn.execute("DELETE FROM games WHERE id = ?", (source_id,))
+        if src_name.casefold() != dst_name.casefold():
+            conn.execute(
+                "INSERT OR IGNORE INTO game_aliases (game_id, alias) VALUES (?, ?)",
+                (target_id, src_name),
+            )
+
+    return MergeSummary(
+        source_id=source_id,
+        source_name=src_name,
+        target_id=target_id,
+        target_name=dst_name,
+        sessions_moved=sessions_moved,
+        achievements_moved=ach_moved,
+        achievements_deduped=ach_deduped,
+        rules_moved=rules_moved,
+        external_ids_moved=external_ids_moved,
+    )
 
 
 @dataclass(frozen=True)

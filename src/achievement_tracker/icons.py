@@ -203,15 +203,28 @@ def cache_icons_for_database(
     failed = 0
     sample_error: str | None = None
     updates: list[tuple[str | None, str | None, int]] = []
+    clear_urls: list[tuple[str | None, str | None, int]] = []
+
+    def _is_blank_dir_url(raw: str | None) -> bool:
+        if not raw:
+            return False
+        path = urlsplit(raw.strip()).path
+        return not path or path.endswith("/")
 
     for r in rows:
         plat = str(r["plat"] or "misc").lower()
         new_path = r["icon_path"]
         new_locked = r["icon_locked_path"]
+        url_main = r["icon_url"]
+        url_locked = r["icon_locked_url"]
+        cleaned_main = None if _is_blank_dir_url(url_main) else url_main
+        cleaned_locked = None if _is_blank_dir_url(url_locked) else url_locked
+        if cleaned_main != url_main or cleaned_locked != url_locked:
+            clear_urls.append((cleaned_main, cleaned_locked, int(r["id"])))
 
-        if r["icon_url"] and not new_path:
+        if cleaned_main and not new_path:
             try:
-                rel, was_new = download_icon(r["icon_url"], platform=plat, cache_dir=cache_dir, fetcher=fetcher)
+                rel, was_new = download_icon(cleaned_main, platform=plat, cache_dir=cache_dir, fetcher=fetcher)
                 new_path = rel
                 if was_new:
                     downloaded += 1
@@ -222,10 +235,10 @@ def cache_icons_for_database(
                 if sample_error is None:
                     sample_error = str(exc)
 
-        if r["icon_locked_url"] and not new_locked:
+        if cleaned_locked and not new_locked:
             try:
                 rel, was_new = download_icon(
-                    r["icon_locked_url"], platform=plat, cache_dir=cache_dir, fetcher=fetcher
+                    cleaned_locked, platform=plat, cache_dir=cache_dir, fetcher=fetcher
                 )
                 new_locked = rel
                 if was_new:
@@ -240,12 +253,18 @@ def cache_icons_for_database(
         if new_path != r["icon_path"] or new_locked != r["icon_locked_path"]:
             updates.append((new_path, new_locked, int(r["id"])))
 
-    if updates:
+    if updates or clear_urls:
         with transaction(conn):
-            conn.executemany(
-                "UPDATE achievements SET icon_path = ?, icon_locked_path = ? WHERE id = ?",
-                updates,
-            )
+            if clear_urls:
+                conn.executemany(
+                    "UPDATE achievements SET icon_url = ?, icon_locked_url = ? WHERE id = ?",
+                    clear_urls,
+                )
+            if updates:
+                conn.executemany(
+                    "UPDATE achievements SET icon_path = ?, icon_locked_path = ? WHERE id = ?",
+                    updates,
+                )
 
     return IconCacheSummary(
         downloaded=downloaded, already_cached=already, failed=failed, sample_error=sample_error

@@ -31,6 +31,16 @@ def _validate_id(value: str | int, label: str) -> str:
     return clean
 
 
+def _clean_steam_icon_url(raw: Any) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    clean = raw.strip()
+    # Some Steam schemas omit the filename for missing gray icons (e.g. ".../apps/367520/")
+    if not clean or clean.endswith("/"):
+        return None
+    return clean
+
+
 def _parse_schema(data: dict[str, Any]) -> dict[str, tuple[str, str | None, str | None, str | None]]:
     """Map Steam ``apiname`` -> ``(displayName, description, icon_url, icon_locked_url)``."""
     game = data.get("game") or {}
@@ -47,10 +57,8 @@ def _parse_schema(data: dict[str, Any]) -> dict[str, tuple[str, str | None, str 
             title = str(entry.get("displayName") or key).strip()
             raw_desc = entry.get("description")
             desc = str(raw_desc).strip() if isinstance(raw_desc, str) and raw_desc.strip() else None
-            raw_icon = entry.get("icon")
-            icon = str(raw_icon).strip() if isinstance(raw_icon, str) and raw_icon.strip() else None
-            raw_gray = entry.get("icongray")
-            icongray = str(raw_gray).strip() if isinstance(raw_gray, str) and raw_gray.strip() else None
+            icon = _clean_steam_icon_url(entry.get("icon"))
+            icongray = _clean_steam_icon_url(entry.get("icongray"))
             result[key] = (title, desc, icon, icongray)
     return result
 

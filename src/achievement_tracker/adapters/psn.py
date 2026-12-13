@@ -36,7 +36,12 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 
 from ..db import transaction
 from ..plugins import BUILTIN_MANIFESTS, ImportedAchievement, require_plugin_enabled
-from ..registry import add_game, find_game, find_game_by_external_id, set_external_id
+from ..registry import (
+    add_game,
+    find_game_by_external_id,
+    find_game_loose,
+    set_external_id,
+)
 from ..timeutil import Clock, utc_now
 from ..unlocks import record_imported_achievements
 from . import AdapterError
@@ -390,7 +395,7 @@ def _resolve_or_create_psn_game(
     if by_ext is not None:
         return by_ext.id, False
 
-    by_name = find_game(conn, title.name)
+    by_name = find_game_loose(conn, title.name)
     if by_name is not None:
         set_external_id(
             conn,

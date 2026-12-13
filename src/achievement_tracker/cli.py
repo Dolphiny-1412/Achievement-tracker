@@ -54,10 +54,12 @@ from .registry import (
     add_alias,
     add_executable,
     add_game,
+    find_duplicate_candidates,
     find_game,
     list_external_ids,
     list_games,
     list_rules,
+    merge_games,
     relocate_drive,
     rename_game,
     set_external_id,
@@ -117,6 +119,12 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("rename-game", help="rename a registered game without losing history")
     p.add_argument("game", help="current game name or alias")
     p.add_argument("new_name", help="new display name")
+
+    sub.add_parser("find-duplicates", help="find registered games with matching titles across platforms/folders")
+
+    p = sub.add_parser("merge-games", help="merge a duplicate game entry into a target game without losing history")
+    p.add_argument("source", help="duplicate game name, alias, or numeric ID to merge FROM (will be removed)")
+    p.add_argument("target", help="target game name, alias, or numeric ID to keep")
 
     sub.add_parser("list-games", help="list registered games, rules and playtime")
 
@@ -338,6 +346,51 @@ def _cmd_rename_game(args, db_path: Path, _factory) -> int:
     return 0
 
 
+def _resolve_game_arg(conn: sqlite3.Connection, ref: str) -> tuple[int, str]:
+    clean = ref.strip()
+    if clean.isdigit():
+        row = conn.execute("SELECT id, name FROM games WHERE id = ?", (int(clean),)).fetchone()
+        if row is not None:
+            return int(row["id"]), str(row["name"])
+    game = find_game(conn, clean)
+    if game is None:
+        raise RegistryError(f"no game found matching {ref!r}")
+    return game.id, game.name
+
+
+def _cmd_find_duplicates(_args, db_path: Path, _factory) -> int:
+    conn = open_database(db_path)
+    try:
+        groups = find_duplicate_candidates(conn)
+    finally:
+        conn.close()
+    if not groups:
+        print("no duplicate game titles found")
+        return 0
+    for grp in groups:
+        parts = ", ".join(f"[{g.id}] {g.name}" for g in grp)
+        print(f"duplicate group: {parts}")
+    print(f"-- {len(groups)} group(s) found (use: achievement-tracker merge-games <source_id> <target_id>)")
+    return 0
+
+
+def _cmd_merge_games(args, db_path: Path, _factory) -> int:
+    conn = open_database(db_path)
+    try:
+        src_id, _ = _resolve_game_arg(conn, args.source)
+        dst_id, _ = _resolve_game_arg(conn, args.target)
+        res = merge_games(conn, src_id, dst_id)
+    finally:
+        conn.close()
+    print(
+        f"merged [{res.source_id}] {res.source_name!r} -> [{res.target_id}] {res.target_name!r}: "
+        f"{res.sessions_moved} session(s), {res.achievements_moved} achievement(s) moved "
+        f"({res.achievements_deduped} deduplicated), {res.rules_moved} rule(s), "
+        f"{res.external_ids_moved} external link(s)"
+    )
+    return 0
+
+
 def _cmd_list_games(args, db_path: Path, _factory) -> int:
     conn = open_database(db_path)
     try:
@@ -468,6 +521,46 @@ def _format_unlock(u: UnlockRecord) -> str:
     )
 
 
+def _sync_ended_steam_games(
+    conn: sqlite3.Connection,
+    ended_game_ids: Sequence[int],
+    *,
+    steam_reader=read_local_steam_achievements,
+) -> int:
+    """Offline keyless Steam cache sync triggered right after a Steam game exits."""
+    if not ended_game_ids:
+        return 0
+    names = {g.id: g.name for g in list_games(conn)}
+    total_new = 0
+    for gid in dict.fromkeys(ended_game_ids):
+        links = [e for e in list_external_ids(conn, game_id=gid) if e.platform == "steam"]
+        if not links:
+            continue
+        try:
+            items = steam_reader(links[0].external_id)
+        except (LocalSteamError, OSError):
+            continue
+        if not items:
+            continue
+        summary = record_imported_achievements(
+            conn,
+            game_id=gid,
+            items=items,
+            source="platform_import",
+            origin="platform_import",
+            verification_level="platform_verified",
+            adapter_id="steam",
+        )
+        if summary.newly_unlocked > 0:
+            total_new += summary.newly_unlocked
+            print(
+                f"synced local Steam cache for {names.get(gid, gid)}: "
+                f"{summary.newly_unlocked} new achievement(s)",
+                flush=True,
+            )
+    return total_new
+
+
 def run_monitor(
     db_path: Path,
     provider: ProcessProvider,
@@ -477,6 +570,7 @@ def run_monitor(
     stop: threading.Event,
     once: bool = False,
     rules: Sequence[Rule] | None = None,
+    sync_steam_on_exit: bool = True,
 ) -> None:
     """Poll until ``stop`` is set. Owns its own connection (SQLite
     connections must not be shared across threads)."""
@@ -502,6 +596,8 @@ def run_monitor(
             ):
                 for unlock in evaluate_database(conn, active_rules):
                     print(f"unlocked: {_format_unlock(unlock)}", flush=True)
+            if sync_steam_on_exit and not poll_result.error and poll_result.ended:
+                _sync_ended_steam_games(conn, [gid for gid, _sid in poll_result.ended])
             if once or stop.wait(interval):
                 break
     finally:
@@ -1192,6 +1288,8 @@ _COMMANDS = {
     "link-game": _cmd_link_game,
     "add-rule": _cmd_add_rule,
     "rename-game": _cmd_rename_game,
+    "find-duplicates": _cmd_find_duplicates,
+    "merge-games": _cmd_merge_games,
     "list-games": _cmd_list_games,
     "scan": _cmd_scan,
     "processes": _cmd_processes,

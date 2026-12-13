@@ -56,6 +56,7 @@ from .registry import (
     add_game,
     list_external_ids,
     list_games,
+    merge_games,
     rename_game,
     set_external_id,
 )
@@ -105,6 +106,7 @@ ACTION_ROUTES = frozenset(
         "/api/actions/import-steam-local",
         "/api/actions/sync-icons",
         "/api/actions/toggle-plugin",
+        "/api/actions/merge-games",
     }
 )
 _PLUGIN_SECRETS = {
@@ -1039,6 +1041,25 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     enabled = bool(body.get("enabled"))
                     set_plugin_enabled(self.server.db_path.parent, pid, enabled)
                     self._send_json(HTTPStatus.OK, {"ok": True, "plugin_id": pid, "enabled": enabled})
+                    return
+
+                if route == "/api/actions/merge-games":
+                    src_id = _body_int(body, "source_id")
+                    dst_id = _body_int(body, "target_id")
+                    res = merge_games(conn, src_id, dst_id)
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "source_id": res.source_id,
+                            "source_name": res.source_name,
+                            "target_id": res.target_id,
+                            "target_name": res.target_name,
+                            "sessions_moved": res.sessions_moved,
+                            "achievements_moved": res.achievements_moved,
+                            "achievements_deduped": res.achievements_deduped,
+                        },
+                    )
                     return
             finally:
                 conn.close()
