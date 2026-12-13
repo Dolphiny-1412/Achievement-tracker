@@ -222,11 +222,18 @@ def exchange_npsso_for_access_token(
         follow_redirects=False,
     )
     location = auth_resp.headers.get("location") or ""
-    code_values = parse_qs(urlsplit(location).query).get("code")
+    loc_query = parse_qs(urlsplit(location).query)
+    code_values = loc_query.get("code")
     if not code_values:
+        err_bits = [
+            f"{k}={loc_query[k][0]}"
+            for k in ("error", "error_code", "error_description")
+            if k in loc_query and loc_query[k]
+        ]
+        detail = f" ({', '.join(err_bits)})" if err_bits else f" (HTTP {auth_resp.status})"
         raise AdapterError(
-            f"PSN NPSSO expired or invalid (HTTP {auth_resp.status}, no OAuth code returned); "
-            "sign in on playstation.com and copy a fresh token from ca.account.sony.com/api/v1/ssocookie"
+            f"PSN NPSSO expired or invalid{detail}; "
+            "sign in on playstation.com and copy a fresh 64-char token from ca.account.sony.com/api/v1/ssocookie"
         )
 
     # Step 2: Exchange access code for Bearer access token

@@ -25,6 +25,7 @@ from .credentials import KNOWN_SECRETS, CredentialError, default_credential_stor
 from .db import SchemaTooNewError, open_database, schema_version, transaction
 from .discovery import (
     ScanResult,
+    find_local_steam_id,
     register_discovered,
     scan_epic,
     scan_folder,
@@ -171,7 +172,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("import-steam", help="read-only import of Steam achievements (requires enabled steam plugin)")
     p.add_argument("--game", help="registered game name or alias (omit if using --all)")
     p.add_argument("--all", action="store_true", help="import unlocked Steam achievements for all Steam-linked games")
-    p.add_argument("--steam-id", required=True, help="64-bit Steam ID")
+    p.add_argument("--steam-id", default=None, help="64-bit Steam ID (auto-detected from local Steam config if omitted)")
     p.add_argument("--app-id", default=None, help="Steam AppID (optional if already linked via scan --steam)")
     p.add_argument("--cache-icons", action="store_true", help="also download achievement icons into local cache")
 
@@ -684,6 +685,9 @@ def _icons_dir_for_db(db_path: Path) -> Path:
 def _cmd_import_steam(args, db_path: Path, _factory) -> int:
     if not args.all and not args.game:
         raise ValueError("pass --game NAME or --all")
+    steam_id = args.steam_id or find_local_steam_id()
+    if not steam_id:
+        raise ValueError("could not auto-detect Steam ID from local Steam config; pass --steam-id 7656119...")
     api_key = resolve_secret("steam_api_key") or ""
     conn = open_database(db_path)
     try:
@@ -715,7 +719,7 @@ def _cmd_import_steam(args, db_path: Path, _factory) -> int:
             try:
                 items = fetch_steam_achievements(
                     api_key=api_key,
-                    steam_id=args.steam_id,
+                    steam_id=steam_id,
                     app_id=aid,
                     data_dir=default_data_dir(),
                 )

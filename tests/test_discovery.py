@@ -286,3 +286,19 @@ def test_cli_scan_running(db_path: Path, tmp_path: Path, capsys) -> None:
     )
     out = capsys.readouterr().out
     assert "running: SIGNALIS" in out
+
+
+def test_find_local_steam_id_reads_most_recent(tmp_path: Path) -> None:
+    from achievement_tracker.discovery import find_local_steam_id
+
+    cfg = tmp_path / "config"
+    cfg.mkdir()
+    (cfg / "loginusers.vdf").write_text(
+        '''"users"
+        {
+            "76561198000000001" { "MostRecent" "0" }
+            "76561198000000002" { "MostRecent" "1" }
+        }''',
+        encoding="utf-8",
+    )
+    assert find_local_steam_id(tmp_path) == "76561198000000002"

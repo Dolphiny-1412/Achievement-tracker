@@ -489,6 +489,32 @@ def find_steam_root() -> Path | None:
     return None
 
 
+def find_local_steam_id(steam_root: Path | None = None) -> str | None:
+    """Read the most-recently logged-in 64-bit Steam ID from local ``loginusers.vdf``."""
+    root = steam_root or find_steam_root()
+    if root is None:
+        return None
+    vdf_path = root / "config" / "loginusers.vdf"
+    if not vdf_path.is_file():
+        return None
+    try:
+        parsed = parse_vdf(vdf_path.read_text(encoding="utf-8", errors="replace"))
+    except OSError:
+        return None
+    users = parsed.get("users")
+    if not isinstance(users, dict):
+        return None
+    fallback: str | None = None
+    for sid, info in users.items():
+        if not str(sid).isdigit():
+            continue
+        if fallback is None:
+            fallback = str(sid)
+        if isinstance(info, dict) and str(info.get("mostrecent") or "") == "1":
+            return str(sid)
+    return fallback
+
+
 def steam_library_paths(steam_root: Path | None = None) -> list[Path]:
     root = steam_root or find_steam_root()
     if root is None or not root.is_dir():
