@@ -1,10 +1,33 @@
-// Dashboard script. Text is only ever set via textContent (no HTML string
-// assignment), so a game name can never inject markup. Fetches only
-// same-origin JSON.
+// Dashboard script. Sets DOM text only via textContent (never HTML string
+// assignment), fetches only same-origin JSON, and sends the per-session
+// X-CSRF-Token header on every POST /api/actions/* request.
 "use strict";
 
 const REFRESH_MS = 5000;
+const TICK_MS = 1000;
+const MAX_LOCAL_TICK_SECONDS = 15;
 const STRIP_DAYS = 14;
+
+const SOURCE_LABELS = {
+  tracker_auto: "Tracker Auto",
+  game_connector: "Connector",
+  tracker_manual: "Manual",
+  platform_import: "Platform Import",
+  emulator: "Emulator",
+  community: "Community",
+  unknown: "Unknown",
+};
+
+const state = {
+  csrfToken: null,
+  summary: null,
+  sessions: null,
+  achievements: null,
+  snapshotAtMs: 0,
+  gameSearch: "",
+  achGameFilter: "all",
+  achSourceFilter: "all",
+};
 
 function el(tag, text, className) {
   const node = document.createElement(tag);
@@ -14,12 +37,18 @@ function el(tag, text, className) {
 }
 
 function fmtDuration(seconds) {
-  const s = Math.round(seconds);
+  const s = Math.max(0, Math.round(seconds));
   const h = Math.floor(s / 3600);
   const m = Math.floor((s % 3600) / 60);
-  if (h) return `${h}h ${String(m).padStart(2, "0")}m`;
-  if (m) return `${m}m ${String(s % 60).padStart(2, "0")}s`;
-  return `${s}s`;
+  const sec = s % 60;
+  if (h) return `${h}h ${String(m).padStart(2, "0")}m ${String(sec).padStart(2, "0")}s`;
+  if (m) return `${m}m ${String(sec).padStart(2, "0")}s`;
+  return `${sec}s`;
+}
+
+function fmtProgressValue(value, unit) {
+  if (unit === "seconds") return fmtDuration(value);
+  return `${Math.round(value)} ${unit}`;
 }
 
 function fmtTime(iso) {
@@ -27,28 +56,27 @@ function fmtTime(iso) {
   return new Date(iso).toLocaleString();
 }
 
-function replaceRows(tbody, rows) {
-  tbody.replaceChildren(...rows);
-}
-
 function row(cells) {
   const tr = document.createElement("tr");
-  for (const c of cells) tr.appendChild(c instanceof Node ? wrapTd(c) : el("td", c));
+  for (const c of cells) {
+    const td = document.createElement("td");
+    if (c instanceof Node) td.appendChild(c);
+    else td.textContent = String(c);
+    tr.appendChild(td);
+  }
   return tr;
 }
 
-function wrapTd(node) {
-  const td = document.createElement("td");
-  td.appendChild(node);
-  return td;
+function showToast(message, ok) {
+  const toast = document.getElementById("toast");
+  toast.textContent = message;
+  toast.className = `toast ${ok ? "ok" : "err"}`;
 }
 
 function localDayKey(date) {
   return `${date.getFullYear()}-${date.getMonth() + 1}-${date.getDate()}`;
 }
 
-// Split each session across local-day boundaries so a session crossing
-// midnight counts toward both days.
 function perDaySeconds(sessions) {
   const totals = new Map();
   for (const s of sessions) {
@@ -65,6 +93,14 @@ function perDaySeconds(sessions) {
   return totals;
 }
 
+function liveExtraSeconds() {
+  if (!state.summary || !state.summary.playing_now || state.summary.playing_now.length === 0) {
+    return 0;
+  }
+  const elapsed = (Date.now() - state.snapshotAtMs) / 1000;
+  return Math.max(0, Math.min(MAX_LOCAL_TICK_SECONDS, elapsed));
+}
+
 function renderStrip(sessions) {
   const totals = perDaySeconds(sessions);
   const today = new Date();
@@ -78,56 +114,195 @@ function renderStrip(sessions) {
   const nodes = days.map((d) => {
     const col = el("div", null, "day");
     const bar = el("div", null, "bar");
-    // Setting style via the CSSOM is allowed under style-src 'self'.
     bar.style.height = `${Math.round((d.seconds / max) * 100)}%`;
     col.title = `${d.date.toLocaleDateString()}: ${fmtDuration(d.seconds)}`;
     const barWrap = el("div", null, "bar-wrap");
     barWrap.appendChild(bar);
     col.appendChild(barWrap);
-    col.appendChild(el("div", d.date.toLocaleDateString(undefined, { weekday: "short" }).slice(0, 2), "day-label"));
+    col.appendChild(
+      el("div", d.date.toLocaleDateString(undefined, { weekday: "short" }).slice(0, 2), "day-label")
+    );
     return col;
   });
   strip.replaceChildren(...nodes);
 }
 
-function renderSummary(summary) {
-  document.getElementById("total-playtime").textContent = fmtDuration(summary.total_playtime_seconds);
-  document.getElementById("game-count").textContent = summary.games.length;
+function renderOverview() {
+  const summary = state.summary;
+  if (!summary) return;
+
+  const extra = liveExtraSeconds();
+  const activeCount = summary.playing_now.length;
+  const activeGameIds = new Set(summary.playing_now.map((p) => p.game_id));
+
+  document.getElementById("mode-pill").textContent = `Mode: ${summary.mode || "installed"}`;
+  const livePill = document.getElementById("live-pill");
+  if (activeCount > 0) {
+    livePill.textContent = `Playing (${activeCount})`;
+    livePill.className = "pill live";
+  } else {
+    livePill.textContent = "Idle";
+    livePill.className = "pill muted";
+  }
+
+  document.getElementById("total-playtime").textContent = fmtDuration(
+    summary.total_playtime_seconds + extra * activeCount
+  );
+  document.getElementById("game-count").textContent = String(summary.games.length);
+  document.getElementById("unlock-count").textContent = String(summary.total_unlocks || 0);
 
   const playing = document.getElementById("playing-now");
-  if (summary.playing_now.length === 0) {
+  if (activeCount === 0) {
     playing.replaceChildren(el("li", "Nothing detected", "muted"));
   } else {
     playing.replaceChildren(
-      ...summary.playing_now.map((p) => el("li", `${p.name} (since ${fmtTime(p.started_at)})`, "playing"))
+      ...summary.playing_now.map((p) => {
+        const baseSec = (new Date(p.last_seen_at) - new Date(p.started_at)) / 1000;
+        return el("li", `${p.name} — ${fmtDuration(baseSec + extra)}`, "playing");
+      })
     );
   }
 
-  replaceRows(
-    document.getElementById("games"),
-    summary.games.map((g) => {
-      let status = "";
-      if (g.playing_now) status = "Playing now";
-      else if (g.open_session_stale) status = "Open session (monitor not running?)";
-      return row([g.name, fmtDuration(g.playtime_seconds), g.session_count, fmtTime(g.last_played), status]);
-    })
-  );
-}
+  const needle = state.gameSearch.trim().toLowerCase();
+  const filteredGames = summary.games.filter((g) => !needle || g.name.toLowerCase().includes(needle));
+  const gameRows = filteredGames.map((g) => {
+    let status = "";
+    if (g.playing_now) status = "Playing now";
+    else if (g.open_session_stale) status = "Open session (monitor stopped?)";
+    const pt = g.playtime_seconds + (activeGameIds.has(g.id) ? extra : 0);
+    return row([
+      g.name,
+      fmtDuration(pt),
+      g.session_count,
+      g.unlock_count || 0,
+      fmtTime(g.last_played),
+      status,
+    ]);
+  });
+  if (gameRows.length === 0) {
+    gameRows.push(row(["No matching games", "", "", "", "", ""]));
+  }
+  document.getElementById("games").replaceChildren(...gameRows);
 
-function renderSessions(data) {
-  replaceRows(
-    document.getElementById("sessions"),
-    data.sessions.slice(0, 30).map((s) =>
-      row([
+  if (state.sessions) {
+    const sessRows = state.sessions.sessions.slice(0, 30).map((s) => {
+      const isLive = !s.ended_at && activeGameIds.has(s.game_id);
+      const dur = s.duration_seconds + (isLive ? extra : 0);
+      return row([
         s.name,
         fmtTime(s.started_at),
         s.ended_at ? fmtTime(s.ended_at) : "(open)",
-        fmtDuration(s.duration_seconds),
-        s.end_reason || "",
-      ])
-    )
+        fmtDuration(dur),
+        s.end_reason || (isLive ? "live" : ""),
+      ]);
+    });
+    if (sessRows.length === 0) {
+      sessRows.push(row(["No sessions recorded yet", "", "", "", ""]));
+    }
+    document.getElementById("sessions").replaceChildren(...sessRows);
+    renderStrip(state.sessions.sessions);
+  }
+}
+
+function syncGameSelects() {
+  if (!state.summary) return;
+  const games = state.summary.games;
+
+  const populate = (selectId, includeAll, includeGlobal, keepValue) => {
+    const sel = document.getElementById(selectId);
+    const prev = keepValue ? sel.value : null;
+    const opts = [];
+    if (includeAll) {
+      const o = el("option", "All games");
+      o.value = "all";
+      opts.push(o);
+    }
+    if (includeGlobal) {
+      const o = el("option", "Global (cross-game)");
+      o.value = "global";
+      opts.push(o);
+    }
+    for (const g of games) {
+      const o = el("option", g.name);
+      o.value = String(g.id);
+      opts.push(o);
+    }
+    sel.replaceChildren(...opts);
+    if (prev && opts.some((o) => o.value === prev)) {
+      sel.value = prev;
+    }
+  };
+
+  populate("ach-game-filter", true, true, true);
+  populate("manual-ach-game", false, true, true);
+  populate("rename-game-select", false, false, true);
+}
+
+function renderAchievements() {
+  const data = state.achievements;
+  if (!data) return;
+
+  const gf = state.achGameFilter;
+  const sf = state.achSourceFilter;
+  const matchGame = (gid) => {
+    if (gf === "all") return true;
+    if (gf === "global") return gid === null;
+    return String(gid) === gf;
+  };
+
+  const unlocks = data.unlocks.filter(
+    (u) => matchGame(u.game_id) && (sf === "all" || u.source === sf)
   );
-  renderStrip(data.sessions);
+  const unlockWrap = document.getElementById("unlock-list");
+  if (unlocks.length === 0) {
+    unlockWrap.replaceChildren(el("p", "No unlocked achievements match this filter.", "muted"));
+  } else {
+    unlockWrap.replaceChildren(
+      ...unlocks.map((u) => {
+        const card = el("div", null, "ach-card unlocked");
+        card.appendChild(el("div", u.title, "ach-title"));
+        const meta = el("div", null, "ach-meta");
+        meta.appendChild(el("span", u.game_name || "Global", "badge"));
+        meta.appendChild(
+          el("span", SOURCE_LABELS[u.source] || u.source, `badge src-${u.source}`)
+        );
+        meta.appendChild(el("span", u.verification_level, "badge muted"));
+        card.appendChild(meta);
+        if (u.description) card.appendChild(el("div", u.description, "small muted"));
+        card.appendChild(el("div", `Unlocked ${fmtTime(u.unlocked_at)}`, "small muted"));
+        return card;
+      })
+    );
+  }
+
+  const progress = data.progress.filter((p) => matchGame(p.game_id));
+  const progWrap = document.getElementById("progress-list");
+  if (progress.length === 0) {
+    progWrap.replaceChildren(el("p", "Register a game to track Layer 1 rule progress.", "muted"));
+  } else {
+    // Show unlocked-ready / highest progress first
+    const sorted = [...progress].sort((a, b) => Number(a.unlocked) - Number(b.unlocked) || b.fraction - a.fraction);
+    progWrap.replaceChildren(
+      ...sorted.slice(0, 60).map((p) => {
+        const card = el("div", null, `ach-card ${p.unlocked ? "unlocked" : ""}`);
+        card.appendChild(el("div", p.title, "ach-title"));
+        const meta = el("div", null, "ach-meta");
+        meta.appendChild(el("span", p.game_name || "Global", "badge"));
+        meta.appendChild(el("span", p.unlocked ? "Unlocked" : `${Math.round(p.fraction * 100)}%`, "badge"));
+        card.appendChild(meta);
+        if (p.description) card.appendChild(el("div", p.description, "small muted"));
+        const track = el("div", null, "progress-track");
+        const fill = el("div", null, `progress-fill ${p.unlocked ? "done" : ""}`);
+        fill.style.width = `${Math.round(p.fraction * 100)}%`;
+        track.appendChild(fill);
+        card.appendChild(track);
+        card.appendChild(
+          el("div", `${fmtProgressValue(p.current, p.unit)} / ${fmtProgressValue(p.target, p.unit)}`, "small muted")
+        );
+        return card;
+      })
+    );
+  }
 }
 
 async function getJson(url) {
@@ -136,20 +311,169 @@ async function getJson(url) {
   return res.json();
 }
 
+async function ensureCsrfToken() {
+  if (!state.csrfToken) {
+    const data = await getJson("/api/csrf");
+    state.csrfToken = data.csrf_token;
+  }
+  return state.csrfToken;
+}
+
+async function postAction(url, body) {
+  const token = await ensureCsrfToken();
+  const res = await fetch(url, {
+    method: "POST",
+    credentials: "same-origin",
+    headers: {
+      "Content-Type": "application/json",
+      "X-CSRF-Token": token,
+    },
+    body: JSON.stringify(body),
+  });
+  const data = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
+  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+  return data;
+}
+
 async function refresh() {
   const status = document.getElementById("status");
   try {
-    const [summary, sessions] = await Promise.all([
+    const [summary, sessions, achievements] = await Promise.all([
       getJson("/api/summary"),
       getJson(`/api/sessions?days=${STRIP_DAYS + 1}`),
+      getJson("/api/achievements"),
     ]);
-    renderSummary(summary);
-    renderSessions(sessions);
-    status.textContent = `Updated ${new Date().toLocaleTimeString()}`;
+    state.summary = summary;
+    state.sessions = sessions;
+    state.achievements = achievements;
+    state.snapshotAtMs = Date.now();
+    syncGameSelects();
+    renderOverview();
+    renderAchievements();
+    status.textContent = `Synced ${new Date().toLocaleTimeString()} (local-only, CSRF enabled)`;
   } catch (err) {
     status.textContent = `Could not load data: ${err.message}`;
   }
 }
 
+function wireEvents() {
+  // Tabs
+  for (const btn of document.querySelectorAll(".tab")) {
+    btn.addEventListener("click", () => {
+      const target = btn.dataset.tab;
+      for (const b of document.querySelectorAll(".tab")) {
+        b.classList.toggle("active", b === btn);
+      }
+      for (const panel of document.querySelectorAll(".tab-panel")) {
+        panel.classList.toggle("hidden", panel.id !== `tab-${target}`);
+      }
+    });
+  }
+
+  document.getElementById("game-search").addEventListener("input", (e) => {
+    state.gameSearch = e.target.value;
+    renderOverview();
+  });
+  document.getElementById("ach-game-filter").addEventListener("change", (e) => {
+    state.achGameFilter = e.target.value;
+    renderAchievements();
+  });
+  document.getElementById("ach-source-filter").addEventListener("change", (e) => {
+    state.achSourceFilter = e.target.value;
+    renderAchievements();
+  });
+
+  const runEvaluate = async () => {
+    try {
+      const res = await postAction("/api/actions/evaluate", {});
+      showToast(
+        res.unlocked_count > 0
+          ? `Unlocked ${res.unlocked_count} new achievement(s)!`
+          : "Evaluated rules: no new unlocks.",
+        true
+      );
+      await refresh();
+    } catch (err) {
+      showToast(err.message, false);
+    }
+  };
+  document.getElementById("btn-evaluate").addEventListener("click", runEvaluate);
+  document.getElementById("btn-evaluate-manage").addEventListener("click", runEvaluate);
+
+  document.getElementById("btn-backup").addEventListener("click", async () => {
+    try {
+      const res = await postAction("/api/actions/backup", {});
+      const msg = `Backup created: ${res.filename} (${res.size_bytes} bytes)`;
+      document.getElementById("backup-info").textContent = msg;
+      showToast(msg, true);
+    } catch (err) {
+      showToast(err.message, false);
+    }
+  });
+
+  document.getElementById("form-add-game").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    try {
+      const res = await postAction("/api/actions/add-game", {
+        name: fd.get("name"),
+        process_name: fd.get("process_name") || null,
+        install_dir: fd.get("install_dir") || null,
+        exe_path: fd.get("exe_path") || null,
+        alias: fd.get("alias") || null,
+      });
+      e.target.reset();
+      showToast(`Added game "${res.name}" (id ${res.game_id})`, true);
+      await refresh();
+    } catch (err) {
+      showToast(err.message, false);
+    }
+  });
+
+  document.getElementById("form-manual-ach").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    const rawGid = fd.get("game_id");
+    try {
+      const res = await postAction("/api/actions/manual-achievement", {
+        game_id: rawGid === "global" ? null : Number(rawGid),
+        title: fd.get("title"),
+        description: fd.get("description") || null,
+      });
+      e.target.reset();
+      showToast(
+        res.created
+          ? `Recorded manual achievement "${res.title}" (self_reported)`
+          : `Achievement "${res.title}" was already unlocked.`,
+        true
+      );
+      await refresh();
+    } catch (err) {
+      showToast(err.message, false);
+    }
+  });
+
+  document.getElementById("form-rename-game").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    try {
+      const res = await postAction("/api/actions/rename-game", {
+        game_id: Number(fd.get("game_id")),
+        new_name: fd.get("new_name"),
+      });
+      e.target.reset();
+      showToast(`Renamed game to "${res.name}"`, true);
+      await refresh();
+    } catch (err) {
+      showToast(err.message, false);
+    }
+  });
+}
+
+wireEvents();
+ensureCsrfToken().catch(() => {});
 refresh();
 setInterval(refresh, REFRESH_MS);
+setInterval(() => {
+  if (liveExtraSeconds() > 0) renderOverview();
+}, TICK_MS);

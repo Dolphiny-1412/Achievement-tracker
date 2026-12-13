@@ -138,3 +138,165 @@ def test_index_has_no_inline_script_or_style() -> None:
     html = (UI_DIR / "index.html").read_text(encoding="utf-8")
     assert "<script>" not in html
     assert "style=" not in html
+
+
+def post_json(
+    srv,
+    path: str,
+    payload: dict | bytes = None,
+    *,
+    token: str | None = None,
+    headers: dict[str, str] | None = None,
+    content_type: str = "application/json",
+):
+    port = srv.server_address[1]
+    body = payload if isinstance(payload, bytes) else json.dumps(payload if payload is not None else {}).encode("utf-8")
+    client = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        client.putrequest("POST", path, skip_host=True)
+        client.putheader("Host", f"127.0.0.1:{port}")
+        client.putheader("Content-Type", content_type)
+        client.putheader("Content-Length", str(len(body)))
+        if token is not None:
+            client.putheader("X-CSRF-Token", token)
+        for k, v in (headers or {}).items():
+            client.putheader(k, v)
+        client.endheaders(body)
+        resp = client.getresponse()
+        return resp.status, dict(resp.getheaders()), resp.read()
+    finally:
+        client.close()
+
+
+def test_achievements_endpoint_shows_unlocks_and_progress(server, conn, clock) -> None:
+    gid = add_game(conn, "Zenless Zone Zero", clock=clock)
+    add_executable(conn, gid, process_name="ZenlessZoneZero.exe", clock=clock)
+    provider = FakeProcessProvider([ProcessInfo(1, "ZenlessZoneZero.exe", None, 1.0)])
+    tracker = SessionTracker(conn, provider, clock=clock)
+    tracker.poll()
+    clock.advance(900)  # 15m -> 25% of 1h rule
+    tracker.poll()
+
+    # Evaluate via CSRF-authenticated POST action
+    csrf = json.loads(request(server, path="/api/csrf")[2])["csrf_token"]
+    st, _, eval_body = post_json(server, "/api/actions/evaluate", {}, token=csrf)
+    assert st == 200
+    assert json.loads(eval_body)["unlocked_count"] == 2
+
+    status, _, body = request(server, path="/api/achievements")
+    assert status == 200
+    data = json.loads(body)
+    assert data["counts_by_source"] == {"tracker_auto": 2}
+    h1 = next(p for p in data["progress"] if p["key"] == "playtime_1h" and p["game_id"] == gid)
+    assert h1["current"] == pytest.approx(900)
+    assert h1["target"] == pytest.approx(3600)
+    assert h1["fraction"] == pytest.approx(0.25)
+    assert h1["unlocked"] is False
+
+
+def test_action_endpoints_require_valid_csrf_origin_and_json(server) -> None:
+    csrf = json.loads(request(server, path="/api/csrf")[2])["csrf_token"]
+    payload = {"name": "New Game", "process_name": "new.exe"}
+
+    # GET on action route -> 405 Allow: POST
+    st, hdrs, _ = request(server, method="GET", path="/api/actions/add-game")
+    assert st == 405 and hdrs["Allow"] == "POST"
+
+    # Missing or wrong CSRF token -> 403
+    assert post_json(server, "/api/actions/add-game", payload, token=None)[0] == 403
+    assert post_json(server, "/api/actions/add-game", payload, token="wrong")[0] == 403
+
+    # Foreign Origin / Sec-Fetch-Site -> 403
+    assert (
+        post_json(
+            server,
+            "/api/actions/add-game",
+            payload,
+            token=csrf,
+            headers={"Origin": "https://evil.example"},
+        )[0]
+        == 403
+    )
+    assert (
+        post_json(
+            server,
+            "/api/actions/add-game",
+            payload,
+            token=csrf,
+            headers={"Sec-Fetch-Site": "cross-site"},
+        )[0]
+        == 403
+    )
+
+    # Non-JSON Content-Type -> 415
+    assert (
+        post_json(
+            server,
+            "/api/actions/add-game",
+            payload,
+            token=csrf,
+            content_type="application/x-www-form-urlencoded",
+        )[0]
+        == 415
+    )
+
+    # Oversized body -> 413
+    assert post_json(server, "/api/actions/add-game", b"{" + b"a" * 20000 + b"}", token=csrf)[0] == 413
+
+
+def test_authenticated_add_rename_manual_achievement_and_backup(server, db_path: Path) -> None:
+    csrf = json.loads(request(server, path="/api/csrf")[2])["csrf_token"]
+    port = server.server_address[1]
+    same_origin = {"Origin": f"http://127.0.0.1:{port}", "Sec-Fetch-Site": "same-origin"}
+
+    # Add game
+    st, _, body = post_json(
+        server,
+        "/api/actions/add-game",
+        {"name": "Balatro", "process_name": "Balatro.exe", "alias": "Bala"},
+        token=csrf,
+        headers=same_origin,
+    )
+    assert st == 201
+    gid = json.loads(body)["game_id"]
+
+    # Rename game
+    st, _, body = post_json(
+        server,
+        "/api/actions/rename-game",
+        {"game_id": gid, "new_name": "Balatro (PC)"},
+        token=csrf,
+        headers=same_origin,
+    )
+    assert st == 200
+    assert json.loads(body)["name"] == "Balatro (PC)"
+
+    # Record manual achievement (and confirm idempotency on repeat)
+    st1, _, body1 = post_json(
+        server,
+        "/api/actions/manual-achievement",
+        {"game_id": gid, "title": "Won Gold Stake", "description": "Cleared Ante 8"},
+        token=csrf,
+        headers=same_origin,
+    )
+    assert st1 == 201
+    d1 = json.loads(body1)
+    assert d1["created"] is True
+    assert d1["source"] == "tracker_manual"
+    assert d1["verification_level"] == "self_reported"
+
+    st2, _, body2 = post_json(
+        server,
+        "/api/actions/manual-achievement",
+        {"game_id": gid, "title": "Won Gold Stake"},
+        token=csrf,
+        headers=same_origin,
+    )
+    assert st2 == 200 and json.loads(body2)["created"] is False
+
+    # Create live backup via action endpoint
+    st3, _, body3 = post_json(server, "/api/actions/backup", {}, token=csrf, headers=same_origin)
+    assert st3 == 200
+    bkp = json.loads(body3)
+    assert bkp["ok"] is True and bkp["size_bytes"] > 0
+    assert (db_path.parent / "backups" / bkp["filename"]).is_file()

@@ -47,7 +47,7 @@ detection; recording is idempotent so re-delivery is harmless.
 | `verification.py` | Pure verification/validation (operation (c)) for untrusted connector NDJSON messages (token, schema, size/depth bounds). |
 | `connector.py` | Loopback-only TCP NDJSON server (`127.0.0.1`, per-session 256-bit random token, timeout & connection cap). See `02-connector-protocol.md`. |
 | `cli.py` | `add-game`, `add-rule`, `rename-game`, `relocate-drive`, `list-games`, `scan`, `processes`, `monitor`, `sessions`, `evaluate`, `achievements`, `status`, `backup`, `restore`, `export`, `connector`, `serve`. |
-| `server.py`, `ui/` | Read-only dashboard. |
+| `server.py`, `ui/` | Local browser-tab dashboard with achievement views, progress bars, live 1s ticker, and CSRF-protected `POST /api/actions/*`. |
 | `paths.py` | Installed (`%LOCALAPPDATA%\AchievementTracker`) vs portable (`<app_root>/data/` when `portable.flag` exists), or `$ACHIEVEMENT_TRACKER_DB`. |
 
 ## Key data invariants (enforced by the schema, not just code)
@@ -74,12 +74,12 @@ detection; recording is idempotent so re-delivery is harmless.
 ## Dashboard security
 
 - Binds to `127.0.0.1` only; other bind hosts raise.
-- GET only; other methods → 405.
 - `Host` must be `127.0.0.1:<port>` or `localhost:<port>` (DNS-rebinding defence) → else 403.
-- CSP `default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'`
+- Read routes (`/`, `/api/summary`, `/api/sessions`, `/api/achievements`, `/api/csrf`) are strictly GET-only (other methods → 405) and open `PRAGMA query_only` SQLite connections.
+- State-changing routes live strictly under `POST /api/actions/*` and require a valid per-session random `X-CSRF-Token` (constant-time check), same-origin `Origin`/`Sec-Fetch-Site`, `Content-Type: application/json`, and <= 16 KiB body.
+- CSP `default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; form-action 'none'; frame-ancestors 'none'`
   plus `nosniff`, `X-Frame-Options: DENY`, `no-referrer`, `no-store`.
 - No external fonts/scripts; UI sets text via `textContent` only.
-- Each request uses its own `PRAGMA query_only` connection.
 
 ## Anti-cheat policy
 
@@ -95,5 +95,4 @@ Anti-cheat titles (Vanguard, EAC, BattlEye) get process-list detection only.
 
 ## Planned (design only)
 
-- **UI improvements** (milestone 4): achievement views, live timers, CSRF-protected local editing.
-- **Optional Layer 3 adapters** (milestone 5): Steam Web API, RetroAchievements, plugin manifest isolation.
+- **Optional Layer 3 adapters** (milestone 5): Steam Web API, RetroAchievements, plugin manifest isolation (disabled by default), Windows credential storage research.

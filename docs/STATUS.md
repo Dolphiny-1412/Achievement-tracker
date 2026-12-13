@@ -10,8 +10,8 @@ Last updated: 2026-12-13
 
 ## Summary
 
-- **Current phase:** Milestone 3 (Backup, Restore & Portable Mode) — **COMPLETE (167 tests passing)**.
-- **Next milestone:** Milestone 4 — Dashboard UI improvements (achievement views, live timer, CSRF-protected safe local editing).
+- **Current phase:** Milestone 4 (Dashboard UI Improvements & CSRF-Protected Local Actions) — **COMPLETE (170 tests passing)**.
+- **Next milestone:** Milestone 5 — Optional Layer 3 adapters (pre-build research first, plugin manifest & disabled-by-default isolation, Steam read-only adapter, RetroAchievements adapter).
 
 ## Completed
 
@@ -19,8 +19,8 @@ Last updated: 2026-12-13
   - `timeutil.py`: fixed-width UTC ISO timestamps (`YYYY-MM-DDTHH:MM:SS.mmmZ`), naive-datetime rejection.
   - `db.py` + `migrations/001_initial.sql`, `002_session_heartbeat.sql`, `003_install_dir.sql`: SQLite connection (`foreign_keys=ON`, `WAL`, `busy_timeout`), explicit `BEGIN IMMEDIATE` transactions, transactional migrations with `PRAGMA user_version` (currently v3), refusal of newer schemas, schema-level invariants (one active session per game, `ended_at >= started_at`, one unlock per achievement, constrained provenance columns).
   - `events.py`: `record_event()` with `idempotency_key` deduplication (first delivery wins).
-  - `rules.py` + `rulesets/default_rules.json`: Milestone 1 declarative JSON rule definitions (`first_launch`, `total_playtime_seconds`, `session_count`, `daily_streak`; `per_game` and `global` scopes), strict validation (no `eval`, no user Python), and pure `evaluate_rules()`.
-  - `unlocks.py`: transactional `evaluate_database()`, `record_rule_matches()`, `record_connector_event()`, and `list_unlocks()` recording strict provenance (`tracker_auto`/`rule_derived`/`rules_engine` vs `game_connector`/`connector_reported`/`connector`) with primary-key and idempotency-key deduplication.
+  - `rules.py` + `rulesets/default_rules.json`: Milestone 1 declarative JSON rule definitions (`first_launch`, `total_playtime_seconds`, `session_count`, `daily_streak`; `per_game` and `global` scopes), strict validation (no `eval`, no user Python), pure `evaluate_rules()`, and `compute_rule_progress()`.
+  - `unlocks.py`: transactional `evaluate_database()`, `record_rule_matches()`, `record_connector_event()`, `record_manual_achievement()`, and `list_unlocks()` recording strict provenance (`tracker_auto`/`rule_derived` vs `game_connector`/`connector_reported` vs `tracker_manual`/`self_reported`) with primary-key and idempotency-key deduplication.
   - `verification.py`: Milestone 2 pure verification/validation layer (operation (c)) — size cap (16 KiB), UTF-8/JSON checks, protocol v1 schema, constant-time token verification (`hmac.compare_digest`), unknown-field rejection, token dropped before recording.
   - `connector.py`: loopback-only TCP NDJSON server (`127.0.0.1`, per-session 256-bit random token, 5s socket timeout, 16-connection ceiling, `allow_reuse_address=False`).
   - `sdk/python_connector_client.py` + `fixtures/test_game.py`: zero-dependency protocol v1 client and runnable fake test game (`--auto` or interactive).
@@ -30,7 +30,7 @@ Last updated: 2026-12-13
   - `backup.py`: Milestone 3 safe online SQLite backup (`sqlite3.Connection.backup()` + `PRAGMA integrity_check` + atomic replace), verified restore (with automatic pre-restore safety backup and auto-migration of older schemas), and versioned JSON export (`export_version: 1`).
   - `sessions.py`: `SessionTracker.recover()` / `poll()`, `(pid, create_time)` process identity, heartbeat (`last_seen_at`), `end_grace_seconds` (default 10s), `pending` for ambiguous multi-game matches, no-op on provider failure, `playtime_seconds()`.
   - `paths.py` + `cli.py`: portable mode (`portable.flag` next to app switches only base data dir to `<app>/data/`), `add-game`, `add-rule`, `rename-game`, `relocate-drive`, `list-games`, `scan`, `processes`, `monitor`, `sessions`, `evaluate`, `achievements`, `status`, `backup`, `restore`, `export`, `connector`, `serve [--with-monitor] [--with-connector] [--port] [--no-browser]`.
-  - `server.py` + `ui/`: read-only loopback dashboard (GET-only, `Host`-header allowlist, strict CSP, `PRAGMA query_only`, no external assets, `textContent`-only DOM rendering).
+  - `server.py` + `ui/`: Milestone 4 local browser-tab dashboard — loopback bind, `Host`-header allowlist, strict CSP (`form-action 'none'`, no external calls, `textContent`-only DOM), read-only GET APIs (`/api/summary`, `/api/sessions`, `/api/achievements`, `/api/csrf`), smooth 1s client-side active session ticker, achievement views with provenance badges & Layer 1 progress bars, and CSRF-authenticated `POST /api/actions/*` (add/rename game, record manual achievement, evaluate rules, create live online backup).
 - **Documentation:** `docs/architecture/01-stack-and-architecture.md`, `docs/architecture/02-connector-protocol.md`, `docs/research/01-feasibility-matrix.md`.
 
 ## Step 0: Windows Verification Results
@@ -80,6 +80,14 @@ Environment: Windows (win32), Python 3.13.5 (`C:\Users\youss\AppData\Local\Progr
 | Full automated test suite (`pytest`) | **VERIFIED** | `167 passed in 11.21s` (157 existing + 10 new tests in `tests/test_backup_portable.py` covering `portable.flag` base-dir switching, live online SQLite backup while WAL connection is open, verified restore with pre-restore safety backup, corrupt/empty/newer-schema rejection, v2→v3 auto-migration on restore, versioned JSON export, `{DRIVE}:\` matching + `relocate-drive`, and CLI end-to-end). |
 | Physical USB stick / two-PC portable drive test | **NOT RUN** | Requires copying the app + `portable.flag` onto an actual USB drive and running on a second machine or remounted drive letter. |
 
+## Milestone 4: Dashboard UI Improvements Results
+
+| Check | Status | Details |
+|---|---|---|
+| Full automated test suite (`pytest`) | **VERIFIED** | `170 passed in 11.26s` (167 existing + 3 comprehensive new test suites in `tests/test_server.py` covering `/api/achievements` + progress fractions, CSRF token + `Origin`/`Sec-Fetch-Site`/`Content-Type`/body-size rejection, and authenticated `add-game`, `rename-game`, `manual-achievement`, `evaluate`, and `backup` actions; all CSP, no-external-URL, and no-`innerHTML` tests remain green). |
+| Visual inspection & interactive click-through in owner's browser (`achievement-tracker serve --with-monitor`) | **NOT RUN** | Ready for owner to open `http://127.0.0.1:8765/` and try the Overview, Achievements, and Manage tabs live. |
+
 ## Next Actions
 
-1. Begin **Milestone 4: Dashboard UI improvements** — achievement views with provenance badges & progress bars, smooth 1s client-side active session timer, and safe local editing protected by per-session CSRF tokens (keeping loopback bind, Host allowlist, and strict CSP).
+1. Owner tests the upgraded dashboard at `http://127.0.0.1:8765/` (`achievement-tracker serve --with-monitor`).
+2. Begin **Milestone 5: Optional Layer 3 adapters** — starting with confidence-labeled research (Steam Web API key & profile privacy, Windows credential storage via Credential Manager/DPAPI, RetroAchievements API, plugin manifest & disabled-by-default isolation) before writing adapter code.

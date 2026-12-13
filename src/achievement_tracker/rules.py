@@ -104,6 +104,24 @@ class RuleMatch:
     evidence: dict[str, Any]
 
 
+@dataclass(frozen=True)
+class RuleProgress:
+    """Current progress of one rule for a game (or global scope)."""
+
+    rule: Rule
+    game_id: int | None
+    current: float
+    target: float
+    unit: str  # "launches" | "seconds" | "sessions" | "days"
+    satisfied: bool
+
+    @property
+    def fraction(self) -> float:
+        if self.target <= 0:
+            return 1.0 if self.satisfied else 0.0
+        return min(1.0, max(0.0, self.current / self.target))
+
+
 # -- Parsing & strict validation ----------------------------------------------
 
 
@@ -358,6 +376,70 @@ def _evaluate_condition(
     if isinstance(cond, DailyStreakCondition):
         return _eval_daily_streak(ordered, cond)
     raise AssertionError(f"unhandled condition: {cond!r}")  # pragma: no cover
+
+
+def _max_daily_streak(ordered: Sequence[SessionFact]) -> int:
+    days: set[date] = set()
+    for s in ordered:
+        for d, _ in _session_utc_days(s):
+            days.add(d)
+    if not days:
+        return 0
+    best = 0
+    run = 0
+    prev: date | None = None
+    for d in sorted(days):
+        if prev is not None and d == prev + timedelta(days=1):
+            run += 1
+        else:
+            run = 1
+        prev = d
+        if run > best:
+            best = run
+    return best
+
+
+def _progress_for_condition(
+    ordered: Sequence[SessionFact], cond: Condition
+) -> tuple[float, float, str, bool]:
+    if isinstance(cond, FirstLaunchCondition):
+        count = 1.0 if ordered else 0.0
+        return count, 1.0, "launches", bool(ordered)
+    if isinstance(cond, TotalPlaytimeCondition):
+        total = round(sum(s.duration_seconds for s in ordered), 3)
+        return total, float(cond.min_seconds), "seconds", total >= cond.min_seconds
+    if isinstance(cond, SessionCountCondition):
+        qualifying = sum(1 for s in ordered if s.duration_seconds >= cond.min_session_seconds)
+        return float(qualifying), float(cond.min_sessions), "sessions", qualifying >= cond.min_sessions
+    if isinstance(cond, DailyStreakCondition):
+        best = _max_daily_streak(ordered)
+        return float(best), float(cond.min_days), "days", best >= cond.min_days
+    raise AssertionError(f"unhandled condition: {cond!r}")  # pragma: no cover
+
+
+def compute_rule_progress(
+    rules: Sequence[Rule],
+    sessions: Sequence[SessionFact],
+    *,
+    game_ids: Iterable[int] | None = None,
+) -> list[RuleProgress]:
+    """Pure computation of current progress toward every rule."""
+    ordered_all = sorted(sessions, key=lambda s: (s.started_at, s.session_id))
+    by_game: dict[int, list[SessionFact]] = {}
+    for s in ordered_all:
+        by_game.setdefault(s.game_id, []).append(s)
+
+    target_games = sorted(set(by_game.keys()) | (set(game_ids) if game_ids is not None else set()))
+    items: list[RuleProgress] = []
+    for rule in rules:
+        if rule.scope == "global":
+            cur, tgt, unit, sat = _progress_for_condition(ordered_all, rule.condition)
+            items.append(RuleProgress(rule, None, cur, tgt, unit, sat))
+        else:
+            for gid in target_games:
+                cur, tgt, unit, sat = _progress_for_condition(by_game.get(gid, ()), rule.condition)
+                items.append(RuleProgress(rule, gid, cur, tgt, unit, sat))
+    return items
 
 
 def evaluate_rules(

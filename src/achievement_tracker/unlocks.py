@@ -34,6 +34,10 @@ CONNECTOR_SOURCE = "game_connector"
 CONNECTOR_VERIFICATION_LEVEL = "connector_reported"
 CONNECTOR_ORIGIN = "connector"
 
+MANUAL_SOURCE = "tracker_manual"
+MANUAL_VERIFICATION_LEVEL = "self_reported"
+MANUAL_ORIGIN = "manual"
+
 
 class UnknownGameError(LookupError):
     """Connector referenced a game that is not registered in the tracker."""
@@ -204,6 +208,77 @@ def record_connector_event(
             unlocked=(cur.rowcount == 1),
             achievement_id=achievement_id,
         )
+
+
+def record_manual_achievement(
+    conn: sqlite3.Connection,
+    *,
+    game_id: int | None,
+    key: str,
+    title: str,
+    description: str | None = None,
+    clock: Clock = utc_now,
+) -> tuple[UnlockRecord, bool]:
+    """Record a self-reported manual achievement inside one transaction.
+
+    Returns ``(unlock_record, created)``. Manual achievements are always tagged
+    ``source='tracker_manual'``, ``verification_level='self_reported'``,
+    ``origin='manual'`` so they remain distinct from rules and imports.
+    """
+    clean_key = key.strip()
+    clean_title = title.strip()
+    clean_desc = description.strip() if description and description.strip() else None
+    if not clean_key:
+        raise ValueError("achievement key must not be empty")
+    if not clean_title:
+        raise ValueError("achievement title must not be empty")
+    if game_id is not None:
+        exists = conn.execute("SELECT 1 FROM games WHERE id = ?", (game_id,)).fetchone()
+        if exists is None:
+            raise UnknownGameError(f"no game with id {game_id}")
+
+    now = clock()
+    now_iso = to_iso(now)
+    scope_tag = f"game:{game_id}" if game_id is not None else "global"
+    with transaction(conn):
+        achievement_id = _ensure_achievement(
+            conn,
+            game_id=game_id,
+            source=MANUAL_SOURCE,
+            key=clean_key,
+            title=clean_title,
+            description=clean_desc,
+            now_iso=now_iso,
+        )
+        event_id, _ = record_event(
+            conn,
+            idempotency_key=f"manual:{scope_tag}:{clean_key}",
+            event_type="manual_unlock",
+            source=MANUAL_ORIGIN,
+            game_id=game_id,
+            payload={"key": clean_key, "title": clean_title},
+            occurred_at=now,
+            clock=clock,
+        )
+        cur = conn.execute(
+            """
+            INSERT INTO achievement_unlocks
+                (achievement_id, unlocked_at, verification_level, origin, event_id, recorded_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT (achievement_id) DO NOTHING
+            """,
+            (
+                achievement_id,
+                now_iso,
+                MANUAL_VERIFICATION_LEVEL,
+                MANUAL_ORIGIN,
+                event_id,
+                now_iso,
+            ),
+        )
+        created = cur.rowcount == 1
+    records = _fetch_unlocks_by_ids(conn, [achievement_id])
+    return records[0], created
 
 
 def record_rule_matches(

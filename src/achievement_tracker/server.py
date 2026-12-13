@@ -1,21 +1,29 @@
-"""Read-only local dashboard server.
+"""Local dashboard server with achievement views and CSRF-protected actions.
 
 Security posture (the dashboard runs on a machine that also runs browsers):
 
 * Binds to 127.0.0.1 only; any other bind address is refused.
-* GET only. Every other method gets 405, so no request can change data.
-* Host-header allowlist: a malicious web page can point its own domain at
-  127.0.0.1 (DNS rebinding) and then read responses as "same origin". The
-  browser still sends that domain in ``Host``, so anything other than
-  ``127.0.0.1:<port>`` / ``localhost:<port>`` is rejected.
+* Host-header allowlist: rejects DNS-rebinding attempts (anything other than
+  ``127.0.0.1:<port>`` / ``localhost:<port>`` gets 403).
 * Strict Content-Security-Policy: same-origin scripts and styles only, no
-  inline code, no external fonts or network calls, no framing.
-* Each request opens its own ``query_only`` SQLite connection.
+  inline code, no external fonts or network calls, no framing, ``form-action 'none'``.
+* Read endpoints (``/``, ``/api/summary``, ``/api/sessions``, ``/api/achievements``,
+  ``/api/csrf``) are strictly GET-only (405 on any other method) and open
+  ``PRAGMA query_only = ON`` SQLite connections.
+* State-changing endpoints live under ``POST /api/actions/*`` only, and require:
+  1. Valid ``Host`` header
+  2. Same-origin ``Origin`` / ``Sec-Fetch-Site`` when sent by the browser
+  3. ``Content-Type: application/json`` (blocks HTML form POSTs)
+  4. Constant-time match on ``X-CSRF-Token`` against the per-session random token
+  5. Bounded JSON payload (<= 16 KiB)
 """
 
 from __future__ import annotations
 
+import hmac
 import json
+import re
+import secrets
 import sqlite3
 from datetime import timedelta
 from http import HTTPStatus
@@ -24,13 +32,24 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
+from .backup import BackupError, backup_database
+from .db import open_database, transaction
+from .paths import is_portable
+from .registry import RegistryError, add_alias, add_executable, add_game, rename_game
+from .rules import compute_rule_progress, load_default_rules
 from .timeutil import Clock, from_iso, to_iso, utc_now
+from .unlocks import (
+    UnknownGameError,
+    evaluate_database,
+    list_unlocks,
+    load_session_facts,
+    record_manual_achievement,
+)
 
 UI_DIR = Path(__file__).parent / "ui"
 ALLOWED_BIND_HOSTS = {"127.0.0.1", "localhost"}
-#: An open session whose heartbeat is older than this is shown as stale
-#: (monitor not running) rather than "playing now".
 STALE_AFTER_SECONDS = 30
+MAX_ACTION_BODY_BYTES = 16 * 1024
 
 CSP = (
     "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; "
@@ -50,16 +69,27 @@ STATIC_ROUTES = {
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
     "/style.css": ("style.css", "text/css; charset=utf-8"),
 }
+ACTION_ROUTES = frozenset(
+    {
+        "/api/actions/add-game",
+        "/api/actions/rename-game",
+        "/api/actions/manual-achievement",
+        "/api/actions/evaluate",
+        "/api/actions/backup",
+    }
+)
+_SLUG_RE = re.compile(r"[^a-z0-9]+")
 
 
 class DashboardServer(ThreadingHTTPServer):
     daemon_threads = True
-    allow_reuse_address = False  # do not silently share a port with another process
+    allow_reuse_address = False
 
     def __init__(self, port: int, db_path: Path, clock: Clock = utc_now) -> None:
         super().__init__(("127.0.0.1", port), DashboardHandler)
         self.db_path = Path(db_path)
         self.clock = clock
+        self.csrf_token = secrets.token_hex(32)
 
     @property
     def allowed_hosts(self) -> set[str]:
@@ -92,16 +122,32 @@ def _duration(start: str, stop: str | None) -> float:
 def build_summary(conn: sqlite3.Connection, clock: Clock = utc_now) -> dict[str, Any]:
     now = clock()
     stale_cutoff = to_iso(now - timedelta(seconds=STALE_AFTER_SECONDS))
+    unlock_counts: dict[int | None, int] = {}
+    total_unlocks = 0
+    for row in conn.execute(
+        """
+        SELECT a.game_id, count(*) AS cnt
+        FROM achievement_unlocks u
+        JOIN achievements a ON a.id = u.achievement_id
+        GROUP BY a.game_id
+        """
+    ):
+        gid = int(row["game_id"]) if row["game_id"] is not None else None
+        cnt = int(row["cnt"])
+        unlock_counts[gid] = cnt
+        total_unlocks += cnt
+
     games = []
     playing = []
     total = 0.0
     for g in conn.execute("SELECT id, name FROM games ORDER BY name COLLATE NOCASE"):
+        gid = int(g["id"])
         rows = conn.execute(
             """
             SELECT started_at, ended_at, last_seen_at FROM sessions
             WHERE game_id = ? ORDER BY started_at
             """,
-            (g["id"],),
+            (gid,),
         ).fetchall()
         playtime = sum(
             _duration(r["started_at"], r["ended_at"] or r["last_seen_at"]) for r in rows
@@ -113,10 +159,11 @@ def build_summary(conn: sqlite3.Connection, clock: Clock = utc_now) -> dict[str,
         )
         stale = bool(open_row) and (open_row["last_seen_at"] or open_row["started_at"]) < stale_cutoff
         entry = {
-            "id": g["id"],
+            "id": gid,
             "name": g["name"],
             "playtime_seconds": round(playtime, 3),
             "session_count": len(rows),
+            "unlock_count": unlock_counts.get(gid, 0),
             "last_played": last_played,
             "playing_now": bool(open_row) and not stale,
             "open_session_stale": stale,
@@ -125,7 +172,7 @@ def build_summary(conn: sqlite3.Connection, clock: Clock = utc_now) -> dict[str,
         if open_row is not None and not stale:
             playing.append(
                 {
-                    "game_id": g["id"],
+                    "game_id": gid,
                     "name": g["name"],
                     "started_at": open_row["started_at"],
                     "last_seen_at": open_row["last_seen_at"],
@@ -133,7 +180,9 @@ def build_summary(conn: sqlite3.Connection, clock: Clock = utc_now) -> dict[str,
             )
     return {
         "generated_at": to_iso(now),
+        "mode": "portable" if is_portable() else "installed",
         "total_playtime_seconds": round(total, 3),
+        "total_unlocks": total_unlocks,
         "games": games,
         "playing_now": playing,
     }
@@ -173,6 +222,60 @@ def build_sessions(
     }
 
 
+def build_achievements(conn: sqlite3.Connection, *, game_id: int | None = None) -> dict[str, Any]:
+    game_names = {int(r["id"]): r["name"] for r in conn.execute("SELECT id, name FROM games")}
+    unlocks = list_unlocks(conn, game_id=game_id)
+    unlocked_rule_keys = {
+        (u.game_id, u.key) for u in unlocks if u.source == "tracker_auto"
+    }
+    counts_by_source: dict[str, int] = {}
+    for u in unlocks:
+        counts_by_source[u.source] = counts_by_source.get(u.source, 0) + 1
+
+    facts = load_session_facts(conn)
+    target_ids = [game_id] if game_id is not None else sorted(game_names.keys())
+    raw_progress = compute_rule_progress(load_default_rules(), facts, game_ids=target_ids)
+    progress = []
+    for p in raw_progress:
+        if game_id is not None and p.game_id != game_id:
+            continue
+        progress.append(
+            {
+                "game_id": p.game_id,
+                "game_name": game_names.get(p.game_id) if p.game_id is not None else None,
+                "key": p.rule.key,
+                "title": p.rule.title,
+                "description": p.rule.description,
+                "current": p.current,
+                "target": p.target,
+                "unit": p.unit,
+                "fraction": round(p.fraction, 4),
+                "satisfied": p.satisfied,
+                "unlocked": (p.game_id, p.rule.key) in unlocked_rule_keys,
+            }
+        )
+
+    return {
+        "counts_by_source": counts_by_source,
+        "unlocks": [
+            {
+                "achievement_id": u.achievement_id,
+                "game_id": u.game_id,
+                "game_name": u.game_name,
+                "key": u.key,
+                "title": u.title,
+                "description": u.description,
+                "source": u.source,
+                "verification_level": u.verification_level,
+                "origin": u.origin,
+                "unlocked_at": u.unlocked_at,
+            }
+            for u in unlocks
+        ],
+        "progress": progress,
+    }
+
+
 def _int_param(query: dict[str, list[str]], name: str, default: int, lo: int, hi: int) -> int:
     values = query.get(name)
     if not values:
@@ -184,6 +287,21 @@ def _int_param(query: dict[str, list[str]], name: str, default: int, lo: int, hi
     if not lo <= value <= hi:
         raise ValueError(f"{name} must be between {lo} and {hi}")
     return value
+
+
+def _optional_int_param(query: dict[str, list[str]], name: str) -> int | None:
+    values = query.get(name)
+    if not values or not values[-1]:
+        return None
+    raw = values[-1]
+    if not raw.isdigit():
+        raise ValueError(f"{name} must be a whole number")
+    return int(raw)
+
+
+def _slug_key(title: str) -> str:
+    slug = _SLUG_RE.sub("_", title.strip().lower()).strip("_")
+    return slug[:80] or "manual_achievement"
 
 
 class DashboardHandler(BaseHTTPRequestHandler):
@@ -204,11 +322,14 @@ class DashboardHandler(BaseHTTPRequestHandler):
             filename, content_type = STATIC_ROUTES[route]
             self._send(HTTPStatus.OK, (UI_DIR / filename).read_bytes(), content_type)
             return
+        if route == "/api/csrf":
+            self._send_json(HTTPStatus.OK, {"csrf_token": self.server.csrf_token})
+            return
         if route == "/api/summary":
-            self._api(lambda conn, q: build_summary(conn, self.server.clock), parts.query)
+            self._api_read(lambda conn, q: build_summary(conn, self.server.clock), parts.query)
             return
         if route == "/api/sessions":
-            self._api(
+            self._api_read(
                 lambda conn, q: build_sessions(
                     conn,
                     days=_int_param(q, "days", 14, 1, 3650),
@@ -218,20 +339,196 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 parts.query,
             )
             return
+        if route == "/api/achievements":
+            self._api_read(
+                lambda conn, q: build_achievements(conn, game_id=_optional_int_param(q, "game_id")),
+                parts.query,
+            )
+            return
+        if route in ACTION_ROUTES:
+            self._send_json(
+                HTTPStatus.METHOD_NOT_ALLOWED,
+                {"error": "use POST with X-CSRF-Token"},
+                extra={"Allow": "POST"},
+            )
+            return
         self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+
+    def do_POST(self) -> None:  # noqa: N802
+        if not self._host_allowed():
+            self._send_json(HTTPStatus.FORBIDDEN, {"error": "host not allowed"})
+            return
+        route = urlsplit(self.path).path
+        if route not in ACTION_ROUTES:
+            self._send_json(
+                HTTPStatus.METHOD_NOT_ALLOWED, {"error": "read-only"}, extra={"Allow": "GET"}
+            )
+            return
+        if not self._origin_allowed():
+            self._send_json(HTTPStatus.FORBIDDEN, {"error": "cross-origin request rejected"})
+            return
+        if not self._csrf_valid():
+            self._send_json(HTTPStatus.FORBIDDEN, {"error": "missing or invalid CSRF token"})
+            return
+        ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+        if ctype != "application/json":
+            self._send_json(
+                HTTPStatus.UNSUPPORTED_MEDIA_TYPE, {"error": "Content-Type must be application/json"}
+            )
+            return
+        body = self._read_json_body()
+        if body is None:
+            return
+        self._dispatch_action(route, body)
 
     def _method_not_allowed(self) -> None:
         self._send_json(HTTPStatus.METHOD_NOT_ALLOWED, {"error": "read-only"}, extra={"Allow": "GET"})
 
-    do_POST = do_PUT = do_DELETE = do_PATCH = do_OPTIONS = do_HEAD = _method_not_allowed
+    do_PUT = do_DELETE = do_PATCH = do_OPTIONS = do_HEAD = _method_not_allowed
 
-    # -- helpers ------------------------------------------------------------
+    # -- action handlers ----------------------------------------------------
+
+    def _dispatch_action(self, route: str, body: dict[str, Any]) -> None:
+        try:
+            if route == "/api/actions/backup":
+                stamp = self.server.clock().strftime("%Y%m%d-%H%M%S")
+                dest = self.server.db_path.parent / "backups" / f"tracker-{stamp}.db"
+                res = backup_database(self.server.db_path, dest)
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "ok": True,
+                        "filename": res.destination.name,
+                        "size_bytes": res.size_bytes,
+                        "schema_version": res.schema_version,
+                    },
+                )
+                return
+
+            conn = open_database(self.server.db_path)
+            try:
+                if route == "/api/actions/add-game":
+                    name = _body_str(body, "name")
+                    proc = _body_opt_str(body, "process_name")
+                    exe = _body_opt_str(body, "exe_path")
+                    idir = _body_opt_str(body, "install_dir")
+                    alias = _body_opt_str(body, "alias")
+                    if not (proc or exe or idir):
+                        raise ValueError("provide process_name, exe_path, or install_dir")
+                    with transaction(conn):
+                        gid = add_game(conn, name, clock=self.server.clock)
+                        add_executable(
+                            conn, gid, process_name=proc, exe_path=exe, install_dir=idir, clock=self.server.clock
+                        )
+                        if alias:
+                            add_alias(conn, gid, alias)
+                    self._send_json(HTTPStatus.CREATED, {"ok": True, "game_id": gid, "name": name})
+                    return
+
+                if route == "/api/actions/rename-game":
+                    gid = _body_int(body, "game_id")
+                    new_name = _body_str(body, "new_name")
+                    rename_game(conn, gid, new_name)
+                    self._send_json(HTTPStatus.OK, {"ok": True, "game_id": gid, "name": new_name})
+                    return
+
+                if route == "/api/actions/manual-achievement":
+                    raw_gid = body.get("game_id")
+                    if raw_gid is None or raw_gid == "":
+                        gid = None
+                    elif isinstance(raw_gid, bool) or not isinstance(raw_gid, int):
+                        raise ValueError("game_id must be an integer or null")
+                    else:
+                        gid = raw_gid
+                    title = _body_str(body, "title")
+                    key = _body_opt_str(body, "key") or _slug_key(title)
+                    desc = _body_opt_str(body, "description")
+                    record, created = record_manual_achievement(
+                        conn, game_id=gid, key=key, title=title, description=desc, clock=self.server.clock
+                    )
+                    self._send_json(
+                        HTTPStatus.CREATED if created else HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "created": created,
+                            "achievement_id": record.achievement_id,
+                            "key": record.key,
+                            "title": record.title,
+                            "source": record.source,
+                            "verification_level": record.verification_level,
+                        },
+                    )
+                    return
+
+                if route == "/api/actions/evaluate":
+                    newly = evaluate_database(conn, clock=self.server.clock)
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "unlocked_count": len(newly),
+                            "unlocked": [
+                                {"game_name": u.game_name, "key": u.key, "title": u.title}
+                                for u in newly
+                            ],
+                        },
+                    )
+                    return
+            finally:
+                conn.close()
+        except (RegistryError, UnknownGameError, ValueError) as exc:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+        except BackupError as exc:
+            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
+        except sqlite3.Error:
+            self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "database error"})
+
+    # -- security & I/O helpers ---------------------------------------------
 
     def _host_allowed(self) -> bool:
         host = (self.headers.get("Host") or "").strip().lower()
         return host in self.server.allowed_hosts
 
-    def _api(self, build, query_string: str) -> None:
+    def _origin_allowed(self) -> bool:
+        host = (self.headers.get("Host") or "").strip().lower()
+        origin = (self.headers.get("Origin") or "").strip().lower()
+        if origin and origin != f"http://{host}":
+            return False
+        sfs = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        if sfs and sfs not in {"same-origin", "none"}:
+            return False
+        return True
+
+    def _csrf_valid(self) -> bool:
+        supplied = self.headers.get("X-CSRF-Token") or ""
+        return bool(supplied) and hmac.compare_digest(
+            supplied.encode("utf-8"), self.server.csrf_token.encode("utf-8")
+        )
+
+    def _read_json_body(self) -> dict[str, Any] | None:
+        raw_len = self.headers.get("Content-Length") or "0"
+        if not raw_len.isdigit():
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid Content-Length"})
+            return None
+        length = int(raw_len)
+        if length > MAX_ACTION_BODY_BYTES:
+            self._send_json(
+                HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                {"error": f"request body exceeds {MAX_ACTION_BODY_BYTES} bytes"},
+            )
+            return None
+        raw = self.rfile.read(length) if length else b"{}"
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid JSON body"})
+            return None
+        if not isinstance(data, dict):
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "JSON body must be an object"})
+            return None
+        return data
+
+    def _api_read(self, build, query_string: str) -> None:
         query = parse_qs(query_string, keep_blank_values=True)
         try:
             conn = _read_connection(self.server.db_path)
@@ -267,5 +564,27 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self.wfile.write(body)
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
-        # Quiet by default; request logs would only clutter the console.
         return
+
+
+def _body_str(body: dict[str, Any], field: str) -> str:
+    val = body.get(field)
+    if not isinstance(val, str) or not val.strip():
+        raise ValueError(f"{field} must be a non-empty string")
+    return val.strip()
+
+
+def _body_opt_str(body: dict[str, Any], field: str) -> str | None:
+    val = body.get(field)
+    if val is None:
+        return None
+    if not isinstance(val, str):
+        raise ValueError(f"{field} must be a string")
+    return val.strip() or None
+
+
+def _body_int(body: dict[str, Any], field: str) -> int:
+    val = body.get(field)
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise ValueError(f"{field} must be an integer")
+    return val
