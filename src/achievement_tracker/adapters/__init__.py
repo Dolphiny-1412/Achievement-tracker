@@ -64,7 +64,7 @@ class UrllibFetcher:
         )
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
-                return HttpResponse(status=int(resp.status), body=resp.read(2 * 1024 * 1024))
+                return HttpResponse(status=int(resp.status), body=resp.read(4 * 1024 * 1024))
         except urllib.error.HTTPError as exc:
             body = exc.read(256 * 1024) if exc.fp else b""
             return HttpResponse(status=int(exc.code), body=body)

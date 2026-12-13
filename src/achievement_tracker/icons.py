@@ -4,8 +4,8 @@ Why a local cache instead of remote image URLs in the dashboard:
 * Keeps the dashboard 100% offline with strict CSP (``img-src 'self'``).
 * Works from a USB drive in portable mode (stored under ``<data_dir>/cache/icons``).
 * Validates every downloaded file's magic bytes (PNG/JPEG/WebP/GIF only — never
-  SVG or HTML) and caps size at 512 KiB, so a remote CDN cannot inject script
-  or markup into the local origin.
+  SVG or HTML) and caps size at 2 MiB (enough for high-res 512x512 PS5 PNGs),
+  so a remote CDN cannot inject script or exhaust disk/memory.
 """
 
 from __future__ import annotations
@@ -21,7 +21,7 @@ from urllib.parse import urlsplit
 from .adapters import AdapterError, HttpFetcher, UrllibFetcher
 from .db import transaction
 
-MAX_ICON_BYTES = 512 * 1024
+MAX_ICON_BYTES = 2 * 1024 * 1024
 
 ALLOWED_ICON_HOSTS = frozenset(
     {
