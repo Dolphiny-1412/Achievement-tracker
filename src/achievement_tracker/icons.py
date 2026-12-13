@@ -88,6 +88,26 @@ def is_safe_cached_relpath(relpath: str) -> bool:
     return bool(_SAFE_SEGMENT.match(parts[0]) and _SAFE_FILENAME.match(parts[1]))
 
 
+def _candidate_icon_urls(clean_url: str) -> list[str]:
+    """Return primary URL plus official CDN fallbacks for legacy Steam hosts.
+
+    Steam's GetSchemaForGame/v2 still returns legacy ``steamcdn-a.akamaihd.net``
+    URLs that return HTTP 404 for newer games; the identical path is served by
+    ``community.fastly.steamstatic.com`` / ``community.akamai.steamstatic.com``.
+    """
+    parts = urlsplit(clean_url)
+    host = (parts.hostname or "").lower()
+    if host in {"steamcdn-a.akamaihd.net", "media.steampowered.com"} and parts.path.startswith(
+        "/steamcommunity/"
+    ):
+        return [
+            f"https://community.fastly.steamstatic.com{parts.path}",
+            f"https://community.akamai.steamstatic.com{parts.path}",
+            clean_url,
+        ]
+    return [clean_url]
+
+
 def download_icon(
     url: str,
     *,
@@ -112,7 +132,12 @@ def download_icon(
             return f"{plat}/{existing.name}", False
 
     http = fetcher or UrllibFetcher(ALLOWED_ICON_HOSTS, allowed_suffixes=ALLOWED_ICON_HOST_SUFFIXES)
-    resp = http.get(clean_url, timeout=15.0)
+    resp = None
+    for candidate in _candidate_icon_urls(clean_url):
+        resp = http.get(candidate, timeout=15.0)
+        if resp.status == 200:
+            break
+    assert resp is not None
     if resp.status != 200:
         raise AdapterError(f"icon fetch failed (HTTP {resp.status})")
     if len(resp.body) > MAX_ICON_BYTES:

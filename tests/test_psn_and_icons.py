@@ -93,6 +93,17 @@ def test_icon_download_validates_host_format_and_size(tmp_path: Path) -> None:
     rel_p, _ = download_icon("https://psn-rsc.prod.dl.playstation.net/b.jpg", platform="psn", cache_dir=cache, fetcher=cdn_fetcher)
     assert rel_s.startswith("steam/") and rel_p.startswith("psn/")
 
+    # Legacy steamcdn-a.akamaihd.net /steamcommunity/... automatically falls back to community.fastly.steamstatic.com
+    legacy_fetcher = FakeHttpFetcher({"community.fastly.steamstatic.com": HttpResponse(200, FAKE_JPG)})
+    rel_legacy, _ = download_icon(
+        "https://steamcdn-a.akamaihd.net/steamcommunity/public/images/apps/4115450/abc.jpg",
+        platform="steam",
+        cache_dir=cache,
+        fetcher=legacy_fetcher,
+    )
+    assert rel_legacy.endswith(".jpg")
+    assert legacy_fetcher.calls[0].startswith("https://community.fastly.steamstatic.com/steamcommunity/")
+
     # SVG / HTML rejected even from an allowlisted host (prevents XSS)
     svg_fetcher = FakeHttpFetcher(
         {"steamcdn": HttpResponse(200, b"<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>")}

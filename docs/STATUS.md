@@ -105,9 +105,10 @@ Environment: Windows (win32), Python 3.13.5 (`C:\Users\youss\AppData\Local\Progr
 
 | Check | Status | Details |
 |---|---|---|
-| Full automated test suite (`pytest`) | **VERIFIED** | `192 passed in 12.37s` (187 existing + 5 new end-to-end test suites in `tests/test_psn_and_icons.py` covering CDN host/SVG/size rejection + resumable icon caching, Steam schema-only sync + local `/api/icons/...` serving & traversal rejection, PSN disabled-by-default & expired NPSSO errors, cross-progression unification of Zenless Zone Zero + console-only Astro Bot with Bronze/Gold/Platinum grades, and offline PSN JSON import + `--console` / `link-game` CLI). |
+| Full automated test suite (`pytest`) | **VERIFIED** | `194 passed in 12.16s` (including tests for CDN host/SVG/size rejection, resumable icon caching, Steam legacy `steamcdn-a.akamaihd.net` → `community.fastly.steamstatic.com` CDN fallback, Steam schema-only sync + local `/api/icons/...` serving & traversal rejection, PSN disabled-by-default & expired NPSSO errors, cross-progression unification of Zenless Zone Zero + console-only Astro Bot with Bronze/Gold/Platinum grades, and offline PSN JSON import + `--console` / `link-game` CLI). |
+| Live Steam CDN icon host diagnosis (`steamcdn-a.akamaihd.net` → `community.fastly.steamstatic.com`) | **VERIFIED** | Confirmed Valve's `GetSchemaForGame/v2` still returns legacy `steamcdn-a.akamaihd.net/steamcommunity/public/images/apps/...` URLs which return HTTP 404 for newer games (e.g. Phantom Blade Zero AppID `4115450`), while the exact same path on `community.fastly.steamstatic.com` / `community.akamai.steamstatic.com` returns HTTP 200. Added automatic fallback in `icons.py`; owner re-running `sync-icons --game "Phantom Blade Zero"` is **NOT RUN** yet. |
 | Live PSN trophy sync (`plugin enable psn` + `secret set psn_npsso` + `import-psn --cache-icons`) | **NOT RUN** | Requires owner's temporary 64-character `NPSSO` cookie from `ca.account.sony.com/api/v1/ssocookie`. |
-| Live Steam schema & icon cache (`sync-steam-schemas --cache-icons`) | **NOT RUN** | Requires owner's optional Steam Web API key and `plugin enable steam`. |
+| Live Steam schema & icon cache (`sync-steam-schemas --cache-icons`) | **NOT RUN** | Live `import-steam` worked for Phantom Blade Zero (`66` achievements, `5` unlocked); full catalog `sync-steam-schemas` / `sync-icons` awaits owner run. |
 
 ## Next Actions
 
