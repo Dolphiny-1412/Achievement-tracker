@@ -64,6 +64,7 @@ from .registry import (
 )
 from .rules import Rule, RuleValidationError, load_default_rules, load_rules_file
 from .sessions import SessionTracker, playtime_seconds
+from .steam_local import LocalSteamError, read_local_steam_achievements
 from .timeutil import utc_now
 from .unlocks import UnlockRecord, evaluate_database, list_unlocks, record_imported_achievements
 
@@ -177,6 +178,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--app-id", default=None, help="Steam AppID (optional if already linked via scan --steam)")
     p.add_argument("--cache-icons", action="store_true", help="also download achievement icons into local cache")
 
+    p = sub.add_parser("import-steam-local", help="offline keyless Steam achievement import from local Steam appcache/stats/*.bin")
+    p.add_argument("--game", default=None, help="registered game name or alias")
+    p.add_argument("--all", action="store_true", help="import all Steam-linked games from local Steam cache")
+    p.add_argument("--steam-id", default=None, help="64-bit Steam ID or 32-bit account ID (auto-detected if omitted)")
+    p.add_argument("--app-id", default=None, help="Steam AppID (optional if already linked via scan --steam)")
+    p.add_argument("--cache-icons", action="store_true", help="optional: download achievement icons into local cache")
+
     p = sub.add_parser("sync-steam-schemas", help="fetch official Steam achievement titles, descriptions & icon URLs for linked games")
     p.add_argument("--game", help="only this game (name or alias)")
     p.add_argument("--cache-icons", action="store_true", help="also download achievement icons into local cache")
@@ -236,6 +244,7 @@ def main(argv: Sequence[str] | None = None, *, provider_factory: ProviderFactory
         SchemaTooNewError,
         PluginError,
         PortableBuildError,
+        LocalSteamError,
         AdapterError,
         CredentialError,
         ValueError,
@@ -837,6 +846,88 @@ def _cmd_import_steam(args, db_path: Path, _factory) -> int:
     return 0
 
 
+def _cmd_import_steam_local(args, db_path: Path, _factory) -> int:
+    if not args.all and not args.game:
+        raise ValueError("pass --game NAME or --all")
+    conn = open_database(db_path)
+    try:
+        targets: list[tuple[int, str, str]] = []
+        if args.all:
+            names_by_id = {g.id: g.name for g in list_games(conn)}
+            for link in list_external_ids(conn):
+                if link.platform == "steam" and link.game_id in names_by_id:
+                    targets.append((link.game_id, names_by_id[link.game_id], link.external_id))
+            if not targets:
+                print("no games linked to a Steam AppID yet (run: scan --steam --add --by-folder)")
+                return 0
+        else:
+            game = find_game(conn, args.game)
+            if game is None:
+                raise RegistryError(f"no game named {args.game!r}")
+            app_id = args.app_id
+            if not app_id:
+                steam_links = [e for e in list_external_ids(conn, game_id=game.id) if e.platform == "steam"]
+                if not steam_links:
+                    raise RegistryError(
+                        f"{game.name!r} has no linked Steam AppID; pass --app-id or run scan --steam --add"
+                    )
+                app_id = steam_links[0].external_id
+            targets.append((game.id, game.name, str(app_id)))
+
+        total_defs = total_new = total_already = synced_games = missing_cache = 0
+        for gid, gname, aid in targets:
+            items = read_local_steam_achievements(aid, steam_id=args.steam_id)
+            if not items:
+                missing_cache += 1
+                continue
+            set_external_id(conn, gid, "steam", aid)
+            summary = record_imported_achievements(
+                conn,
+                game_id=gid,
+                items=items,
+                source="platform_import",
+                origin="platform_import",
+                verification_level="platform_verified",
+                adapter_id="steam",
+            )
+            synced_games += 1
+            total_defs += summary.definitions_seen
+            total_new += summary.newly_unlocked
+            total_already += summary.already_unlocked
+
+        icon_summary = (
+            cache_icons_for_database(
+                conn,
+                cache_dir=_icons_dir_for_db(db_path),
+                game_id=None if args.all else targets[0][0],
+                platform="steam",
+            )
+            if args.cache_icons
+            else None
+        )
+    finally:
+        conn.close()
+
+    if args.all:
+        print(
+            f"Local Steam cache import ({synced_games} synced, {missing_cache} without local cache): "
+            f"{total_defs} definitions, {total_new} newly unlocked, {total_already} already unlocked"
+        )
+    else:
+        print(
+            f"Local Steam cache import for {targets[0][1]!r}: {total_defs} achievements seen, "
+            f"{total_new} newly unlocked, {total_already} already unlocked"
+        )
+    if icon_summary is not None:
+        print(
+            f"icons cached: {icon_summary.downloaded} downloaded, "
+            f"{icon_summary.already_cached} already cached, {icon_summary.failed} failed"
+        )
+        if icon_summary.sample_error:
+            print(f"  sample icon error: {icon_summary.sample_error}")
+    return 0
+
+
 def _cmd_sync_steam_schemas(args, db_path: Path, _factory) -> int:
     api_key = resolve_secret("steam_api_key") or ""
     conn = open_database(db_path)
@@ -1116,6 +1207,7 @@ _COMMANDS = {
     "plugin": _cmd_plugin,
     "secret": _cmd_secret,
     "import-steam": _cmd_import_steam,
+    "import-steam-local": _cmd_import_steam_local,
     "sync-steam-schemas": _cmd_sync_steam_schemas,
     "import-ra": _cmd_import_ra,
     "import-psn": _cmd_import_psn,
