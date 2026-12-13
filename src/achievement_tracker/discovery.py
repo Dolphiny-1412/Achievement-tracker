@@ -1,0 +1,749 @@
+"""Offline game discovery and title resolution (operation (a): game detection).
+
+Why this design:
+
+* **100% offline and read-only.** Reads local Steam VDF/ACF manifests, Epic
+  ``.item`` manifests, GOG ``goggame-*.info`` files, user-chosen game folders,
+  and Windows PE file version strings on disk. Never contacts the network and
+  never opens a handle to a running game process.
+* **Title waterfall instead of raw ``.exe`` names.** Executables are often
+  named ``b1.exe``, ``ktane.exe``, or ``Game.exe``. Titles resolve in order:
+  1. Launcher manifest (Steam/Epic/GOG)
+  2. Small bundled offline catalog
+  3. Usable Windows PE ``ProductName`` / ``FileDescription`` (filtering engine
+     placeholders like ``BootstrapPackagedGame``, ``Godot Engine``, ``${project_name}``)
+  4. Top-level game folder name (cleaned conservatively)
+  5. Fallback to ``.exe`` stem
+* **Suggest before mutating.** Scanning returns :class:`ScanResult` without
+  writing to SQLite; callers opt in explicitly to register discovered games.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import json
+import os
+import re
+import sqlite3
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Iterable, Sequence
+
+from .db import transaction
+from .processes import ProcessInfo
+from .registry import add_executable, add_game, find_game, load_matcher, normalize_path
+from .timeutil import Clock, utc_now
+
+#: Steam AppIDs for common non-game tools/redistributables that run in the
+#: background or are not games (e.g. Steamworks Common Redistributables,
+#: Wallpaper Engine). Users can still add them manually if desired.
+SKIPPED_STEAM_APPIDS = frozenset({"228980", "431960"})
+
+#: Directory names skipped while walking a game install tree.
+IGNORED_DIRS = frozenset(
+    {
+        "__pycache__",
+        "_commonredist",
+        "_redist",
+        "redist",
+        "directx",
+        "vcredist",
+        "easyanticheat",
+        "battleye",
+        "crashreportclient",
+        "renpy",
+        "lib",
+    }
+)
+
+#: Helper/crash/installer executables excluded from game discovery.
+IGNORED_EXES = frozenset(
+    {
+        "unitycrashhandler64.exe",
+        "unitycrashhandler32.exe",
+        "zfgamebrowser.exe",
+        "crashreportclient.exe",
+        "crashreporter.exe",
+        "crashpad_handler.exe",
+        "crs-handler.exe",
+        "crs-uploader.exe",
+        "crs-video.exe",
+        "ue4prereqsetup_x64.exe",
+        "ueprereqsetup_x64.exe",
+        "vc_redist.x64.exe",
+        "vc_redist.x86.exe",
+        "vcredist_x64.exe",
+        "vcredist_x86.exe",
+        "dxsetup.exe",
+        "dotnetfx35.exe",
+        "dotnetfx3_x64.exe",
+        "oalinst.exe",
+        "quicksfv.exe",
+        "unins000.exe",
+        "uninstall.exe",
+        "hyp.exe",
+        "hyphelper.exe",
+        "easyanticheat_eos_setup.exe",
+        "easyanticheat_setup.exe",
+        "start_protected_game.exe",
+        "eosbootstrapper.exe",
+        "egsauthlauncher.exe",
+        "battleye_launcher.exe",
+        "beservice.exe",
+        "beservice_x64.exe",
+        "launcher.exe",
+        "redprelauncher.exe",
+        "dmclauncher.exe",
+        "plutonium.exe",
+        "p4populatedepot.exe",
+        "unrealfrontend.exe",
+        "swarmagent.exe",
+        "statsviewer.exe",
+        "rustugc.exe",
+        "memleakcheckdiffer.exe",
+        "shaderkeytool.exe",
+        "python.exe",
+        "pythonw.exe",
+        "chardetect.exe",
+        "zsync.exe",
+        "zsyncmake.exe",
+        "hlds.exe",
+        "hltv.exe",
+        "vconsole2.exe",
+        "godotworkshoputility.exe",
+        "config.exe",
+        "register.exe",
+        "language selector.exe",
+        "pcnsl.exe",
+        "hpatchz.exe",
+        "modmaker.exe",
+        "ffmpeg.exe",
+        "ffplay.exe",
+        "ffprobe.exe",
+        "unrealcefsubprocess.exe",
+        "7z.exe",
+        "7za.exe",
+        "elevate.exe",
+        "createdump.exe",
+        "d3dconfig.exe",
+        "d3d12stateobjectcompiler.exe",
+    }
+)
+
+IGNORED_SUBSTRINGS = (
+    "unins",
+    "crashhandler",
+    "crashreport",
+    "crashpad",
+    "redist",
+    "prereq",
+    "setup",
+    "updater",
+    "installer",
+    "bootstrapper",
+    "cefprocess",
+    "cefsubprocess",
+    "webhelper",
+    "artbook",
+    "soundtrack",
+    "benchmark",
+    "dedicated_server",
+    "voice editor",
+    "mapcreator",
+    "workshop",
+    "bonuscontent",
+    "console.exe",
+    "stockfish",
+)
+
+#: Exclusion rules automatically attached when registering a game by install_dir.
+DEFAULT_FOLDER_EXCLUDED_PROCESSES = (
+    "UnityCrashHandler64.exe",
+    "UnityCrashHandler32.exe",
+    "ZFGameBrowser.exe",
+    "crashpad_handler.exe",
+    "CrashReportClient.exe",
+    "crs-handler.exe",
+    "crs-uploader.exe",
+    "start_protected_game.exe",
+    "EOSBootstrapper.exe",
+    "REDprelauncher.exe",
+    "UnrealCEFSubProcess.exe",
+    "oalinst.exe",
+    "QuickSFV.EXE",
+)
+
+GENERIC_PE_NAMES = frozenset(
+    {
+        "unrealengine",
+        "unreal engine",
+        "unrealengine3",
+        "unrealengine4",
+        "unrealengine5",
+        "unity",
+        "unityplayer",
+        "godot engine",
+        "made in gamemaker studio 2",
+        "gamemaker",
+        "wolf rpg editor",
+        "bootstrappackagedgame",
+        "microsoft",
+        "microsoft corporation",
+        "application",
+        "game",
+        "launcher",
+        "client",
+        "sentry native sdk",
+        "openal installer",
+        "quicksfv application",
+    }
+)
+
+BAD_PE_SUFFIXES = (
+    "launcher",
+    "installer",
+    "updater",
+    "bootstrapper",
+    "sdk",
+    "engine",
+    "editor",
+    "tool",
+)
+
+KNOWN_CATALOG: dict[str, str] = {
+    "zenlesszonezero.exe": "Zenless Zone Zero",
+    "lethal company.exe": "Lethal Company",
+    "valorant-win64-shipping.exe": "VALORANT",
+    "eldenring.exe": "ELDEN RING",
+    "nightreign.exe": "ELDEN RING NIGHTREIGN",
+}
+
+
+@dataclass(frozen=True)
+class DiscoveredGame:
+    title: str
+    title_source: str  # "manifest" | "catalog" | "pe:ProductName" | "top_folder" | "exe_stem"
+    launcher: str  # "Steam" | "Epic" | "Folder" | ...
+    install_dir: Path
+    primary_exe: Path | None
+    candidate_exes: tuple[Path, ...] = ()
+
+
+@dataclass(frozen=True)
+class SkippedEntry:
+    name: str
+    path: Path
+    reason: str
+
+
+@dataclass
+class ScanResult:
+    games: list[DiscoveredGame] = field(default_factory=list)
+    skipped: list[SkippedEntry] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class RunningSuggestion:
+    pid: int
+    process_name: str
+    exe_path: str
+    suggested_title: str
+    title_source: str
+    install_dir: str | None
+
+
+@dataclass(frozen=True)
+class RegistrationSummary:
+    added: list[tuple[int, str]]
+    already_registered: list[str]
+    skipped: list[tuple[str, str]]
+
+
+# -- Win32 PE FileVersionInfo (read-only file metadata) -----------------------
+
+
+def read_pe_version_strings(exe_path: Path) -> dict[str, str]:
+    """Read ProductName and FileDescription from a Windows ``.exe`` on disk."""
+    if sys.platform != "win32" or not exe_path.is_file():
+        return {}
+    try:
+        version = ctypes.windll.version
+        path_str = str(exe_path)
+        size = version.GetFileVersionInfoSizeW(path_str, None)
+        if not size:
+            return {}
+        buf = ctypes.create_string_buffer(size)
+        if not version.GetFileVersionInfoW(path_str, 0, size, buf):
+            return {}
+
+        lptr = ctypes.c_void_p()
+        llen = ctypes.c_uint()
+        lang, cp = 0x0409, 0x04B0
+        if (
+            version.VerQueryValueW(
+                buf, r"\VarFileInfo\Translation", ctypes.byref(lptr), ctypes.byref(llen)
+            )
+            and llen.value >= 4
+        ):
+            pair = ctypes.cast(lptr, ctypes.POINTER(ctypes.c_uint16))
+            lang, cp = pair[0], pair[1]
+
+        out: dict[str, str] = {}
+        for key in ("ProductName", "FileDescription"):
+            sub = f"\\StringFileInfo\\{lang:04x}{cp:04x}\\{key}"
+            val_ptr = ctypes.c_void_p()
+            val_len = ctypes.c_uint()
+            if version.VerQueryValueW(buf, sub, ctypes.byref(val_ptr), ctypes.byref(val_len)):
+                if val_len.value > 0:
+                    # Split at first NUL: some PE resources report length past the terminator.
+                    text = ctypes.wstring_at(val_ptr.value, val_len.value).split("\x00", 1)[0].strip()
+                    if text:
+                        out[key] = text
+        return out
+    except Exception:
+        return {}
+
+
+def is_usable_pe_title(val: str | None) -> bool:
+    """Return True when a PE version string looks like a real game title."""
+    if not val:
+        return False
+    low = val.strip().lower()
+    if not low or low in GENERIC_PE_NAMES:
+        return False
+    if "${" in low or "{{" in low or low.endswith(".exe"):
+        return False
+    if any(low.endswith(s) for s in BAD_PE_SUFFIXES):
+        return False
+    if "gamemaker" in low or "anti-cheat" in low or "unreal" in low or "workshop" in low:
+        return False
+    return True
+
+
+# -- Minimal Valve VDF / ACF parser -------------------------------------------
+
+_VDF_TOKEN = re.compile(r'"((?:[^"\\]|\\.)*)"|(\{)|(\})')
+
+
+def parse_vdf(text: str) -> dict[str, Any]:
+    """Parse Steam's KeyValues text format into lowercase-keyed nested dicts."""
+    stack: list[dict[str, Any]] = [{}]
+    pending_key: str | None = None
+    for match in _VDF_TOKEN.finditer(text):
+        quoted, open_b, close_b = match.groups()
+        if open_b:
+            child: dict[str, Any] = {}
+            if pending_key is not None:
+                stack[-1][pending_key.lower()] = child
+                pending_key = None
+            stack.append(child)
+        elif close_b:
+            if len(stack) > 1:
+                stack.pop()
+        elif quoted is not None:
+            val = quoted.replace(r"\\", "\\").replace(r"\"", '"')
+            if pending_key is None:
+                pending_key = val
+            else:
+                stack[-1][pending_key.lower()] = val
+                pending_key = None
+    return stack[0]
+
+
+# -- Candidate executable filtering & title waterfall -------------------------
+
+
+def is_ignored_exe(exe: Path) -> bool:
+    low = exe.name.lower()
+    if low in IGNORED_EXES:
+        return True
+    if any(sub in low for sub in IGNORED_SUBSTRINGS):
+        return True
+    if low.endswith("launcher.exe"):
+        return True
+    return False
+
+
+def find_exes(folder: Path, *, max_depth: int = 5) -> tuple[list[Path], list[Path]]:
+    """Return ``(candidates, ignored)`` ``.exe`` files under ``folder``."""
+    if not folder.is_dir():
+        return [], []
+    candidates: list[Path] = []
+    ignored: list[Path] = []
+    base_depth = len(folder.parts)
+    for root, dirs, files in os.walk(folder):
+        depth = len(Path(root).parts) - base_depth
+        if depth > max_depth:
+            dirs[:] = []
+            continue
+        dirs[:] = [d for d in dirs if d.lower() not in IGNORED_DIRS]
+        for fname in files:
+            if fname.lower().endswith(".exe"):
+                p = Path(root) / fname
+                if is_ignored_exe(p):
+                    ignored.append(p)
+                else:
+                    candidates.append(p)
+
+    def rank(p: Path) -> tuple[int, int, int]:
+        low = p.name.lower()
+        secondary = int(
+            low.endswith(("-32.exe", "32.exe", "vr.exe", "server.exe"))
+            or "legacy" in low
+            or "editor" in low
+        )
+        size = p.stat().st_size if p.exists() else 0
+        return (secondary, len(p.parts) - base_depth, -size)
+
+    candidates.sort(key=rank)
+    return candidates, ignored
+
+
+_VERSION_TAIL = re.compile(
+    r"[\s._-]+(v\d+(?:\.\d+)*|build[\s._-]*\d+|incl[\s._-].*)$", re.IGNORECASE
+)
+
+
+def clean_folder_title(name: str) -> str:
+    """Clean version suffixes and dotted release names conservatively."""
+    clean = name.strip()
+    prev = None
+    while prev != clean:
+        prev = clean
+        clean = _VERSION_TAIL.sub("", clean).strip(" ._-")
+    if " " not in clean and clean.count(".") >= 1:
+        parts = clean.split(".")
+        # Preserve acronyms like "R.E.P.O" where every segment is 1-2 chars.
+        if any(len(p) > 2 for p in parts):
+            clean = " ".join(p for p in parts if p)
+    return clean or name.strip()
+
+
+def resolve_title(
+    exe_path: Path | None,
+    *,
+    manifest_title: str | None = None,
+    top_folder_name: str | None = None,
+    pe_reader=read_pe_version_strings,
+) -> tuple[str, str]:
+    """Resolve a human-readable game title without network calls."""
+    if manifest_title and manifest_title.strip():
+        return manifest_title.strip(), "manifest"
+
+    if exe_path is not None:
+        cat = KNOWN_CATALOG.get(exe_path.name.lower())
+        if cat:
+            return cat, "catalog"
+
+    clean_folder = clean_folder_title(top_folder_name) if top_folder_name else None
+
+    if exe_path is not None:
+        pe = pe_reader(exe_path)
+        for field_name in ("ProductName", "FileDescription"):
+            val = pe.get(field_name)
+            if is_usable_pe_title(val):
+                # Prefer a spaced folder name over jammed CamelCase PE strings.
+                if clean_folder and " " not in val and " " in clean_folder:
+                    break
+                return val, f"pe:{field_name}"
+
+    if clean_folder:
+        return clean_folder, "top_folder"
+
+    if exe_path is not None:
+        return exe_path.stem, "exe_stem"
+    return "Unknown Game", "unknown"
+
+
+# -- Launcher & folder scanners -----------------------------------------------
+
+
+def find_steam_root() -> Path | None:
+    if sys.platform == "win32":
+        import winreg
+
+        for hive, subkey, valname in (
+            (winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam", "SteamPath"),
+            (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Valve\Steam", "InstallPath"),
+            (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Valve\Steam", "InstallPath"),
+        ):
+            try:
+                with winreg.OpenKey(hive, subkey) as key:
+                    p = Path(winreg.QueryValueEx(key, valname)[0])
+                    if p.is_dir():
+                        return p
+            except OSError:
+                continue
+    for fallback in (Path(r"C:\Program Files (x86)\Steam"), Path(r"C:\Program Files\Steam")):
+        if fallback.is_dir():
+            return fallback
+    return None
+
+
+def steam_library_paths(steam_root: Path | None = None) -> list[Path]:
+    root = steam_root or find_steam_root()
+    if root is None or not root.is_dir():
+        return []
+    libs: list[Path] = [root]
+    seen = {normalize_path(str(root))}
+    vdf_path = root / "steamapps" / "libraryfolders.vdf"
+    if vdf_path.is_file():
+        parsed = parse_vdf(vdf_path.read_text(encoding="utf-8", errors="replace"))
+        lf = parsed.get("libraryfolders", {})
+        if isinstance(lf, dict):
+            for entry in lf.values():
+                if isinstance(entry, dict) and "path" in entry:
+                    p = Path(entry["path"])
+                    key = normalize_path(str(p))
+                    if p.is_dir() and key not in seen:
+                        seen.add(key)
+                        libs.append(p)
+    return libs
+
+
+def scan_steam(steam_root: Path | None = None, *, pe_reader=read_pe_version_strings) -> ScanResult:
+    result = ScanResult()
+    seen_appids: set[str] = set()
+    for lib in steam_library_paths(steam_root):
+        steamapps = lib / "steamapps"
+        if not steamapps.is_dir():
+            continue
+        for acf in sorted(steamapps.glob("appmanifest_*.acf")):
+            try:
+                parsed = parse_vdf(acf.read_text(encoding="utf-8", errors="replace"))
+            except OSError:
+                continue
+            state = parsed.get("appstate", {})
+            if not isinstance(state, dict):
+                continue
+            appid = str(state.get("appid") or "").strip()
+            name = str(state.get("name") or "").strip()
+            installdir = str(state.get("installdir") or "").strip()
+            if not name or not installdir:
+                continue
+            game_dir = steamapps / "common" / installdir
+            if appid in SKIPPED_STEAM_APPIDS:
+                result.skipped.append(SkippedEntry(name, game_dir, "non-game Steam utility/redist"))
+                continue
+            if appid and appid in seen_appids:
+                result.skipped.append(SkippedEntry(name, game_dir, f"duplicate Steam appid {appid}"))
+                continue
+            if appid:
+                seen_appids.add(appid)
+            if not game_dir.is_dir():
+                result.skipped.append(SkippedEntry(name, game_dir, "install folder missing"))
+                continue
+            exes, _ = find_exes(game_dir)
+            primary = exes[0] if exes else None
+            title, src = resolve_title(primary, manifest_title=name, pe_reader=pe_reader)
+            result.games.append(
+                DiscoveredGame(
+                    title=title,
+                    title_source=src,
+                    launcher="Steam",
+                    install_dir=game_dir,
+                    primary_exe=primary,
+                    candidate_exes=tuple(exes[:6]),
+                )
+            )
+    return result
+
+
+def scan_epic(
+    manifests_dir: Path | None = None, *, pe_reader=read_pe_version_strings
+) -> ScanResult:
+    target = manifests_dir or Path(r"C:\ProgramData\Epic\EpicGamesLauncher\Data\Manifests")
+    result = ScanResult()
+    if not target.is_dir():
+        return result
+    for item in sorted(target.glob("*.item")):
+        try:
+            data = json.loads(item.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        name = data.get("DisplayName")
+        loc = data.get("InstallLocation")
+        launch = data.get("LaunchExecutable")
+        if not name or not loc:
+            continue
+        game_dir = Path(loc)
+        if not game_dir.is_dir():
+            result.skipped.append(SkippedEntry(str(name), game_dir, "install folder missing"))
+            continue
+        exes, _ = find_exes(game_dir)
+        primary: Path | None = (game_dir / launch) if launch else None
+        if primary is not None and not primary.is_file():
+            primary = exes[0] if exes else None
+        elif primary is None and exes:
+            primary = exes[0]
+        title, src = resolve_title(primary, manifest_title=str(name), pe_reader=pe_reader)
+        cand = [primary] if primary else []
+        for e in exes:
+            if e not in cand:
+                cand.append(e)
+        result.games.append(
+            DiscoveredGame(
+                title=title,
+                title_source=src,
+                launcher="Epic",
+                install_dir=game_dir,
+                primary_exe=primary,
+                candidate_exes=tuple(cand[:6]),
+            )
+        )
+    return result
+
+
+def _read_gog_title(game_dir: Path) -> str | None:
+    for info in sorted(game_dir.glob("goggame-*.info")):
+        try:
+            data = json.loads(info.read_text(encoding="utf-8", errors="replace"))
+            name = data.get("name")
+            if isinstance(name, str) and name.strip():
+                return name.strip()
+        except (OSError, json.JSONDecodeError):
+            continue
+    return None
+
+
+def scan_folder(
+    folder: str | Path, *, label: str = "Folder", pe_reader=read_pe_version_strings
+) -> ScanResult:
+    """Scan a user games directory where each immediate subfolder is a game."""
+    root = Path(folder)
+    result = ScanResult()
+    if not root.is_dir():
+        return result
+    for sub in sorted(root.iterdir()):
+        if not sub.is_dir():
+            result.skipped.append(SkippedEntry(sub.name, sub, "not a directory"))
+            continue
+        exes, ignored = find_exes(sub)
+        if not exes:
+            reason = (
+                f"only ignored exes: {[p.name for p in ignored[:5]]}"
+                if ignored
+                else "no .exe files found"
+            )
+            result.skipped.append(SkippedEntry(sub.name, sub, reason))
+            continue
+        primary = exes[0]
+        gog_title = _read_gog_title(sub)
+        title, src = resolve_title(
+            primary, manifest_title=gog_title, top_folder_name=sub.name, pe_reader=pe_reader
+        )
+        result.games.append(
+            DiscoveredGame(
+                title=title,
+                title_source=src,
+                launcher="GOG" if gog_title else label,
+                install_dir=sub,
+                primary_exe=primary,
+                candidate_exes=tuple(exes[:6]),
+            )
+        )
+    return result
+
+
+# -- Live suggestion of unregistered running games ----------------------------
+
+
+def suggest_running_games(
+    conn: sqlite3.Connection,
+    processes: Sequence[ProcessInfo],
+    *,
+    search_roots: Iterable[Path] = (),
+    pe_reader=read_pe_version_strings,
+) -> list[RunningSuggestion]:
+    """Identify currently running, unregistered processes inside known game folders.
+
+    Read-only: returns suggestions instead of mutating the database.
+    """
+    matcher = load_matcher(conn)
+    norm_roots = [(r, normalize_path(str(r))) for r in search_roots]
+    suggestions: list[RunningSuggestion] = []
+    seen_exes: set[str] = set()
+
+    for proc in processes:
+        if not proc.exe_path:
+            continue
+        if matcher.match(proc):
+            continue  # already tracked
+        exe = Path(proc.exe_path)
+        if is_ignored_exe(exe):
+            continue
+        norm_exe = normalize_path(proc.exe_path)
+        if norm_exe in seen_exes:
+            continue
+
+        matched_folder: Path | None = None
+        top_name: str | None = None
+        for root_path, norm_root in norm_roots:
+            prefix = norm_root + "/"
+            if norm_exe.startswith(prefix):
+                # Preserve original casing of the top subfolder from proc.exe_path.
+                root_part_count = len(norm_root.split("/"))
+                orig_parts = re.split(r"[\\/]+", proc.exe_path.strip().rstrip("\\/"))
+                if len(orig_parts) > root_part_count:
+                    top_name = orig_parts[root_part_count]
+                    matched_folder = root_path / top_name
+                break
+
+        if matched_folder is None and proc.name.lower() not in KNOWN_CATALOG:
+            continue
+
+        seen_exes.add(norm_exe)
+        title, src = resolve_title(exe, top_folder_name=top_name, pe_reader=pe_reader)
+        suggestions.append(
+            RunningSuggestion(
+                pid=proc.pid,
+                process_name=proc.name,
+                exe_path=proc.exe_path,
+                suggested_title=title,
+                title_source=src,
+                install_dir=str(matched_folder) if matched_folder else None,
+            )
+        )
+    return suggestions
+
+
+# -- Registration helper ------------------------------------------------------
+
+
+def register_discovered(
+    conn: sqlite3.Connection,
+    games: Sequence[DiscoveredGame],
+    *,
+    by_folder: bool = False,
+    clock: Clock = utc_now,
+) -> RegistrationSummary:
+    """Register discovered games idempotently; existing titles are skipped."""
+    added: list[tuple[int, str]] = []
+    already: list[str] = []
+    skipped: list[tuple[str, str]] = []
+
+    with transaction(conn):
+        for g in games:
+            if find_game(conn, g.title) is not None:
+                already.append(g.title)
+                continue
+            if not by_folder and g.primary_exe is None and not g.install_dir.is_dir():
+                skipped.append((g.title, "no executable or install directory"))
+                continue
+            game_id = add_game(conn, g.title, clock=clock)
+            if by_folder or g.primary_exe is None:
+                add_executable(conn, game_id, install_dir=str(g.install_dir), clock=clock)
+                for helper in DEFAULT_FOLDER_EXCLUDED_PROCESSES:
+                    add_executable(conn, game_id, process_name=helper, excluded=True, clock=clock)
+            else:
+                # Register primary + any *-Win64-Shipping.exe companion binaries
+                exes_to_add = [g.primary_exe]
+                for cand in g.candidate_exes:
+                    if cand not in exes_to_add and "shipping" in cand.name.lower():
+                        exes_to_add.append(cand)
+                for exe in exes_to_add:
+                    add_executable(conn, game_id, exe_path=str(exe), clock=clock)
+            added.append((game_id, g.title))
+
+    return RegistrationSummary(added=added, already_registered=already, skipped=skipped)

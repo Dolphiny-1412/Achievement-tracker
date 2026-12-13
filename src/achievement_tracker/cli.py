@@ -16,6 +16,15 @@ from typing import Callable, Sequence
 
 from . import __version__
 from .db import open_database, transaction
+from .discovery import (
+    ScanResult,
+    register_discovered,
+    scan_epic,
+    scan_folder,
+    scan_steam,
+    steam_library_paths,
+    suggest_running_games,
+)
 from .paths import default_db_path
 from .processes import ProcessProvider, ProviderError, PsutilProcessProvider
 from .registry import (
@@ -26,6 +35,7 @@ from .registry import (
     find_game,
     list_games,
     list_rules,
+    rename_game,
 )
 from .rules import Rule, RuleValidationError, load_default_rules, load_rules_file
 from .sessions import SessionTracker, playtime_seconds
@@ -58,6 +68,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("name")
     p.add_argument("--process", action="append", default=[], help="process name, e.g. Game.exe (repeatable)")
     p.add_argument("--exe", action="append", default=[], help="full executable path (repeatable)")
+    p.add_argument("--dir", action="append", default=[], help="install directory prefix (repeatable)")
     p.add_argument("--exclude-process", action="append", default=[], help="process name that must NOT count")
     p.add_argument("--exclude-exe", action="append", default=[], help="executable path that must NOT count")
     p.add_argument("--alias", action="append", default=[], help="alternative name (repeatable)")
@@ -66,9 +77,22 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("game", help="game name or alias")
     p.add_argument("--process")
     p.add_argument("--exe")
+    p.add_argument("--dir", help="install directory prefix")
     p.add_argument("--exclude", action="store_true", help="make this an exclusion rule")
 
+    p = sub.add_parser("rename-game", help="rename a registered game without losing history")
+    p.add_argument("game", help="current game name or alias")
+    p.add_argument("new_name", help="new display name")
+
     sub.add_parser("list-games", help="list registered games, rules and playtime")
+
+    p = sub.add_parser("scan", help="discover installed or running games offline (read-only unless --add)")
+    p.add_argument("--steam", action="store_true", help="scan local Steam libraries")
+    p.add_argument("--epic", action="store_true", help="scan local Epic Games manifests")
+    p.add_argument("--folder", action="append", default=[], type=Path, help="scan a games folder (repeatable)")
+    p.add_argument("--running", action="store_true", help="suggest unregistered games currently running")
+    p.add_argument("--add", action="store_true", help="register discovered games into the database")
+    p.add_argument("--by-folder", action="store_true", help="when adding, match by install_dir + helper exclusions")
 
     p = sub.add_parser("processes", help="show running processes as the tracker sees them")
     p.add_argument("--filter", default="", help="case-insensitive substring of name or path")
@@ -115,8 +139,8 @@ def main(argv: Sequence[str] | None = None, *, provider_factory: ProviderFactory
 
 
 def _cmd_add_game(args, db_path: Path, _factory) -> int:
-    if not (args.process or args.exe):
-        raise RegistryError("give at least one --process or --exe so the game can be detected")
+    if not (args.process or args.exe or args.dir):
+        raise RegistryError("give at least one --process, --exe, or --dir so the game can be detected")
     conn = open_database(db_path)
     try:
         with transaction(conn):
@@ -125,6 +149,8 @@ def _cmd_add_game(args, db_path: Path, _factory) -> int:
                 add_executable(conn, game_id, process_name=name)
             for path in args.exe:
                 add_executable(conn, game_id, exe_path=path)
+            for directory in args.dir:
+                add_executable(conn, game_id, install_dir=directory)
             for name in args.exclude_process:
                 add_executable(conn, game_id, process_name=name, excluded=True)
             for path in args.exclude_exe:
@@ -143,11 +169,31 @@ def _cmd_add_rule(args, db_path: Path, _factory) -> int:
         game = find_game(conn, args.game)
         if game is None:
             raise RegistryError(f"no game named {args.game!r}")
-        add_executable(conn, game.id, process_name=args.process, exe_path=args.exe, excluded=args.exclude)
+        add_executable(
+            conn,
+            game.id,
+            process_name=args.process,
+            exe_path=args.exe,
+            install_dir=args.dir,
+            excluded=args.exclude,
+        )
     finally:
         conn.close()
     kind = "exclusion" if args.exclude else "match"
     print(f"added {kind} rule to {game.name!r}")
+    return 0
+
+
+def _cmd_rename_game(args, db_path: Path, _factory) -> int:
+    conn = open_database(db_path)
+    try:
+        game = find_game(conn, args.game)
+        if game is None:
+            raise RegistryError(f"no game named {args.game!r}")
+        rename_game(conn, game.id, args.new_name)
+    finally:
+        conn.close()
+    print(f"renamed {game.name!r} -> {args.new_name.strip()!r}")
     return 0
 
 
@@ -166,10 +212,77 @@ def _cmd_list_games(args, db_path: Path, _factory) -> int:
                     parts.append(f"process={rule.process_name}")
                 if rule.exe_path:
                     parts.append(f"exe={rule.exe_path}")
+                if rule.install_dir:
+                    parts.append(f"dir={rule.install_dir}")
                 prefix = "  exclude " if rule.excluded else "  match   "
                 print(prefix + " ".join(parts))
     finally:
         conn.close()
+    return 0
+
+
+def _cmd_scan(args, db_path: Path, factory: ProviderFactory) -> int:
+    use_steam = args.steam
+    use_epic = args.epic
+    if not (use_steam or use_epic or args.folder or args.running):
+        use_steam = True
+        use_epic = True
+
+    if args.running:
+        conn = open_database(db_path)
+        try:
+            roots: list[Path] = list(args.folder)
+            if use_steam:
+                roots.extend(lib / "steamapps" / "common" for lib in steam_library_paths())
+            suggestions = suggest_running_games(conn, factory().list_processes(), search_roots=roots)
+        finally:
+            conn.close()
+        if not suggestions:
+            print("no unregistered running games detected")
+            return 0
+        for s in suggestions:
+            print(
+                f"running: {s.suggested_title}  (pid={s.pid}, exe={s.process_name}, "
+                f"title_via={s.title_source})  path={s.exe_path}"
+            )
+        return 0
+
+    combined = ScanResult()
+    if use_steam:
+        r = scan_steam()
+        combined.games.extend(r.games)
+        combined.skipped.extend(r.skipped)
+    if use_epic:
+        r = scan_epic()
+        combined.games.extend(r.games)
+        combined.skipped.extend(r.skipped)
+    for folder in args.folder:
+        r = scan_folder(folder)
+        combined.games.extend(r.games)
+        combined.skipped.extend(r.skipped)
+
+    if not combined.games and not combined.skipped:
+        print("no games found")
+        return 0
+
+    for g in combined.games:
+        exe = g.primary_exe.name if g.primary_exe else "<folder only>"
+        print(f"[{g.launcher}] {g.title}  ({exe}, title_via={g.title_source})  dir={g.install_dir}")
+    print(f"-- {len(combined.games)} found, {len(combined.skipped)} skipped")
+    for sk in combined.skipped:
+        print(f"  skipped: {sk.name} ({sk.reason})")
+
+    if args.add and combined.games:
+        conn = open_database(db_path)
+        try:
+            summary = register_discovered(conn, combined.games, by_folder=args.by_folder)
+        finally:
+            conn.close()
+        print(
+            f"registered {len(summary.added)} game(s), "
+            f"{len(summary.already_registered)} already registered, "
+            f"{len(summary.skipped)} skipped"
+        )
     return 0
 
 
@@ -381,7 +494,9 @@ def _cmd_serve(args, db_path: Path, factory: ProviderFactory) -> int:
 _COMMANDS = {
     "add-game": _cmd_add_game,
     "add-rule": _cmd_add_rule,
+    "rename-game": _cmd_rename_game,
     "list-games": _cmd_list_games,
+    "scan": _cmd_scan,
     "processes": _cmd_processes,
     "monitor": _cmd_monitor,
     "sessions": _cmd_sessions,

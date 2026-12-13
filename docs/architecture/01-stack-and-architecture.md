@@ -35,14 +35,15 @@ detection; recording is idempotent so re-delivery is harmless.
 |---|---|
 | `timeutil.py` | UTC only, fixed-width `YYYY-MM-DDTHH:MM:SS.mmmZ` text so SQL string order = time order. |
 | `db.py` | `connect()` (foreign keys ON, WAL, busy timeout), `transaction()` (BEGIN IMMEDIATE), `migrate()` (numbered SQL files, each in one transaction with the `user_version` bump; refuses newer schemas). |
-| `migrations/` | `001_initial.sql` (games, executables, aliases, sessions, achievements, events, unlocks), `002_session_heartbeat.sql` (`sessions.last_seen_at`). |
+| `migrations/` | `001_initial.sql` (games, executables, aliases, sessions, achievements, events, unlocks), `002_session_heartbeat.sql` (`sessions.last_seen_at`), `003_install_dir.sql` (`game_executables.install_dir`). |
 | `processes.py` | `ProcessInfo`, `ProcessProvider` protocol, `FakeProcessProvider`, `PsutilProcessProvider`. |
-| `registry.py` | Games, rules, aliases, and the `Matcher` (returns *all* candidate games for a process). |
+| `registry.py` | Games, aliases, `rename_game()`, match rules (`process_name`, `exe_path`, `install_dir`, `excluded`), and `Matcher` (returns *all* candidate games for a process). |
+| `discovery.py` | Offline read-only scanners (Steam, Epic, GOG, custom folders), 5-tier title waterfall, live unregistered game suggestions, and idempotent registration. |
 | `sessions.py` | `SessionTracker.recover()` / `poll()`, `playtime_seconds()`. |
 | `events.py` | `record_event()` with idempotency-key dedup. |
 | `rules.py`, `rulesets/default_rules.json` | Declarative Layer 1 JSON rule schema, strict validation (no `eval`/user Python), and pure `evaluate_rules()`. |
 | `unlocks.py` | Transactional recording (`evaluate_database()`, `record_rule_matches()`, `list_unlocks()`) with provenance (`tracker_auto` / `rule_derived` / `rules_engine`). |
-| `cli.py` | `add-game`, `add-rule`, `list-games`, `processes`, `monitor`, `sessions`, `evaluate`, `achievements`, `serve`. |
+| `cli.py` | `add-game`, `add-rule`, `rename-game`, `list-games`, `scan`, `processes`, `monitor`, `sessions`, `evaluate`, `achievements`, `serve`. |
 | `server.py`, `ui/` | Read-only dashboard. |
 | `paths.py` | Default DB location (`%LOCALAPPDATA%\AchievementTracker\tracker.db`, or `$ACHIEVEMENT_TRACKER_DB`). |
 
@@ -91,8 +92,6 @@ Anti-cheat titles (Vanguard, EAC, BattlEye) get process-list detection only.
 
 ## Planned (design only)
 
-- **Game auto-discovery (optional milestone 1.5):** offline Steam/Epic/folder scanner
-  and install-folder matching with title waterfall (prototyped on Windows).
 - **Connector protocol** (milestone 2): loopback TCP + per-session random token;
   threat model (spoofed events, local port abuse, token leakage) to be written here first.
 - **Portable mode** (milestone 3): `portable.flag` next to the app selects the base data dir.

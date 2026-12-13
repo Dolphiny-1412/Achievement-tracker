@@ -28,6 +28,7 @@ class ExecutableRule:
     process_name: str | None
     exe_path: str | None
     excluded: bool
+    install_dir: str | None = None
 
 
 class RegistryError(ValueError):
@@ -65,28 +66,44 @@ def add_game(conn: sqlite3.Connection, name: str, *, clock: Clock = utc_now) -> 
     return int(cur.lastrowid)
 
 
+def rename_game(conn: sqlite3.Connection, game_id: int, new_name: str) -> None:
+    """Rename a registered game without disturbing its rules, sessions, or unlocks."""
+    clean = new_name.strip()
+    if not clean:
+        raise RegistryError("game name must not be empty")
+    try:
+        cur = conn.execute("UPDATE games SET name = ? WHERE id = ?", (clean, game_id))
+    except sqlite3.IntegrityError as exc:
+        raise RegistryError(f"a game named {clean!r} already exists") from exc
+    if cur.rowcount == 0:
+        raise RegistryError(f"no game with id {game_id}")
+
+
 def add_executable(
     conn: sqlite3.Connection,
     game_id: int,
     *,
     process_name: str | None = None,
     exe_path: str | None = None,
+    install_dir: str | None = None,
     excluded: bool = False,
     clock: Clock = utc_now,
 ) -> int:
     process_name = process_name.strip() if process_name and process_name.strip() else None
     exe_path = exe_path.strip() if exe_path and exe_path.strip() else None
-    if process_name is None and exe_path is None:
-        raise RegistryError("a rule needs a process name, an exe path, or both")
+    install_dir = install_dir.strip() if install_dir and install_dir.strip() else None
+    if process_name is None and exe_path is None and install_dir is None:
+        raise RegistryError("a rule needs a process name, an exe path, an install dir, or a combination")
     if process_name is not None and ("/" in process_name or "\\" in process_name):
         raise RegistryError("process name must be a bare file name; use exe_path for paths")
     try:
         cur = conn.execute(
             """
-            INSERT INTO game_executables (game_id, process_name, exe_path, excluded, created_at)
-            VALUES (?, ?, ?, ?, ?)
+            INSERT INTO game_executables
+                (game_id, process_name, exe_path, install_dir, excluded, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)
             """,
-            (game_id, process_name, exe_path, int(excluded), to_iso(clock())),
+            (game_id, process_name, exe_path, install_dir, int(excluded), to_iso(clock())),
         )
     except sqlite3.IntegrityError as exc:
         raise RegistryError(f"no game with id {game_id}") from exc
@@ -128,14 +145,20 @@ def find_game(conn: sqlite3.Connection, name_or_alias: str) -> Game | None:
 
 
 def list_rules(conn: sqlite3.Connection, game_id: int | None = None) -> list[ExecutableRule]:
-    sql = "SELECT game_id, process_name, exe_path, excluded FROM game_executables"
+    sql = "SELECT game_id, process_name, exe_path, install_dir, excluded FROM game_executables"
     params: tuple = ()
     if game_id is not None:
         sql += " WHERE game_id = ?"
         params = (game_id,)
     sql += " ORDER BY id"
     return [
-        ExecutableRule(int(r["game_id"]), r["process_name"], r["exe_path"], bool(r["excluded"]))
+        ExecutableRule(
+            int(r["game_id"]),
+            r["process_name"],
+            r["exe_path"],
+            bool(r["excluded"]),
+            r["install_dir"],
+        )
         for r in conn.execute(sql, params)
     ]
 
@@ -144,9 +167,11 @@ class Matcher:
     """Map processes to candidate games using the executable rules.
 
     A rule matches when every field it specifies matches. A rule with an
-    ``exe_path`` never matches a process whose path is hidden (None): we do
-    not guess. Excluded rules win: if any excluded rule for game G matches a
-    process, G is removed from that process's candidates.
+    ``exe_path`` or ``install_dir`` never matches a process whose path is
+    hidden (None): we do not guess. ``install_dir`` checks a strict directory
+    boundary (``path.startswith(dir + "/")``) so ``.../Portal`` never matches
+    ``.../Portal 2/portal2.exe``. Excluded rules win: if any excluded rule for
+    game G matches a process, G is removed from that process's candidates.
     """
 
     def __init__(self, rules: Iterable[ExecutableRule]) -> None:
@@ -155,6 +180,7 @@ class Matcher:
                 rule,
                 normalize_name(rule.process_name) if rule.process_name else None,
                 normalize_path(rule.exe_path) if rule.exe_path else None,
+                normalize_path(rule.install_dir) if rule.install_dir else None,
             )
             for rule in rules
         ]
@@ -164,10 +190,12 @@ class Matcher:
         path = normalize_path(proc.exe_path) if proc.exe_path else None
         included: set[int] = set()
         excluded: set[int] = set()
-        for rule, rule_name, rule_path in self._rules:
+        for rule, rule_name, rule_path, rule_dir in self._rules:
             if rule_name is not None and rule_name != name:
                 continue
             if rule_path is not None and rule_path != path:
+                continue
+            if rule_dir is not None and (path is None or not path.startswith(rule_dir + "/")):
                 continue
             (excluded if rule.excluded else included).add(rule.game_id)
         return frozenset(included - excluded)

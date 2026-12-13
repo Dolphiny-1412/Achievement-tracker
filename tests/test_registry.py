@@ -15,6 +15,7 @@ from achievement_tracker.registry import (
     list_games,
     load_matcher,
     normalize_path,
+    rename_game,
 )
 
 
@@ -145,3 +146,45 @@ def test_matcher_reports_all_candidates() -> None:
 
 def test_normalize_path() -> None:
     assert normalize_path(r"C:\Games\\X\ ") == "c:/games/x"
+
+
+def test_install_dir_matches_nested_exe_and_respects_boundary(conn: sqlite3.Connection, clock) -> None:
+    portal = add_game(conn, "Portal", clock=clock)
+    portal2 = add_game(conn, "Portal 2", clock=clock)
+    add_executable(conn, portal, install_dir=r"E:\SteamLibrary\steamapps\common\Portal", clock=clock)
+    add_executable(conn, portal2, install_dir=r"E:\SteamLibrary\steamapps\common\Portal 2", clock=clock)
+    m = load_matcher(conn)
+
+    # Exact folder + nested binary match
+    assert m.match(proc("hl2.exe", r"E:\SteamLibrary\steamapps\common\Portal\hl2.exe")) == {portal}
+    assert m.match(proc("sub.exe", r"e:/steamlibrary/steamapps/common/portal/bin/win64/sub.exe")) == {portal}
+    # Strict directory boundary: ".../Portal" must NEVER match ".../Portal 2/portal2.exe"
+    assert m.match(proc("portal2.exe", r"E:\SteamLibrary\steamapps\common\Portal 2\portal2.exe")) == {portal2}
+    # Hidden exe_path never matches install_dir
+    assert m.match(proc("hl2.exe", None)) == set()
+
+
+def test_install_dir_with_excluded_helper_process(conn: sqlite3.Connection, clock) -> None:
+    zzz = add_game(conn, "Zenless Zone Zero", clock=clock)
+    add_executable(conn, zzz, install_dir=r"F:\HoYoPlay\games\ZenlessZoneZero Game", clock=clock)
+    add_executable(conn, zzz, process_name="ZFGameBrowser.exe", excluded=True, clock=clock)
+    m = load_matcher(conn)
+
+    assert m.match(proc("ZenlessZoneZero.exe", r"F:\HoYoPlay\games\ZenlessZoneZero Game\ZenlessZoneZero.exe")) == {zzz}
+    assert m.match(
+        proc("ZFGameBrowser.exe", r"F:\HoYoPlay\games\ZenlessZoneZero Game\Plugins\ZFGameBrowser.exe")
+    ) == set()
+
+
+def test_rename_game_preserves_id_and_rejects_duplicate(conn: sqlite3.Connection, clock) -> None:
+    a = add_game(conn, "Old Name", clock=clock)
+    add_game(conn, "Taken", clock=clock)
+    rename_game(conn, a, "New Name")
+    assert find_game(conn, "New Name").id == a
+    assert find_game(conn, "Old Name") is None
+    with pytest.raises(RegistryError):
+        rename_game(conn, a, "taken")
+    with pytest.raises(RegistryError):
+        rename_game(conn, a, "  ")
+    with pytest.raises(RegistryError):
+        rename_game(conn, 9999, "Ghost")
