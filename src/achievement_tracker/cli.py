@@ -936,6 +936,8 @@ def _cmd_sync_icons(args, db_path: Path, _factory) -> int:
         f"icons cached ({_icons_dir_for_db(db_path)}): {summary.downloaded} downloaded, "
         f"{summary.already_cached} already cached, {summary.failed} failed"
     )
+    if summary.sample_error:
+        print(f"  sample icon error: {summary.sample_error}")
     return 0
 
 

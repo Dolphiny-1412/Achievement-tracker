@@ -36,12 +36,26 @@ class HttpFetcher(Protocol):
 class UrllibFetcher:
     """Default stdlib HTTPS GET fetcher (strictly GET, HTTPS-only, host-checked)."""
 
-    def __init__(self, allowed_hosts: frozenset[str]) -> None:
+    def __init__(
+        self,
+        allowed_hosts: frozenset[str] = frozenset(),
+        *,
+        allowed_suffixes: tuple[str, ...] = (),
+    ) -> None:
         self._allowed = allowed_hosts
+        self._suffixes = allowed_suffixes
+
+    def _host_ok(self, host: str | None) -> bool:
+        if not host:
+            return False
+        low = host.lower()
+        if low in self._allowed:
+            return True
+        return any(low.endswith(s) for s in self._suffixes)
 
     def get(self, url: str, *, timeout: float = 15.0) -> HttpResponse:
         parts = urlsplit(url)
-        if parts.scheme != "https" or parts.hostname not in self._allowed:
+        if parts.scheme != "https" or not self._host_ok(parts.hostname):
             raise AdapterError(f"refusing request to disallowed URL host: {parts.hostname!r}")
         req = urllib.request.Request(
             url,

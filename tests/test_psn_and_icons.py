@@ -81,9 +81,17 @@ class FakePsnTransport:
 def test_icon_download_validates_host_format_and_size(tmp_path: Path) -> None:
     cache = tmp_path / "icons"
 
-    # Disallowed host rejected
+    # Disallowed host rejected (including spoofed suffix without leading dot)
     with pytest.raises(AdapterError, match="not allowlisted"):
         download_icon("https://evil.example/a.png", platform="steam", cache_dir=cache)
+    with pytest.raises(AdapterError, match="not allowlisted"):
+        download_icon("https://evilsteamstatic.com/a.png", platform="steam", cache_dir=cache)
+
+    # Official Steam & PSN CDN subdomains accepted
+    cdn_fetcher = FakeHttpFetcher({"steamstatic": HttpResponse(200, FAKE_PNG), "playstation": HttpResponse(200, FAKE_JPG)})
+    rel_s, _ = download_icon("https://cdn.akamai.steamstatic.com/a.png", platform="steam", cache_dir=cache, fetcher=cdn_fetcher)
+    rel_p, _ = download_icon("https://psn-rsc.prod.dl.playstation.net/b.jpg", platform="psn", cache_dir=cache, fetcher=cdn_fetcher)
+    assert rel_s.startswith("steam/") and rel_p.startswith("psn/")
 
     # SVG / HTML rejected even from an allowlisted host (prevents XSS)
     svg_fetcher = FakeHttpFetcher(

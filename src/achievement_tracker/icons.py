@@ -26,13 +26,14 @@ MAX_ICON_BYTES = 512 * 1024
 ALLOWED_ICON_HOSTS = frozenset(
     {
         "steamcdn-a.akamaihd.net",
-        "shared.akamai.steamstatic.com",
-        "shared.fastly.steamstatic.com",
         "media.steampowered.com",
-        "image.api.playstation.com",
-        "psnobj.prod.dl.playstation.net",
         "media.retroachievements.org",
     }
+)
+ALLOWED_ICON_HOST_SUFFIXES = (
+    ".steamstatic.com",
+    ".playstation.com",
+    ".playstation.net",
 )
 
 _SAFE_SEGMENT = re.compile(r"^[a-z0-9_-]{1,32}$")
@@ -51,6 +52,7 @@ class IconCacheSummary:
     downloaded: int
     already_cached: int
     failed: int
+    sample_error: str | None = None
 
 
 def detect_image_ext(data: bytes) -> str | None:
@@ -71,7 +73,9 @@ def detect_image_ext(data: bytes) -> str | None:
 def validate_icon_url(url: str) -> str:
     clean = url.strip()
     parts = urlsplit(clean)
-    if parts.scheme != "https" or (parts.hostname or "").lower() not in ALLOWED_ICON_HOSTS:
+    host = (parts.hostname or "").lower()
+    allowed = host in ALLOWED_ICON_HOSTS or any(host.endswith(s) for s in ALLOWED_ICON_HOST_SUFFIXES)
+    if parts.scheme != "https" or not allowed:
         raise AdapterError(f"icon URL host not allowlisted: {parts.hostname!r}")
     return clean
 
@@ -107,7 +111,7 @@ def download_icon(
         if existing.is_file():
             return f"{plat}/{existing.name}", False
 
-    http = fetcher or UrllibFetcher(ALLOWED_ICON_HOSTS)
+    http = fetcher or UrllibFetcher(ALLOWED_ICON_HOSTS, allowed_suffixes=ALLOWED_ICON_HOST_SUFFIXES)
     resp = http.get(clean_url, timeout=15.0)
     if resp.status != 200:
         raise AdapterError(f"icon fetch failed (HTTP {resp.status})")
@@ -158,6 +162,7 @@ def cache_icons_for_database(
     downloaded = 0
     already = 0
     failed = 0
+    sample_error: str | None = None
     updates: list[tuple[str | None, str | None, int]] = []
 
     for r in rows:
@@ -173,8 +178,10 @@ def cache_icons_for_database(
                     downloaded += 1
                 else:
                     already += 1
-            except AdapterError:
+            except AdapterError as exc:
                 failed += 1
+                if sample_error is None:
+                    sample_error = str(exc)
 
         if r["icon_locked_url"] and not new_locked:
             try:
@@ -186,8 +193,10 @@ def cache_icons_for_database(
                     downloaded += 1
                 else:
                     already += 1
-            except AdapterError:
+            except AdapterError as exc:
                 failed += 1
+                if sample_error is None:
+                    sample_error = str(exc)
 
         if new_path != r["icon_path"] or new_locked != r["icon_locked_path"]:
             updates.append((new_path, new_locked, int(r["id"])))
@@ -199,4 +208,6 @@ def cache_icons_for_database(
                 updates,
             )
 
-    return IconCacheSummary(downloaded=downloaded, already_cached=already, failed=failed)
+    return IconCacheSummary(
+        downloaded=downloaded, already_cached=already, failed=failed, sample_error=sample_error
+    )
