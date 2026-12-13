@@ -93,8 +93,14 @@ def test_icon_download_validates_host_format_and_size(tmp_path: Path) -> None:
     rel_p, _ = download_icon("https://psn-rsc.prod.dl.playstation.net/b.jpg", platform="psn", cache_dir=cache, fetcher=cdn_fetcher)
     assert rel_s.startswith("steam/") and rel_p.startswith("psn/")
 
-    # Legacy steamcdn-a.akamaihd.net /steamcommunity/... automatically falls back to community.fastly.steamstatic.com
-    legacy_fetcher = FakeHttpFetcher({"community.fastly.steamstatic.com": HttpResponse(200, FAKE_JPG)})
+    # Legacy steamcdn-a.akamaihd.net /steamcommunity/public/... maps to shared.*.steamstatic.com/community_assets/...
+    # Also verify an HTML 200 on the first candidate falls through to the next candidate cleanly.
+    legacy_fetcher = FakeHttpFetcher(
+        {
+            "shared.fastly.steamstatic.com/community_assets/": HttpResponse(200, b"<!DOCTYPE html><html>"),
+            "shared.akamai.steamstatic.com/community_assets/": HttpResponse(200, FAKE_JPG),
+        }
+    )
     rel_legacy, _ = download_icon(
         "https://steamcdn-a.akamaihd.net/steamcommunity/public/images/apps/4115450/abc.jpg",
         platform="steam",
@@ -102,7 +108,12 @@ def test_icon_download_validates_host_format_and_size(tmp_path: Path) -> None:
         fetcher=legacy_fetcher,
     )
     assert rel_legacy.endswith(".jpg")
-    assert legacy_fetcher.calls[0].startswith("https://community.fastly.steamstatic.com/steamcommunity/")
+    assert legacy_fetcher.calls[0] == (
+        "https://shared.fastly.steamstatic.com/community_assets/images/apps/4115450/abc.jpg"
+    )
+    assert legacy_fetcher.calls[1] == (
+        "https://shared.akamai.steamstatic.com/community_assets/images/apps/4115450/abc.jpg"
+    )
 
     # SVG / HTML rejected even from an allowlisted host (prevents XSS)
     svg_fetcher = FakeHttpFetcher(
@@ -132,6 +143,33 @@ def test_icon_download_validates_host_format_and_size(tmp_path: Path) -> None:
     assert new1 is True and new2 is False
     assert len(ok_fetcher.calls) == 1
     assert detect_image_ext(FAKE_JPG) == ".jpg"
+
+
+def test_cache_icons_respects_game_and_platform_filters(
+    conn: sqlite3.Connection, tmp_path: Path, clock
+) -> None:
+    g1 = add_game(conn, "Game One", clock=clock)
+    g2 = add_game(conn, "Game Two", clock=clock)
+    conn.execute(
+        """
+        INSERT INTO achievements (game_id, source, key, title, platform, icon_url, created_at)
+        VALUES
+            (?, 'platform_import', 's1', 'Steam 1', 'steam', 'https://steamcdn-a.akamaihd.net/s1.png', '2026-01-01T00:00:00.000Z'),
+            (?, 'platform_import', 'p1', 'PSN 1', 'psn', 'https://image.api.playstation.com/p1.png', '2026-01-01T00:00:00.000Z')
+        """,
+        (g1, g2),
+    )
+    conn.commit()
+    fetcher = FakeHttpFetcher(
+        {
+            "steamcdn": HttpResponse(404, b""),
+            "playstation": HttpResponse(200, FAKE_PNG),
+        }
+    )
+    # Caching only game 2 / psn must NOT touch game 1's broken steam icon URL
+    res = cache_icons_for_database(conn, cache_dir=tmp_path / "icons", fetcher=fetcher, game_id=g2, platform="psn")
+    assert res.downloaded == 1 and res.failed == 0
+    assert len(fetcher.calls) == 1
 
 
 # -- Steam schema-only sync + icon caching + local icon HTTP route ------------

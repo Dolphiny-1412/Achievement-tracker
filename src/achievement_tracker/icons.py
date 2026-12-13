@@ -89,20 +89,23 @@ def is_safe_cached_relpath(relpath: str) -> bool:
 
 
 def _candidate_icon_urls(clean_url: str) -> list[str]:
-    """Return primary URL plus official CDN fallbacks for legacy Steam hosts.
+    """Return official CDN candidates for legacy Steam achievement icon URLs.
 
     Steam's GetSchemaForGame/v2 still returns legacy ``steamcdn-a.akamaihd.net``
-    URLs that return HTTP 404 for newer games; the identical path is served by
-    ``community.fastly.steamstatic.com`` / ``community.akamai.steamstatic.com``.
+    (or ``media.steampowered.com``) URLs under ``/steamcommunity/public/images/apps/...``
+    that return HTTP 404 for newer apps; Valve now serves those exact images from
+    ``shared.fastly.steamstatic.com/community_assets/images/apps/...``.
     """
     parts = urlsplit(clean_url)
     host = (parts.hostname or "").lower()
+    prefix = "/steamcommunity/public/"
     if host in {"steamcdn-a.akamaihd.net", "media.steampowered.com"} and parts.path.startswith(
-        "/steamcommunity/"
+        prefix
     ):
+        tail = parts.path[len(prefix) :]
         return [
-            f"https://community.fastly.steamstatic.com{parts.path}",
-            f"https://community.akamai.steamstatic.com{parts.path}",
+            f"https://shared.fastly.steamstatic.com/community_assets/{tail}",
+            f"https://shared.akamai.steamstatic.com/community_assets/{tail}",
             clean_url,
         ]
     return [clean_url]
@@ -132,25 +135,32 @@ def download_icon(
             return f"{plat}/{existing.name}", False
 
     http = fetcher or UrllibFetcher(ALLOWED_ICON_HOSTS, allowed_suffixes=ALLOWED_ICON_HOST_SUFFIXES)
-    resp = None
+    last_err: str | None = None
+    body: bytes | None = None
+    ext: str | None = None
     for candidate in _candidate_icon_urls(clean_url):
         resp = http.get(candidate, timeout=15.0)
-        if resp.status == 200:
-            break
-    assert resp is not None
-    if resp.status != 200:
-        raise AdapterError(f"icon fetch failed (HTTP {resp.status})")
-    if len(resp.body) > MAX_ICON_BYTES:
-        raise AdapterError(f"icon exceeds {MAX_ICON_BYTES} bytes")
-    ext = detect_image_ext(resp.body)
-    if ext is None:
-        raise AdapterError("icon is not a supported raster image (PNG/JPEG/WebP/GIF)")
+        if resp.status != 200:
+            last_err = f"icon fetch failed (HTTP {resp.status})"
+            continue
+        if len(resp.body) > MAX_ICON_BYTES:
+            last_err = f"icon exceeds {MAX_ICON_BYTES} bytes"
+            continue
+        detected = detect_image_ext(resp.body)
+        if detected is None:
+            last_err = "icon is not a supported raster image (PNG/JPEG/WebP/GIF)"
+            continue
+        body = resp.body
+        ext = detected
+        break
+    if body is None or ext is None:
+        raise AdapterError(last_err or "icon fetch failed")
 
     plat_dir.mkdir(parents=True, exist_ok=True)
     target = plat_dir / f"{digest}{ext}"
     tmp = target.with_name(f".{target.name}.tmp-{os.getpid()}")
     try:
-        tmp.write_bytes(resp.body)
+        tmp.write_bytes(body)
         os.replace(tmp, target)
     except OSError as exc:
         tmp.unlink(missing_ok=True)
@@ -164,6 +174,7 @@ def cache_icons_for_database(
     cache_dir: Path,
     fetcher: HttpFetcher | None = None,
     game_id: int | None = None,
+    platform: str | None = None,
     limit: int | None = None,
 ) -> IconCacheSummary:
     """Download all uncached ``icon_url`` / ``icon_locked_url`` rows into ``cache_dir``."""
@@ -171,13 +182,16 @@ def cache_icons_for_database(
         SELECT id, coalesce(platform, source) AS plat, icon_url, icon_path,
                icon_locked_url, icon_locked_path
         FROM achievements
-        WHERE (icon_url IS NOT NULL AND icon_path IS NULL)
-           OR (icon_locked_url IS NOT NULL AND icon_locked_path IS NULL)
+        WHERE ((icon_url IS NOT NULL AND icon_path IS NULL)
+            OR (icon_locked_url IS NOT NULL AND icon_locked_path IS NULL))
     """
     params: list = []
     if game_id is not None:
         sql += " AND game_id = ?"
         params.append(game_id)
+    if platform is not None:
+        sql += " AND lower(coalesce(platform, source)) = ?"
+        params.append(platform.strip().lower())
     sql += " ORDER BY id"
     if limit is not None:
         sql += " LIMIT ?"

@@ -770,6 +770,7 @@ def _cmd_import_steam(args, db_path: Path, _factory) -> int:
                 conn,
                 cache_dir=_icons_dir_for_db(db_path),
                 game_id=None if args.all else targets[0][0],
+                platform="steam",
             )
             if args.cache_icons
             else None
@@ -828,7 +829,9 @@ def _cmd_sync_steam_schemas(args, db_path: Path, _factory) -> int:
                 total_defs += res.definitions_seen
                 games_done += 1
         icon_summary = (
-            cache_icons_for_database(conn, cache_dir=_icons_dir_for_db(db_path), game_id=target_gid)
+            cache_icons_for_database(
+                conn, cache_dir=_icons_dir_for_db(db_path), game_id=target_gid, platform="steam"
+            )
             if args.cache_icons
             else None
         )
@@ -899,7 +902,7 @@ def _cmd_import_psn(args, db_path: Path, _factory) -> int:
                 title_filter=args.filter,
             )
         icon_summary = (
-            cache_icons_for_database(conn, cache_dir=_icons_dir_for_db(db_path))
+            cache_icons_for_database(conn, cache_dir=_icons_dir_for_db(db_path), platform="psn")
             if args.cache_icons
             else None
         )
