@@ -199,8 +199,10 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("build-portable", help="build a self-contained portable Windows folder for a USB drive")
     p.add_argument("output_dir", type=Path, help="destination folder (e.g. dist\\AchievementTracker-Portable or E:\\AchievementTracker)")
     p.add_argument("--embed-python-zip", type=Path, default=None, help="optional official Windows embeddable Python zip to bundle into runtime\\")
+    p.add_argument("--embed-python-sha256", default=None, help="optional expected SHA-256 hex digest for --embed-python-zip")
     p.add_argument("--include-data", action="store_true", help="include a safe online SQLite backup of your current database")
     p.add_argument("--include-icons", action="store_true", help="also copy locally cached achievement/trophy icons (requires --include-data)")
+    p.add_argument("--zip", dest="make_zip", action="store_true", help="also package the bundle into a downloadable .zip + .sha256 archive")
     p.add_argument("--overwrite", action="store_true", help="allow writing into a non-empty output folder")
 
     p = sub.add_parser("connector", help="run the loopback TCP connector server for Layer 2 mods/games")
@@ -989,8 +991,10 @@ def _cmd_build_portable(args, db_path: Path, _factory) -> int:
     summary = build_portable_bundle(
         args.output_dir,
         python_embed_zip=args.embed_python_zip,
+        python_embed_sha256=args.embed_python_sha256,
         include_db_path=db_path if args.include_data else None,
         include_icons=args.include_icons,
+        make_zip=args.make_zip,
         overwrite=args.overwrite,
     )
     print(f"built portable bundle: {summary.output_dir}")
@@ -998,6 +1002,9 @@ def _cmd_build_portable(args, db_path: Path, _factory) -> int:
     print(f"  database backup : {'copied via online backup API' if summary.database_copied else 'fresh empty data\\ folder'}")
     if summary.database_copied:
         print(f"  cached icons    : {summary.icons_copied}")
+    if summary.zip_path is not None:
+        print(f"  release zip     : {summary.zip_path}")
+        print(f"  zip sha256      : {summary.zip_sha256}")
     print("  launch with     : Launch Achievement Tracker.bat")
     return 0
 
@@ -1037,6 +1044,7 @@ def _cmd_serve(args, db_path: Path, factory: ProviderFactory) -> int:
     monitor_thread = None
     connector_srv = None
     connector_thread = None
+    handshake_path: Path | None = None
     if args.with_monitor:
         provider = factory()
         monitor_thread = threading.Thread(
@@ -1059,7 +1067,11 @@ def _cmd_serve(args, db_path: Path, factory: ProviderFactory) -> int:
         )
         connector_thread.start()
         cport = connector_srv.server_address[1]
-        print(f"connector at 127.0.0.1:{cport}  token={connector_srv.token}", flush=True)
+        server.connector_port = cport
+        handshake_path = connector_srv.write_handshake_file(
+            db_path.parent / "runtime-connector.json"
+        )
+        print(f"connector at 127.0.0.1:{cport}  (handshake: {handshake_path})", flush=True)
     print(f"dashboard at {url}  (database: {db_path}); press Ctrl+C to stop", flush=True)
     if not args.no_browser:
         import webbrowser
@@ -1075,6 +1087,8 @@ def _cmd_serve(args, db_path: Path, factory: ProviderFactory) -> int:
         if connector_srv is not None:
             connector_srv.shutdown()
             connector_srv.server_close()
+        if handshake_path is not None:
+            handshake_path.unlink(missing_ok=True)
         if connector_thread is not None:
             connector_thread.join(timeout=5)
         if monitor_thread is not None:

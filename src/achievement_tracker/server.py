@@ -32,6 +32,7 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import parse_qs, urlsplit
 
+from . import __version__
 from .backup import BackupError, backup_database
 from .db import open_database, transaction
 from .discovery import (
@@ -104,6 +105,7 @@ class DashboardServer(ThreadingHTTPServer):
         self.clock = clock
         self.csrf_token = secrets.token_hex(32)
         self.provider_factory = provider_factory or default_process_provider
+        self.connector_port: int | None = None
 
     @property
     def allowed_hosts(self) -> set[str]:
@@ -453,6 +455,82 @@ def build_achievements(
     }
 
 
+def build_v1_games(
+    conn: sqlite3.Connection,
+    *,
+    platform: str | None = None,
+    external_id: str | None = None,
+    name: str | None = None,
+    clock: Clock = utc_now,
+) -> dict[str, Any]:
+    """Stable read-only integration payload for external launchers (Playnite, Heroic, OBS)."""
+    summary = build_summary(conn, clock=clock)
+    ext_map: dict[int, dict[str, str]] = {}
+    for row in conn.execute(
+        "SELECT game_id, lower(platform) AS plat, external_id FROM game_external_ids ORDER BY plat, external_id"
+    ):
+        ext_map.setdefault(int(row["game_id"]), {})[str(row["plat"])] = str(row["external_id"])
+
+    plat_filter = platform.strip().lower() if platform and platform.strip() else None
+    ext_filter = external_id.strip() if external_id and external_id.strip() else None
+    name_filter = name.strip().casefold() if name and name.strip() else None
+
+    games_out: list[dict[str, Any]] = []
+    for g in summary["games"]:
+        gid = int(g["id"])
+        ext_ids = ext_map.get(gid, {})
+        if plat_filter and plat_filter not in ext_ids:
+            continue
+        if ext_filter:
+            if plat_filter:
+                if ext_ids.get(plat_filter) != ext_filter:
+                    continue
+            elif ext_filter not in ext_ids.values():
+                continue
+        if name_filter and name_filter not in str(g["name"]).casefold():
+            continue
+        total_a = int(g.get("achievement_total") or 0)
+        unlocked_a = int(g.get("unlock_count") or 0)
+        pct = round((unlocked_a / total_a) * 100.0, 2) if total_a > 0 else 0.0
+        games_out.append(
+            {
+                "id": gid,
+                "name": g["name"],
+                "external_ids": ext_ids,
+                "playtime_seconds": g["playtime_seconds"],
+                "session_count": g["session_count"],
+                "unlock_count": unlocked_a,
+                "achievement_total": total_a,
+                "completion_percent": pct,
+                "playing_now": g["playing_now"],
+                "last_played": g["last_played"],
+            }
+        )
+    return {
+        "api_version": 1,
+        "generated_at": summary["generated_at"],
+        "games": games_out,
+    }
+
+
+def build_v1_game_achievements(
+    conn: sqlite3.Connection, game_id: int, *, clock: Clock = utc_now
+) -> dict[str, Any] | None:
+    """Stable read-only achievement catalog + unlocks for one game (or None if missing)."""
+    v1_games = build_v1_games(conn, clock=clock)["games"]
+    game = next((g for g in v1_games if g["id"] == game_id), None)
+    if game is None:
+        return None
+    ach = build_achievements(conn, game_id=game_id)
+    return {
+        "api_version": 1,
+        "game": game,
+        "counts_by_source": ach["counts_by_source"],
+        "counts_by_grade": ach["counts_by_grade"],
+        "achievements": ach["catalog"],
+    }
+
+
 def build_running_suggestions(
     conn: sqlite3.Connection,
     provider: ProcessProvider,
@@ -545,6 +623,45 @@ class DashboardHandler(BaseHTTPRequestHandler):
             filename, content_type = STATIC_ROUTES[route]
             self._send(HTTPStatus.OK, (UI_DIR / filename).read_bytes(), content_type)
             return
+        if route == "/api/v1/health":
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "status": "ok",
+                    "version": __version__,
+                    "api_version": 1,
+                    "mode": "portable" if is_portable() else "installed",
+                    "connector_port": self.server.connector_port,
+                    "generated_at": to_iso(self.server.clock()),
+                },
+            )
+            return
+        if route == "/api/v1/games":
+            self._api_read(
+                lambda conn, q: build_v1_games(
+                    conn,
+                    platform=(q.get("platform") or [None])[-1],
+                    external_id=(q.get("external_id") or [None])[-1],
+                    name=(q.get("name") or [None])[-1],
+                    clock=self.server.clock,
+                ),
+                parts.query,
+            )
+            return
+        if route.startswith("/api/v1/games/") and route.endswith("/achievements"):
+            middle = route[len("/api/v1/games/") : -len("/achievements")]
+            if middle.isdigit():
+                gid = int(middle)
+                conn = _read_connection(self.server.db_path)
+                try:
+                    payload = build_v1_game_achievements(conn, gid, clock=self.server.clock)
+                finally:
+                    conn.close()
+                if payload is None:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": f"game {gid} not found"})
+                else:
+                    self._send_json(HTTPStatus.OK, payload)
+                return
         if route == "/api/csrf":
             self._send_json(HTTPStatus.OK, {"csrf_token": self.server.csrf_token})
             return

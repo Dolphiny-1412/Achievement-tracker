@@ -753,6 +753,11 @@ function wireEvents() {
 
 wireEvents();
 ensureCsrfToken().catch(() => {});
+const initialGame = new URLSearchParams(window.location.search).get("game");
+if (initialGame && /^\d+$/.test(initialGame)) {
+  state.achGameFilter = initialGame;
+  switchTab("achievements");
+}
 refresh();
 setInterval(refresh, REFRESH_MS);
 setInterval(() => {

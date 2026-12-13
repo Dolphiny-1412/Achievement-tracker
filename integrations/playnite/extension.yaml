@@ -1,0 +1,7 @@
+Id: UniversalAchievementTracker_Bridge
+Name: Universal Portable Achievement Tracker Bridge
+Author: Dolphiny-1412
+Version: 0.1.0
+Module: AchievementTrackerBridge.psm1
+Type: Script
+Icon: ""
