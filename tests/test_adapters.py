@@ -1,0 +1,332 @@
+from __future__ import annotations
+
+import json
+import sqlite3
+from pathlib import Path
+
+import pytest
+
+from achievement_tracker import paths
+from achievement_tracker.adapters import AdapterError, HttpResponse, PrivacyBlockedError, UrllibFetcher
+from achievement_tracker.adapters.retroachievements import fetch_retroachievements
+from achievement_tracker.adapters.steam import fetch_steam_achievements
+from achievement_tracker.cli import main as cli_main
+from achievement_tracker.credentials import MemoryCredentialStore, resolve_secret
+from achievement_tracker.plugins import (
+    PluginDisabledError,
+    PluginError,
+    PluginManifestError,
+    discover_plugins,
+    load_manifest_file,
+    parse_manifest,
+    run_external_plugin,
+    set_plugin_enabled,
+)
+from achievement_tracker.registry import add_executable, add_game
+from achievement_tracker.unlocks import evaluate_database, list_unlocks, record_imported_achievements
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+class FakeFetcher:
+    def __init__(self, responses: dict[str, HttpResponse]) -> None:
+        self._responses = responses
+        self.requested_urls: list[str] = []
+
+    def get(self, url: str, *, timeout: float = 15.0) -> HttpResponse:
+        self.requested_urls.append(url)
+        for prefix, resp in self._responses.items():
+            if prefix in url:
+                return resp
+        return HttpResponse(status=404, body=b"{}")
+
+
+# -- Plugin manifest & disabled-by-default security ---------------------------
+
+
+@pytest.mark.parametrize(
+    "doc",
+    [
+        [],
+        {"schema_version": 2, "id": "ok", "name": "N", "version": "1", "source": "platform_import", "permissions": []},
+        {"schema_version": 1, "id": "BAD ID!", "name": "N", "version": "1", "source": "platform_import", "permissions": []},
+        {"schema_version": 1, "id": "ok", "name": "N", "version": "1", "source": "tracker_auto", "permissions": []},
+        {"schema_version": 1, "id": "ok", "name": "N", "version": "1", "source": "platform_import", "permissions": ["write_memory"]},
+        {"schema_version": 1, "id": "ok", "name": "N", "version": "1", "source": "platform_import", "permissions": [], "trust": "external"},
+        {"schema_version": 1, "id": "ok", "name": "N", "version": "1", "source": "platform_import", "permissions": [], "trust": "external", "entrypoint": "../escape.py"},
+        {"schema_version": 1, "id": "ok", "name": "N", "version": "1", "source": "platform_import", "permissions": [], "trust": "builtin", "unknown": 1},
+    ],
+)
+def test_invalid_plugin_manifests_rejected(doc) -> None:
+    with pytest.raises(PluginManifestError):
+        parse_manifest(doc)
+
+
+def test_plugins_are_disabled_by_default(tmp_path: Path) -> None:
+    with pytest.raises(PluginDisabledError):
+        fetch_steam_achievements(api_key="k", steam_id="76561198000000000", app_id=123, data_dir=tmp_path)
+    with pytest.raises(PluginDisabledError):
+        fetch_retroachievements(api_key="k", username="dolph", ra_game_id=123, data_dir=tmp_path)
+
+
+def test_urllib_fetcher_refuses_disallowed_hosts_and_http() -> None:
+    fetcher = UrllibFetcher(frozenset({"api.steampowered.com"}))
+    with pytest.raises(AdapterError):
+        fetcher.get("http://api.steampowered.com/ISteamUserStats/GetSchemaForGame/v2/")
+    with pytest.raises(AdapterError):
+        fetcher.get("https://evil.example/steal")
+
+
+# -- Steam read-only adapter --------------------------------------------------
+
+
+def test_steam_import_records_platform_import_separate_from_tracker_auto(
+    conn: sqlite3.Connection, tmp_path: Path, clock
+) -> None:
+    gid = add_game(conn, "ELDEN RING NIGHTREIGN", clock=clock)
+    add_executable(conn, gid, process_name="nightreign.exe", clock=clock)
+    conn.execute(
+        "INSERT INTO sessions (game_id, started_at, last_seen_at) VALUES (?, '2026-01-01T12:00:00.000Z', '2026-01-01T12:05:00.000Z')",
+        (gid,),
+    )
+    evaluate_database(conn, clock=clock)  # unlocks tracker_auto 'first_launch'
+
+    set_plugin_enabled(tmp_path, "steam", True)
+    fetcher = FakeFetcher(
+        {
+            "GetSchemaForGame": HttpResponse(
+                200,
+                json.dumps(
+                    {
+                        "game": {
+                            "availableGameStats": {
+                                "achievements": [
+                                    {"name": "first_launch", "displayName": "Nightfarer", "description": "Enter Limveld."},
+                                    {"name": "boss_1", "displayName": "Fell Omen", "description": "Defeat the first boss."},
+                                ]
+                            }
+                        }
+                    }
+                ).encode("utf-8"),
+            ),
+            "GetPlayerAchievements": HttpResponse(
+                200,
+                json.dumps(
+                    {
+                        "playerstats": {
+                            "success": True,
+                            "achievements": [
+                                {"apiname": "first_launch", "achieved": 1, "unlocktime": 1767268800},
+                                {"apiname": "boss_1", "achieved": 0, "unlocktime": 0},
+                            ],
+                        }
+                    }
+                ).encode("utf-8"),
+            ),
+        }
+    )
+
+    items = fetch_steam_achievements(
+        api_key="test-key", steam_id="76561198000000000", app_id=2622380, data_dir=tmp_path, fetcher=fetcher
+    )
+    assert len(items) == 2
+    first = record_imported_achievements(
+        conn,
+        game_id=gid,
+        items=items,
+        source="platform_import",
+        origin="platform_import",
+        verification_level="platform_verified",
+        adapter_id="steam",
+        clock=clock,
+    )
+    assert first.definitions_seen == 2
+    assert first.newly_unlocked == 1
+    assert first.already_unlocked == 0
+
+    # Re-importing is idempotent
+    second = record_imported_achievements(
+        conn,
+        game_id=gid,
+        items=items,
+        source="platform_import",
+        origin="platform_import",
+        verification_level="platform_verified",
+        adapter_id="steam",
+        clock=clock,
+    )
+    assert second.newly_unlocked == 0
+    assert second.already_unlocked == 1
+
+    # Both tracker_auto and platform_import 'first_launch' coexist without mixing
+    unlocks = list_unlocks(conn, game_id=gid)
+    sources = {(u.key, u.source, u.verification_level, u.origin) for u in unlocks}
+    assert ("first_launch", "tracker_auto", "rule_derived", "rules_engine") in sources
+    assert ("first_launch", "platform_import", "platform_verified", "platform_import") in sources
+
+
+def test_steam_private_profile_raises_clear_privacy_error(tmp_path: Path) -> None:
+    set_plugin_enabled(tmp_path, "steam", True)
+    fetcher = FakeFetcher(
+        {
+            "GetSchemaForGame": HttpResponse(200, b'{"game":{}}'),
+            "GetPlayerAchievements": HttpResponse(
+                500, b'{"playerstats":{"error":"Profile is not public","success":false}}'
+            ),
+        }
+    )
+    with pytest.raises(PrivacyBlockedError, match="Public"):
+        fetch_steam_achievements(
+            api_key="test-key", steam_id="76561198000000000", app_id=2622380, data_dir=tmp_path, fetcher=fetcher
+        )
+
+
+# -- RetroAchievements read-only adapter --------------------------------------
+
+
+def test_retroachievements_import_records_emulator_provenance(
+    conn: sqlite3.Connection, tmp_path: Path, clock
+) -> None:
+    gid = add_game(conn, "Dragster", clock=clock)
+    set_plugin_enabled(tmp_path, "retroachievements", True)
+    fetcher = FakeFetcher(
+        {
+            "API_GetGameInfoAndUserProgress": HttpResponse(
+                200,
+                json.dumps(
+                    {
+                        "ID": 14402,
+                        "Title": "Dragster",
+                        "Achievements": {
+                            "79434": {
+                                "ID": 79434,
+                                "Title": "Novice Dragster Driver 1",
+                                "Description": "Finish a race.",
+                                "Points": 5,
+                                "DateEarned": "2026-01-01 12:00:00",
+                                "DateEarnedHardcore": "2026-01-01 12:00:00",
+                            },
+                            "79435": {
+                                "ID": 79435,
+                                "Title": "Speed Demon",
+                                "Description": "Under 6 seconds.",
+                                "Points": 25,
+                            },
+                        },
+                    }
+                ).encode("utf-8"),
+            )
+        }
+    )
+    items = fetch_retroachievements(
+        api_key="ra-key", username="dolph", ra_game_id=14402, data_dir=tmp_path, fetcher=fetcher
+    )
+    summary = record_imported_achievements(
+        conn,
+        game_id=gid,
+        items=items,
+        source="emulator",
+        origin="emulator",
+        verification_level="platform_verified",
+        adapter_id="retroachievements",
+        clock=clock,
+    )
+    assert summary.definitions_seen == 2
+    assert summary.newly_unlocked == 1
+    unlocks = list_unlocks(conn, game_id=gid)
+    assert len(unlocks) == 1
+    assert unlocks[0].source == "emulator"
+    assert unlocks[0].verification_level == "platform_verified"
+    assert unlocks[0].origin == "emulator"
+    assert unlocks[0].unlocked_at == "2026-01-01T12:00:00.000Z"
+
+
+# -- Out-of-process external plugin runner & stripped env ---------------------
+
+
+def test_external_save_reader_runs_out_of_process_and_strips_secrets(
+    conn: sqlite3.Connection, tmp_path: Path, monkeypatch, clock
+) -> None:
+    manifest = load_manifest_file(REPO_ROOT / "sdk" / "example_save_reader" / "manifest.json")
+    save_file = tmp_path / "save.json"
+    save_file.write_text(
+        json.dumps(
+            {
+                "updated_at": "2026-01-02T15:00:00.000Z",
+                "flags": {"tutorial_complete": True, "boss_defeated": False},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Disabled by default!
+    with pytest.raises(PluginDisabledError):
+        run_external_plugin(manifest, {"save_path": str(save_file)}, data_dir=tmp_path)
+
+    set_plugin_enabled(tmp_path, manifest.id, True)
+    items = run_external_plugin(manifest, {"save_path": str(save_file)}, data_dir=tmp_path)
+    assert len(items) == 1
+    assert items[0].key == "save_tutorial" and items[0].achieved is True
+
+    # Confirm an external plugin cannot see ambient STEAM_API_KEY in its stripped env
+    spy_dir = tmp_path / "plugins" / "env-spy"
+    spy_dir.mkdir(parents=True)
+    (spy_dir / "manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "id": "env-spy",
+                "name": "Env Spy",
+                "version": "1.0.0",
+                "source": "game_connector",
+                "permissions": ["read_files"],
+                "trust": "external",
+                "entrypoint": "spy.py",
+            }
+        ),
+        encoding="utf-8",
+    )
+    (spy_dir / "spy.py").write_text(
+        'import json, os; print(json.dumps({"achievements":[{"key":"k","title":os.environ.get("STEAM_API_KEY","SAFE"),"achieved":False}]}))',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("STEAM_API_KEY", "top-secret-key")
+    discovered = discover_plugins(tmp_path / "plugins")
+    set_plugin_enabled(tmp_path, "env-spy", True)
+    spy_items = run_external_plugin(discovered["env-spy"], {}, data_dir=tmp_path)
+    assert spy_items[0].title == "SAFE"
+
+    # Malformed output from external plugin fails cleanly
+    (spy_dir / "spy.py").write_text('print("not json")', encoding="utf-8")
+    with pytest.raises(PluginError, match="invalid JSON"):
+        run_external_plugin(discovered["env-spy"], {}, data_dir=tmp_path)
+
+
+# -- Credentials & CLI --------------------------------------------------------
+
+
+def test_resolve_secret_prefers_env_then_store(monkeypatch) -> None:
+    store = MemoryCredentialStore({"steam_api_key": "from-store"})
+    monkeypatch.delenv("STEAM_API_KEY", raising=False)
+    assert resolve_secret("steam_api_key", store=store) == "from-store"
+    monkeypatch.setenv("STEAM_API_KEY", "from-env")
+    assert resolve_secret("steam_api_key", store=store) == "from-env"
+
+
+def test_cli_plugin_enable_disable_and_list(tmp_path: Path, monkeypatch, capsys) -> None:
+    monkeypatch.setenv(paths.ENV_APP_DIR, str(tmp_path))
+    (tmp_path / paths.PORTABLE_FLAG_NAME).write_text("", encoding="utf-8")
+
+    assert cli_main(["plugin", "list"]) == 0
+    out = capsys.readouterr().out
+    assert "[disabled] steam" in out
+    assert "[disabled] retroachievements" in out
+
+    assert cli_main(["plugin", "enable", "steam"]) == 0
+    assert "enabled" in capsys.readouterr().out
+
+    assert cli_main(["plugin", "list"]) == 0
+    assert "[enabled ] steam" in capsys.readouterr().out
+
+    assert cli_main(["plugin", "disable", "steam"]) == 0
+    assert "disabled" in capsys.readouterr().out

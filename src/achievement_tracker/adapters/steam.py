@@ -1,0 +1,143 @@
+"""Read-only Steam Web API adapter (Layer 3, disabled by default).
+
+Uses:
+* ``ISteamUserStats/GetSchemaForGame/v2`` (global titles & descriptions)
+* ``ISteamUserStats/GetPlayerAchievements/v1`` (player unlock state & timestamps)
+
+Non-negotiable: strictly read-only. Never writes to Steam. Requires a
+user-supplied API key (via ``STEAM_API_KEY`` or Windows Credential Manager) and
+a Steam profile with *My Profile* and *Game details* set to Public.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlencode
+
+from ..plugins import BUILTIN_MANIFESTS, ImportedAchievement, require_plugin_enabled
+from . import AdapterError, HttpFetcher, PrivacyBlockedError, UrllibFetcher, parse_json_body
+
+STEAM_HOST = "api.steampowered.com"
+_SCHEMA_URL = f"https://{STEAM_HOST}/ISteamUserStats/GetSchemaForGame/v2/"
+_PLAYER_URL = f"https://{STEAM_HOST}/ISteamUserStats/GetPlayerAchievements/v1/"
+
+
+def _validate_id(value: str | int, label: str) -> str:
+    clean = str(value).strip()
+    if not clean.isdigit():
+        raise ValueError(f"{label} must be numeric, got {value!r}")
+    return clean
+
+
+def _parse_schema(data: dict[str, Any]) -> dict[str, tuple[str, str | None]]:
+    """Map Steam ``apiname`` -> ``(displayName, description)``."""
+    game = data.get("game") or {}
+    stats = game.get("availableGameStats") or {}
+    items = stats.get("achievements") or []
+    result: dict[str, tuple[str, str | None]] = {}
+    if isinstance(items, list):
+        for entry in items:
+            if not isinstance(entry, dict):
+                continue
+            key = str(entry.get("name") or "").strip()
+            if not key:
+                continue
+            title = str(entry.get("displayName") or key).strip()
+            raw_desc = entry.get("description")
+            desc = str(raw_desc).strip() if isinstance(raw_desc, str) and raw_desc.strip() else None
+            result[key] = (title, desc)
+    return result
+
+
+def fetch_steam_achievements(
+    *,
+    api_key: str,
+    steam_id: str,
+    app_id: int | str,
+    data_dir: Path,
+    fetcher: HttpFetcher | None = None,
+) -> list[ImportedAchievement]:
+    """Fetch read-only Steam achievements for one user + AppID.
+
+    Raises :class:`PluginDisabledError` if the ``steam`` plugin is not enabled,
+    and :class:`PrivacyBlockedError` if Steam reports the profile or Game
+    details are private.
+    """
+    require_plugin_enabled(
+        BUILTIN_MANIFESTS["steam"],
+        data_dir=data_dir,
+        required_permission="network:steam",
+    )
+    if not api_key or not api_key.strip():
+        raise AdapterError("Steam Web API key is missing (set STEAM_API_KEY or save via secret set)")
+    sid = _validate_id(steam_id, "steam_id")
+    aid = _validate_id(app_id, "app_id")
+    http = fetcher or UrllibFetcher(frozenset({STEAM_HOST}))
+
+    # 1. Global schema (titles & descriptions; not affected by user privacy)
+    schema_url = f"{_SCHEMA_URL}?{urlencode({'key': api_key.strip(), 'appid': aid, 'l': 'english'})}"
+    schema_resp = http.get(schema_url)
+    if schema_resp.status == 403:
+        raise AdapterError("Steam rejected the API key (HTTP 403)")
+    schema_map: dict[str, tuple[str, str | None]] = {}
+    if schema_resp.status == 200:
+        schema_map = _parse_schema(parse_json_body(schema_resp))
+
+    # 2. Player unlocks (subject to Steam profile + Game details privacy)
+    player_url = f"{_PLAYER_URL}?{urlencode({'key': api_key.strip(), 'steamid': sid, 'appid': aid, 'l': 'english'})}"
+    player_resp = http.get(player_url)
+    if player_resp.status == 403:
+        raise PrivacyBlockedError(
+            "Steam returned HTTP 403: verify your API key and ensure both 'My Profile' "
+            "and 'Game details' are set to Public in Steam Privacy Settings"
+        )
+
+    data = parse_json_body(player_resp)
+    stats = data.get("playerstats")
+    if not isinstance(stats, dict):
+        raise AdapterError(f"unexpected Steam response format (HTTP {player_resp.status})")
+
+    if stats.get("success") is False:
+        err = str(stats.get("error") or "unknown Steam error")
+        if "not public" in err.lower() or "private" in err.lower():
+            raise PrivacyBlockedError(
+                f"Steam blocked read ({err}): set 'My Profile' and 'Game details' to Public"
+            )
+        raise AdapterError(f"Steam API error: {err}")
+
+    if player_resp.status != 200:
+        raise AdapterError(f"Steam API returned HTTP {player_resp.status}")
+
+    raw_list = stats.get("achievements") or []
+    if not isinstance(raw_list, list):
+        return []
+
+    imported: list[ImportedAchievement] = []
+    for item in raw_list:
+        if not isinstance(item, dict):
+            continue
+        apiname = str(item.get("apiname") or "").strip()
+        if not apiname:
+            continue
+        achieved = bool(item.get("achieved"))
+        schema_title, schema_desc = schema_map.get(apiname, (apiname, None))
+        title = str(item.get("name") or schema_title).strip() or apiname
+        desc = item.get("description")
+        description = str(desc).strip() if isinstance(desc, str) and desc.strip() else schema_desc
+        unlocked_at: datetime | None = None
+        unlock_epoch = item.get("unlocktime")
+        if achieved and isinstance(unlock_epoch, (int, float)) and unlock_epoch > 0:
+            unlocked_at = datetime.fromtimestamp(int(unlock_epoch), tz=timezone.utc)
+        imported.append(
+            ImportedAchievement(
+                key=apiname,
+                title=title,
+                description=description,
+                achieved=achieved,
+                unlocked_at=unlocked_at,
+                payload={"steam_appid": int(aid)},
+            )
+        )
+    return imported

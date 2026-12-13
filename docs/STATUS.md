@@ -10,8 +10,8 @@ Last updated: 2026-12-13
 
 ## Summary
 
-- **Current phase:** Milestone 4 (Dashboard UI Improvements & CSRF-Protected Local Actions) — **COMPLETE (170 tests passing)**.
-- **Next milestone:** Milestone 5 — Optional Layer 3 adapters (pre-build research first, plugin manifest & disabled-by-default isolation, Steam read-only adapter, RetroAchievements adapter).
+- **Current phase:** Milestone 5 (Optional Layer 3 Adapters, Plugin Isolation & Windows Credentials) — **COMPLETE** (pending live API test with owner's optional keys).
+- **Next milestone:** Milestone 6 (Post-Core) — Anti-cheat `psutil` handle audit (before careful VALORANT testing), optional Lethal Company BepInEx mod demo, and portable Windows packaging.
 
 ## Completed
 
@@ -20,7 +20,10 @@ Last updated: 2026-12-13
   - `db.py` + `migrations/001_initial.sql`, `002_session_heartbeat.sql`, `003_install_dir.sql`: SQLite connection (`foreign_keys=ON`, `WAL`, `busy_timeout`), explicit `BEGIN IMMEDIATE` transactions, transactional migrations with `PRAGMA user_version` (currently v3), refusal of newer schemas, schema-level invariants (one active session per game, `ended_at >= started_at`, one unlock per achievement, constrained provenance columns).
   - `events.py`: `record_event()` with `idempotency_key` deduplication (first delivery wins).
   - `rules.py` + `rulesets/default_rules.json`: Milestone 1 declarative JSON rule definitions (`first_launch`, `total_playtime_seconds`, `session_count`, `daily_streak`; `per_game` and `global` scopes), strict validation (no `eval`, no user Python), pure `evaluate_rules()`, and `compute_rule_progress()`.
-  - `unlocks.py`: transactional `evaluate_database()`, `record_rule_matches()`, `record_connector_event()`, `record_manual_achievement()`, and `list_unlocks()` recording strict provenance (`tracker_auto`/`rule_derived` vs `game_connector`/`connector_reported` vs `tracker_manual`/`self_reported`) with primary-key and idempotency-key deduplication.
+  - `unlocks.py`: transactional `evaluate_database()`, `record_rule_matches()`, `record_connector_event()`, `record_manual_achievement()`, `record_imported_achievements()`, and `list_unlocks()` keeping every provenance source (`tracker_auto`, `game_connector`, `tracker_manual`, `platform_import`, `emulator`) strictly separated.
+  - `credentials.py`: Milestone 5 secret resolution (env vars first, then Windows Credential Manager via `advapi32.dll` `CredReadW`/`CredWriteW`/`CredDeleteW` with zero third-party deps; never printed or stored in repo/SQLite).
+  - `plugins.py` + `sdk/example_save_reader/`: plugin manifest schema validation, closed-set permissions (`network:steam`, `network:retroachievements`, `read_files`), **disabled by default** state (`<data_dir>/plugins.json`), and out-of-process subprocess runner with stripped environment for external/untrusted plugins.
+  - `adapters/steam.py` + `adapters/retroachievements.py`: strictly read-only Layer 3 adapters behind plugin manifests (`GetSchemaForGame`/`GetPlayerAchievements` with explicit profile-privacy error reporting; `API_GetGameInfoAndUserProgress` with softcore/hardcore timestamp parsing).
   - `verification.py`: Milestone 2 pure verification/validation layer (operation (c)) — size cap (16 KiB), UTF-8/JSON checks, protocol v1 schema, constant-time token verification (`hmac.compare_digest`), unknown-field rejection, token dropped before recording.
   - `connector.py`: loopback-only TCP NDJSON server (`127.0.0.1`, per-session 256-bit random token, 5s socket timeout, 16-connection ceiling, `allow_reuse_address=False`).
   - `sdk/python_connector_client.py` + `fixtures/test_game.py`: zero-dependency protocol v1 client and runnable fake test game (`--auto` or interactive).
@@ -29,9 +32,9 @@ Last updated: 2026-12-13
   - `discovery.py`: Milestone 1.5 offline read-only scanner for Steam (`libraryfolders.vdf` / `appmanifest_*.acf`), Epic (`.item`), GOG (`goggame-*.info`), custom folders, 5-tier offline title waterfall (manifest → catalog → filtered Windows PE version strings → top folder → `.exe` stem), live unregistered running-game suggestions, and idempotent registration.
   - `backup.py`: Milestone 3 safe online SQLite backup (`sqlite3.Connection.backup()` + `PRAGMA integrity_check` + atomic replace), verified restore (with automatic pre-restore safety backup and auto-migration of older schemas), and versioned JSON export (`export_version: 1`).
   - `sessions.py`: `SessionTracker.recover()` / `poll()`, `(pid, create_time)` process identity, heartbeat (`last_seen_at`), `end_grace_seconds` (default 10s), `pending` for ambiguous multi-game matches, no-op on provider failure, `playtime_seconds()`.
-  - `paths.py` + `cli.py`: portable mode (`portable.flag` next to app switches only base data dir to `<app>/data/`), `add-game`, `add-rule`, `rename-game`, `relocate-drive`, `list-games`, `scan`, `processes`, `monitor`, `sessions`, `evaluate`, `achievements`, `status`, `backup`, `restore`, `export`, `connector`, `serve [--with-monitor] [--with-connector] [--port] [--no-browser]`.
+  - `paths.py` + `cli.py`: portable mode (`portable.flag` next to app switches only base data dir to `<app>/data/`), `add-game`, `add-rule`, `rename-game`, `relocate-drive`, `list-games`, `scan`, `processes`, `monitor`, `sessions`, `evaluate`, `achievements`, `status`, `backup`, `restore`, `export`, `plugin`, `secret`, `import-steam`, `import-ra`, `connector`, `serve [--with-monitor] [--with-connector] [--port] [--no-browser]`.
   - `server.py` + `ui/`: Milestone 4 local browser-tab dashboard — loopback bind, `Host`-header allowlist, strict CSP (`form-action 'none'`, no external calls, `textContent`-only DOM), read-only GET APIs (`/api/summary`, `/api/sessions`, `/api/achievements`, `/api/csrf`), smooth 1s client-side active session ticker, achievement views with provenance badges & Layer 1 progress bars, and CSRF-authenticated `POST /api/actions/*` (add/rename game, record manual achievement, evaluate rules, create live online backup).
-- **Documentation:** `docs/architecture/01-stack-and-architecture.md`, `docs/architecture/02-connector-protocol.md`, `docs/research/01-feasibility-matrix.md`.
+- **Documentation:** `docs/architecture/01-stack-and-architecture.md`, `docs/architecture/02-connector-protocol.md`, `docs/research/01-feasibility-matrix.md`, `docs/research/02-layer3-adapters-and-packaging.md`.
 
 ## Step 0: Windows Verification Results
 
@@ -87,7 +90,21 @@ Environment: Windows (win32), Python 3.13.5 (`C:\Users\youss\AppData\Local\Progr
 | Full automated test suite (`pytest`) | **VERIFIED** | `170 passed in 11.26s` (167 existing + 3 comprehensive new test suites in `tests/test_server.py` covering `/api/achievements` + progress fractions, CSRF token + `Origin`/`Sec-Fetch-Site`/`Content-Type`/body-size rejection, and authenticated `add-game`, `rename-game`, `manual-achievement`, `evaluate`, and `backup` actions; all CSP, no-external-URL, and no-`innerHTML` tests remain green). |
 | Visual inspection & interactive click-through in owner's browser (`achievement-tracker serve --with-monitor`) | **NOT RUN** | Ready for owner to open `http://127.0.0.1:8765/` and try the Overview, Achievements, and Manage tabs live. |
 
+## Milestone 5: Optional Layer 3 Adapters & Plugin Isolation Results
+
+| Check | Status | Details |
+|---|---|---|
+| Research doc (`docs/research/02-layer3-adapters-and-packaging.md`) | **VERIFIED** | Documented Steam key/privacy rules, RetroAchievements API, PlayStation PC / other emulators, Windows Credential Manager/DPAPI, plugin isolation, portable packaging, and existing open-source trackers with confidence labels. |
+| Full automated test suite (`pytest`) | **VERIFIED** | `186 passed in 21.61s` (170 existing + 16 new tests in `tests/test_adapters.py` covering manifest validation, disabled-by-default enforcement, HTTPS/host allowlist refusal, Steam read-only import & privacy-error handling, RetroAchievements import & emulator provenance, non-mixing of `platform_import`/`emulator` with `tracker_auto`, out-of-process execution of `sdk/example_save_reader`, stripped-env secret isolation spy test, credential lookup priority, and CLI `plugin` commands). |
+| Live Steam import (e.g., Elden Ring Nightreign with owner's Steam key) | **NOT RUN** | Requires owner's optional Steam Web API key, 64-bit Steam ID, public profile + Game details, and `achievement-tracker plugin enable steam`. |
+| Live RetroAchievements import | **NOT RUN** | Requires owner's optional RetroAchievements username + Web API key and `achievement-tracker plugin enable retroachievements`. |
+| Live Windows Credential Manager write/read (`achievement-tracker secret set/status`) | **NOT RUN** | Unit tests use `MemoryCredentialStore` so tests never touch the owner's real Windows Credential Manager; real Win32 `CredWriteW`/`CredReadW` call awaits owner verification. |
+
 ## Next Actions
 
-1. Owner tests the upgraded dashboard at `http://127.0.0.1:8765/` (`achievement-tracker serve --with-monitor`).
-2. Begin **Milestone 5: Optional Layer 3 adapters** — starting with confidence-labeled research (Steam Web API key & profile privacy, Windows credential storage via Credential Manager/DPAPI, RetroAchievements API, plugin manifest & disabled-by-default isolation) before writing adapter code.
+1. Owner reviews the upgraded dashboard (`achievement-tracker serve --with-monitor`) and optionally tests `plugin enable steam` + `import-steam` with Elden Ring Nightreign.
+2. Decide which post-core item to tackle next:
+   - **Anti-cheat `psutil` handle audit** (check `OpenProcess` vs snapshot-only provider before VALORANT testing)
+   - **Lethal Company BepInEx mod demo** using connector protocol v1
+   - **Portable Windows packaging** (embeddable Python bundle for USB stick)
+   - **Pushing local commits to GitHub** (`git push` when owner requests it)

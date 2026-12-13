@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "id": "example-save-reader",
+  "name": "Example JSON Save Reader",
+  "version": "1.0.0",
+  "description": "Out-of-process read-only example that reads milestone flags from a game's JSON save file.",
+  "source": "game_connector",
+  "permissions": ["read_files"],
+  "trust": "external",
+  "entrypoint": "reader.py"
+}

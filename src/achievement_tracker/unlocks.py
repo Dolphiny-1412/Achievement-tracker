@@ -21,6 +21,7 @@ from typing import Sequence
 
 from .db import transaction
 from .events import record_event
+from .plugins import ImportedAchievement
 from .registry import find_game
 from .rules import Rule, RuleMatch, SessionFact, evaluate_rules, load_default_rules
 from .timeutil import Clock, from_iso, to_iso, utc_now
@@ -49,6 +50,13 @@ class ConnectorRecordResult:
     created: bool
     unlocked: bool
     achievement_id: int | None = None
+
+
+@dataclass(frozen=True)
+class ImportRecordSummary:
+    definitions_seen: int
+    newly_unlocked: int
+    already_unlocked: int
 
 
 @dataclass(frozen=True)
@@ -279,6 +287,82 @@ def record_manual_achievement(
         created = cur.rowcount == 1
     records = _fetch_unlocks_by_ids(conn, [achievement_id])
     return records[0], created
+
+
+def record_imported_achievements(
+    conn: sqlite3.Connection,
+    *,
+    game_id: int,
+    items: Sequence[ImportedAchievement],
+    source: str,
+    origin: str,
+    verification_level: str,
+    adapter_id: str,
+    clock: Clock = utc_now,
+) -> ImportRecordSummary:
+    """Record Layer 3 / plugin achievements transactionally with explicit provenance.
+
+    Imported achievements keep ``source`` ('platform_import' / 'emulator' /
+    'game_connector') separate from 'tracker_auto' and 'tracker_manual'.
+    """
+    if conn.execute("SELECT 1 FROM games WHERE id = ?", (game_id,)).fetchone() is None:
+        raise UnknownGameError(f"no game with id {game_id}")
+
+    now = clock()
+    now_iso = to_iso(now)
+    newly = 0
+    already = 0
+
+    with transaction(conn):
+        for item in items:
+            achievement_id = _ensure_achievement(
+                conn,
+                game_id=game_id,
+                source=source,
+                key=item.key,
+                title=item.title,
+                description=item.description,
+                now_iso=now_iso,
+            )
+            if not item.achieved:
+                continue
+            occurred = item.unlocked_at or now
+            event_id, _ = record_event(
+                conn,
+                idempotency_key=f"import:{adapter_id}:game:{game_id}:{item.key}",
+                event_type="adapter_import",
+                source=f"adapter:{adapter_id}",
+                game_id=game_id,
+                payload=item.payload or {},
+                occurred_at=occurred,
+                clock=clock,
+            )
+            cur = conn.execute(
+                """
+                INSERT INTO achievement_unlocks
+                    (achievement_id, unlocked_at, verification_level, origin, event_id, recorded_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT (achievement_id) DO NOTHING
+                """,
+                (
+                    achievement_id,
+                    to_iso(occurred),
+                    verification_level,
+                    origin,
+                    event_id,
+                    now_iso,
+                ),
+            )
+            if cur.rowcount == 1:
+                newly += 1
+            else:
+                already += 1
+
+    return ImportRecordSummary(
+        definitions_seen=len(items),
+        newly_unlocked=newly,
+        already_unlocked=already,
+    )
 
 
 def record_rule_matches(

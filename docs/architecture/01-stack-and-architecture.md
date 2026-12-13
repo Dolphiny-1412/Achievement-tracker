@@ -46,7 +46,10 @@ detection; recording is idempotent so re-delivery is harmless.
 | `unlocks.py` | Transactional recording (`evaluate_database()`, `record_rule_matches()`, `record_connector_event()`, `list_unlocks()`) with strict provenance. |
 | `verification.py` | Pure verification/validation (operation (c)) for untrusted connector NDJSON messages (token, schema, size/depth bounds). |
 | `connector.py` | Loopback-only TCP NDJSON server (`127.0.0.1`, per-session 256-bit random token, timeout & connection cap). See `02-connector-protocol.md`. |
-| `cli.py` | `add-game`, `add-rule`, `rename-game`, `relocate-drive`, `list-games`, `scan`, `processes`, `monitor`, `sessions`, `evaluate`, `achievements`, `status`, `backup`, `restore`, `export`, `connector`, `serve`. |
+| `credentials.py` | Secret lookup (env vars first, then Windows Credential Manager via `advapi32.dll` `ctypes`); zero secrets in repo/DB. |
+| `plugins.py` | Plugin manifest validation, closed-set permissions, disabled-by-default state (`<data_dir>/plugins.json`), and out-of-process runner with stripped env. |
+| `adapters/` | Read-only Layer 3 adapters: `steam.py` (`platform_import`), `retroachievements.py` (`emulator`). |
+| `cli.py` | `add-game`, `add-rule`, `rename-game`, `relocate-drive`, `list-games`, `scan`, `processes`, `monitor`, `sessions`, `evaluate`, `achievements`, `status`, `backup`, `restore`, `export`, `plugin`, `secret`, `import-steam`, `import-ra`, `connector`, `serve`. |
 | `server.py`, `ui/` | Local browser-tab dashboard with achievement views, progress bars, live 1s ticker, and CSRF-protected `POST /api/actions/*`. |
 | `paths.py` | Installed (`%LOCALAPPDATA%\AchievementTracker`) vs portable (`<app_root>/data/` when `portable.flag` exists), or `$ACHIEVEMENT_TRACKER_DB`. |
 
@@ -93,6 +96,8 @@ Anti-cheat titles (Vanguard, EAC, BattlEye) get process-list detection only.
 > snapshot-only provider (Toolhelp32 / `NtQuerySystemInformation` only) for
 > games on an anti-cheat list.
 
-## Planned (design only)
+## Planned (post-core)
 
-- **Optional Layer 3 adapters** (milestone 5): Steam Web API, RetroAchievements, plugin manifest isolation (disabled by default), Windows credential storage research.
+- **Anti-cheat handle audit:** verify `psutil` `create_time` C implementation and add a snapshot-only provider if needed before VALORANT testing.
+- **Lethal Company BepInEx mod demo** over connector protocol v1 (and optional Windows named-pipe transport).
+- **Portable Windows packaging** (embeddable Python bundle) and optional native window wrapper.

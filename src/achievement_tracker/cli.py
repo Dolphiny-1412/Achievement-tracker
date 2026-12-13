@@ -8,6 +8,7 @@ reveals, which is how game rules are written and Windows behaviour checked).
 from __future__ import annotations
 
 import argparse
+import getpass
 import sqlite3
 import sys
 import threading
@@ -15,7 +16,11 @@ from pathlib import Path
 from typing import Callable, Sequence
 
 from . import __version__
+from .adapters import AdapterError
+from .adapters.retroachievements import fetch_retroachievements
+from .adapters.steam import fetch_steam_achievements
 from .backup import BackupError, backup_database, restore_database, write_export_json
+from .credentials import KNOWN_SECRETS, CredentialError, default_credential_store, resolve_secret
 from .db import SchemaTooNewError, open_database, schema_version, transaction
 from .discovery import (
     ScanResult,
@@ -27,6 +32,12 @@ from .discovery import (
     suggest_running_games,
 )
 from .paths import app_root, default_backups_dir, default_data_dir, default_db_path, is_portable
+from .plugins import (
+    PluginError,
+    discover_plugins,
+    load_enabled_plugins,
+    set_plugin_enabled,
+)
 from .processes import ProcessProvider, ProviderError, PsutilProcessProvider
 from .registry import (
     RegistryError,
@@ -42,7 +53,7 @@ from .registry import (
 from .rules import Rule, RuleValidationError, load_default_rules, load_rules_file
 from .sessions import SessionTracker, playtime_seconds
 from .timeutil import utc_now
-from .unlocks import UnlockRecord, evaluate_database, list_unlocks
+from .unlocks import UnlockRecord, evaluate_database, list_unlocks, record_imported_achievements
 
 ProviderFactory = Callable[[], ProcessProvider]
 
@@ -132,6 +143,24 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("old_drive", help="old drive letter (e.g. E) or {DRIVE}")
     p.add_argument("new_drive", help="new drive letter (e.g. F) or {DRIVE} for drive-independent matching")
 
+    p = sub.add_parser("plugin", help="list, enable, or disable optional Layer 3 adapter plugins")
+    p.add_argument("action", choices=["list", "enable", "disable"])
+    p.add_argument("plugin_id", nargs="?", default=None, help="plugin id (required for enable/disable)")
+
+    p = sub.add_parser("secret", help="manage API keys in OS credential store (never printed or committed)")
+    p.add_argument("action", choices=["status", "set", "delete"])
+    p.add_argument("name", nargs="?", default=None, help="e.g. steam_api_key or ra_api_key")
+
+    p = sub.add_parser("import-steam", help="read-only import of Steam achievements (requires enabled steam plugin)")
+    p.add_argument("--game", required=True, help="registered game name or alias")
+    p.add_argument("--steam-id", required=True, help="64-bit Steam ID")
+    p.add_argument("--app-id", required=True, help="Steam AppID")
+
+    p = sub.add_parser("import-ra", help="read-only import of RetroAchievements (requires enabled retroachievements plugin)")
+    p.add_argument("--game", required=True, help="registered game name or alias")
+    p.add_argument("--user", required=True, help="RetroAchievements username")
+    p.add_argument("--ra-game-id", required=True, help="RetroAchievements game ID")
+
     p = sub.add_parser("connector", help="run the loopback TCP connector server for Layer 2 mods/games")
     p.add_argument("--port", type=int, default=8766)
     p.add_argument("--handshake-file", type=Path, default=None, help="optional runtime JSON file for port+token (deleted on exit)")
@@ -155,7 +184,17 @@ def main(argv: Sequence[str] | None = None, *, provider_factory: ProviderFactory
     handler = _COMMANDS[args.command]
     try:
         return handler(args, db_path, factory)
-    except (RegistryError, ProviderError, RuleValidationError, BackupError, SchemaTooNewError, ValueError) as exc:
+    except (
+        RegistryError,
+        ProviderError,
+        RuleValidationError,
+        BackupError,
+        SchemaTooNewError,
+        PluginError,
+        AdapterError,
+        CredentialError,
+        ValueError,
+    ) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
@@ -542,6 +581,108 @@ def _cmd_relocate_drive(args, db_path: Path, _factory) -> int:
     return 0
 
 
+def _cmd_plugin(args, _db_path: Path, _factory) -> int:
+    data_dir = default_data_dir()
+    plugins = discover_plugins(data_dir / "plugins")
+    enabled = load_enabled_plugins(data_dir)
+    if args.action == "list":
+        for pid, m in sorted(plugins.items()):
+            state = "enabled " if pid in enabled else "disabled"
+            perms = ", ".join(sorted(m.permissions)) or "none"
+            print(f"[{state}] {pid:<20} {m.name}  (trust={m.trust}, source={m.source}, permissions={perms})")
+        return 0
+    if not args.plugin_id:
+        raise ValueError(f"plugin {args.action} requires a plugin_id")
+    if args.plugin_id not in plugins:
+        raise PluginError(f"unknown plugin {args.plugin_id!r}")
+    set_plugin_enabled(data_dir, args.plugin_id, enabled=(args.action == "enable"))
+    print(f"plugin {args.plugin_id!r} {args.action}d")
+    return 0
+
+
+def _cmd_secret(args, _db_path: Path, _factory) -> int:
+    store = default_credential_store()
+    if args.action == "status":
+        for name, env_var in sorted(KNOWN_SECRETS.items()):
+            found = resolve_secret(name, store=store) is not None
+            print(f"{name:<18} {'configured' if found else 'not set'}  (env: {env_var})")
+        return 0
+    if not args.name:
+        raise ValueError(f"secret {args.action} requires a secret name (e.g. steam_api_key)")
+    if args.action == "set":
+        val = getpass.getpass(f"Enter secret for {args.name} (input hidden): ").strip()
+        if not val:
+            raise ValueError("secret must not be empty")
+        store.set(args.name, val)
+        print(f"saved {args.name!r} to OS credential store")
+        return 0
+    removed = store.delete(args.name)
+    print(f"deleted {args.name!r}" if removed else f"{args.name!r} was not stored")
+    return 0
+
+
+def _cmd_import_steam(args, db_path: Path, _factory) -> int:
+    conn = open_database(db_path)
+    try:
+        game = find_game(conn, args.game)
+        if game is None:
+            raise RegistryError(f"no game named {args.game!r}")
+        api_key = resolve_secret("steam_api_key") or ""
+        items = fetch_steam_achievements(
+            api_key=api_key,
+            steam_id=args.steam_id,
+            app_id=args.app_id,
+            data_dir=default_data_dir(),
+        )
+        summary = record_imported_achievements(
+            conn,
+            game_id=game.id,
+            items=items,
+            source="platform_import",
+            origin="platform_import",
+            verification_level="platform_verified",
+            adapter_id="steam",
+        )
+    finally:
+        conn.close()
+    print(
+        f"Steam import for {game.name!r}: {summary.definitions_seen} achievements seen, "
+        f"{summary.newly_unlocked} newly unlocked, {summary.already_unlocked} already unlocked"
+    )
+    return 0
+
+
+def _cmd_import_ra(args, db_path: Path, _factory) -> int:
+    conn = open_database(db_path)
+    try:
+        game = find_game(conn, args.game)
+        if game is None:
+            raise RegistryError(f"no game named {args.game!r}")
+        api_key = resolve_secret("ra_api_key") or ""
+        items = fetch_retroachievements(
+            api_key=api_key,
+            username=args.user,
+            ra_game_id=args.ra_game_id,
+            data_dir=default_data_dir(),
+        )
+        summary = record_imported_achievements(
+            conn,
+            game_id=game.id,
+            items=items,
+            source="emulator",
+            origin="emulator",
+            verification_level="platform_verified",
+            adapter_id="retroachievements",
+        )
+    finally:
+        conn.close()
+    print(
+        f"RetroAchievements import for {game.name!r}: {summary.definitions_seen} achievements seen, "
+        f"{summary.newly_unlocked} newly unlocked, {summary.already_unlocked} already unlocked"
+    )
+    return 0
+
+
 def _cmd_connector(args, db_path: Path, _factory) -> int:
     from .connector import make_connector_server
 
@@ -638,6 +779,10 @@ _COMMANDS = {
     "restore": _cmd_restore,
     "export": _cmd_export,
     "relocate-drive": _cmd_relocate_drive,
+    "plugin": _cmd_plugin,
+    "secret": _cmd_secret,
+    "import-steam": _cmd_import_steam,
+    "import-ra": _cmd_import_ra,
     "connector": _cmd_connector,
     "serve": _cmd_serve,
 }
