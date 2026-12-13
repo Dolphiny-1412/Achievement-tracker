@@ -79,8 +79,12 @@ class PsnTransport(Protocol):
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
+    """Stop redirects immediately so custom-scheme Location headers are preserved."""
+
+    def http_error_302(self, req, fp, code, msg, headers):
+        return fp
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
 
 
 class UrllibPsnTransport:
@@ -177,11 +181,24 @@ def _json_obj(resp: PsnHttpResponse) -> dict[str, Any]:
 # -- Live NPSSO OAuth + Trophy v1 client --------------------------------------
 
 
+def _extract_npsso(raw: str) -> str:
+    """Accept either a bare 64-char NPSSO or the JSON object from ssocookie."""
+    clean = raw.strip()
+    if clean.startswith("{"):
+        try:
+            obj = json.loads(clean)
+            if isinstance(obj, dict) and isinstance(obj.get("npsso"), str):
+                clean = obj["npsso"].strip()
+        except json.JSONDecodeError:
+            pass
+    return clean.strip("\"' \t\r\n")
+
+
 def exchange_npsso_for_access_token(
     npsso: str, *, transport: PsnTransport | None = None
 ) -> str:
     """Exchange a user-supplied 64-char NPSSO cookie for a short-lived Bearer token."""
-    clean = npsso.strip()
+    clean = _extract_npsso(npsso)
     if len(clean) < 16:
         raise AdapterError(
             "PSN NPSSO token is missing or too short (obtain from ca.account.sony.com/api/v1/ssocookie)"
@@ -208,7 +225,7 @@ def exchange_npsso_for_access_token(
     code_values = parse_qs(urlsplit(location).query).get("code")
     if not code_values:
         raise AdapterError(
-            "PSN NPSSO expired or invalid (no OAuth code returned); "
+            f"PSN NPSSO expired or invalid (HTTP {auth_resp.status}, no OAuth code returned); "
             "sign in on playstation.com and copy a fresh token from ca.account.sony.com/api/v1/ssocookie"
         )
 

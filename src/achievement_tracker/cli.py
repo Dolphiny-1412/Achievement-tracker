@@ -169,9 +169,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("name", nargs="?", default=None, help="e.g. steam_api_key or ra_api_key")
 
     p = sub.add_parser("import-steam", help="read-only import of Steam achievements (requires enabled steam plugin)")
-    p.add_argument("--game", required=True, help="registered game name or alias")
+    p.add_argument("--game", help="registered game name or alias (omit if using --all)")
+    p.add_argument("--all", action="store_true", help="import unlocked Steam achievements for all Steam-linked games")
     p.add_argument("--steam-id", required=True, help="64-bit Steam ID")
-    p.add_argument("--app-id", required=True, help="Steam AppID")
+    p.add_argument("--app-id", default=None, help="Steam AppID (optional if already linked via scan --steam)")
     p.add_argument("--cache-icons", action="store_true", help="also download achievement icons into local cache")
 
     p = sub.add_parser("sync-steam-schemas", help="fetch official Steam achievement titles, descriptions & icon URLs for linked games")
@@ -681,39 +682,85 @@ def _icons_dir_for_db(db_path: Path) -> Path:
 
 
 def _cmd_import_steam(args, db_path: Path, _factory) -> int:
+    if not args.all and not args.game:
+        raise ValueError("pass --game NAME or --all")
+    api_key = resolve_secret("steam_api_key") or ""
     conn = open_database(db_path)
     try:
-        game = find_game(conn, args.game)
-        if game is None:
-            raise RegistryError(f"no game named {args.game!r}")
-        api_key = resolve_secret("steam_api_key") or ""
-        items = fetch_steam_achievements(
-            api_key=api_key,
-            steam_id=args.steam_id,
-            app_id=args.app_id,
-            data_dir=default_data_dir(),
-        )
-        set_external_id(conn, game.id, "steam", str(args.app_id))
-        summary = record_imported_achievements(
-            conn,
-            game_id=game.id,
-            items=items,
-            source="platform_import",
-            origin="platform_import",
-            verification_level="platform_verified",
-            adapter_id="steam",
-        )
+        targets: list[tuple[int, str, str]] = []
+        if args.all:
+            names_by_id = {g.id: g.name for g in list_games(conn)}
+            for link in list_external_ids(conn):
+                if link.platform == "steam" and link.game_id in names_by_id:
+                    targets.append((link.game_id, names_by_id[link.game_id], link.external_id))
+            if not targets:
+                print("no games linked to a Steam AppID yet (run: scan --steam --add --by-folder)")
+                return 0
+        else:
+            game = find_game(conn, args.game)
+            if game is None:
+                raise RegistryError(f"no game named {args.game!r}")
+            app_id = args.app_id
+            if not app_id:
+                steam_links = [e for e in list_external_ids(conn, game_id=game.id) if e.platform == "steam"]
+                if not steam_links:
+                    raise RegistryError(
+                        f"{game.name!r} has no linked Steam AppID; pass --app-id or run scan --steam --add"
+                    )
+                app_id = steam_links[0].external_id
+            targets.append((game.id, game.name, str(app_id)))
+
+        total_defs = total_new = total_already = synced_games = skipped_games = 0
+        for gid, gname, aid in targets:
+            try:
+                items = fetch_steam_achievements(
+                    api_key=api_key,
+                    steam_id=args.steam_id,
+                    app_id=aid,
+                    data_dir=default_data_dir(),
+                )
+            except AdapterError as exc:
+                if args.all and "not public" not in str(exc).lower() and "403" not in str(exc):
+                    skipped_games += 1
+                    continue
+                raise
+            set_external_id(conn, gid, "steam", aid)
+            summary = record_imported_achievements(
+                conn,
+                game_id=gid,
+                items=items,
+                source="platform_import",
+                origin="platform_import",
+                verification_level="platform_verified",
+                adapter_id="steam",
+            )
+            synced_games += 1
+            total_defs += summary.definitions_seen
+            total_new += summary.newly_unlocked
+            total_already += summary.already_unlocked
+
         icon_summary = (
-            cache_icons_for_database(conn, cache_dir=_icons_dir_for_db(db_path), game_id=game.id)
+            cache_icons_for_database(
+                conn,
+                cache_dir=_icons_dir_for_db(db_path),
+                game_id=None if args.all else targets[0][0],
+            )
             if args.cache_icons
             else None
         )
     finally:
         conn.close()
-    print(
-        f"Steam import for {game.name!r}: {summary.definitions_seen} achievements seen, "
-        f"{summary.newly_unlocked} newly unlocked, {summary.already_unlocked} already unlocked"
-    )
+
+    if args.all:
+        print(
+            f"Steam import across {synced_games} game(s) ({skipped_games} without Steam achievements): "
+            f"{total_defs} definitions, {total_new} newly unlocked, {total_already} already unlocked"
+        )
+    else:
+        print(
+            f"Steam import for {targets[0][1]!r}: {total_defs} achievements seen, "
+            f"{total_new} newly unlocked, {total_already} already unlocked"
+        )
     if icon_summary is not None:
         print(
             f"icons cached: {icon_summary.downloaded} downloaded, "

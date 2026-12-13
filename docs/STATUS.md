@@ -99,7 +99,7 @@ Environment: Windows (win32), Python 3.13.5 (`C:\Users\youss\AppData\Local\Progr
 | Full automated test suite (`pytest`) | **VERIFIED** | `186 passed in 21.61s` (170 existing + 16 new tests in `tests/test_adapters.py` covering manifest validation, disabled-by-default enforcement, HTTPS/host allowlist refusal, Steam read-only import & privacy-error handling, RetroAchievements import & emulator provenance, non-mixing of `platform_import`/`emulator` with `tracker_auto`, out-of-process execution of `sdk/example_save_reader`, stripped-env secret isolation spy test, credential lookup priority, and CLI `plugin` commands). |
 | Live Steam import (e.g., Elden Ring Nightreign with owner's Steam key) | **NOT RUN** | Requires owner's optional Steam Web API key, 64-bit Steam ID, public profile + Game details, and `achievement-tracker plugin enable steam`. |
 | Live RetroAchievements import | **NOT RUN** | Requires owner's optional RetroAchievements username + Web API key and `achievement-tracker plugin enable retroachievements`. |
-| Live Windows Credential Manager write/read (`achievement-tracker secret set/status`) | **NOT RUN** | Unit tests use `MemoryCredentialStore` so tests never touch the owner's real Windows Credential Manager; real Win32 `CredWriteW`/`CredReadW` call awaits owner verification. |
+| Live Windows Credential Manager write/read (`achievement-tracker secret set/status`) | **VERIFIED** | Ran live on Windows in `cmd`: `secret set psn_npsso` and `secret set steam_api_key` both saved cleanly via Win32 `CredWriteW` and read back via `CredReadW`. |
 
 ## Milestone 5.5: Real Achievement Catalogs, Local Icon Cache & PSN Adapter Results
 

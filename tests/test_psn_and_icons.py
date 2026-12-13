@@ -206,6 +206,11 @@ def test_steam_schema_only_caches_icons_and_serves_locally(
 
 
 def test_psn_disabled_by_default_and_expired_npsso_error(conn: sqlite3.Connection, tmp_path: Path) -> None:
+    from achievement_tracker.adapters.psn import _extract_npsso
+
+    assert _extract_npsso('{"npsso":"' + "a" * 64 + '"}') == "a" * 64
+    assert _extract_npsso('  "' + "b" * 64 + '"  ') == "b" * 64
+
     with pytest.raises(PluginDisabledError):
         sync_psn_account(conn, npsso="x" * 64, data_dir=tmp_path)
 
