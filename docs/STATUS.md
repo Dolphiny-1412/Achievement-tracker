@@ -116,15 +116,13 @@ Environment: Windows (win32), Python 3.13.5 (`C:\Users\youss\AppData\Local\Progr
 |---|---|---|
 | `psutil` Windows handle audit | **VERIFIED** | Confirmed `psutil` 7.2.2 calls `OpenProcess` first in `create_time()` and `exe()`. Built `WindowsSnapshotProcessProvider` (`NtQuerySystemInformation` only — zero `OpenProcess` calls anywhere) + built-in anti-cheat blocklist skipping per-PID path queries (`exe_path=None`). |
 | Live Windows snapshot verification (`achievement-tracker processes`) | **VERIFIED** | Ran live on Windows (`388` processes): `vgtray.exe` returned `<exe path hidden>` (blocklist enforced, zero per-PID query), while `steam.exe` and `PBZ.exe` returned full DOS paths with zero `OpenProcess` calls. |
-| Large-library dashboard upgrade (`/api/summary` + `/api/achievements` + UI) | **VERIFIED** | Eliminated N+1 session queries in `/api/summary`, added per-game completion bars (`unlocked / total`), platform badges, Platinum/Gold/Silver/Bronze trophy breakdown, server-side search + platform filter + pagination (`limit`/`offset`) on `/api/achievements`, clickable game rows, and lightweight polling (no background `/api/achievements` re-fetch). Browser click-through by owner is **NOT RUN** yet. |
-| Full automated test suite (`pytest`) | **VERIFIED** | `202 passed` (197 existing + 4 zero-handle Windows snapshot/anti-cheat tests in `tests/test_windows_snapshot.py` + 1 large-library summary/pagination/search test in `tests/test_server.py`). |
+| Large-library dashboard upgrade (`/api/summary` + `/api/achievements` + UI) | **VERIFIED** | Eliminated N+1 session queries in `/api/summary`, added per-game completion bars (`unlocked / total`), platform badges, Platinum/Gold/Silver/Bronze trophy breakdown, server-side search + platform filter + pagination (`limit`/`offset`) on `/api/achievements`, clickable game rows, and lightweight polling (no background `/api/achievements` re-fetch). Owner verified live in browser across 320 games & 1,270 unlocks. |
+| Portable Windows USB packager (`portable.py`, `__main__.py`, `achievement-tracker build-portable`) | **VERIFIED** | Pure-stdlib 64-bit Windows runtime (`Launch Achievement Tracker.bat`, `achievement-tracker.bat`, `portable.flag`, optional official embeddable Python ZIP extraction with Zip Slip protection + `python*._pth` config, optional online SQLite backup + safe icon copy, never copies secrets/credentials). Subprocess isolation verified in `tests/test_portable_bundle.py`; physical USB drive test on second PC remains **NOT RUN**. |
+| Full automated test suite (`pytest`) | **VERIFIED** | `206 passed` (202 existing + 4 portable USB bundle tests in `tests/test_portable_bundle.py`). |
 
 ## Next Actions
 
-1. Owner refreshes `http://127.0.0.1:8765/` (after restarting `achievement-tracker serve --with-monitor`) to verify the upgraded large-library dashboard across 318 games & 8,500+ achievements, and optionally runs `achievement-tracker sync-icons` to grab the 31 PS5 Valhalla icons.
-2. Decide which remaining item to tackle next:
-   - **Lethal Company BepInEx mod demo** using connector protocol v1
-   - **Portable Windows packaging** (embeddable Python + `portable.flag` + one-click launcher for USB stick)
-   - **Optional Epic Games Layer 3 achievement adapter**
-   - **Careful live VALORANT / Fortnite process-list-only verification** (now zero-handle safe!)
-   - **Pushing local commits to GitHub** (`git push` when owner requests it)
+1. Build the **Lethal Company BepInEx connector demo** (real Layer 2 C# mod speaking Connector Protocol v1 over loopback TCP).
+2. Optionally build the **Epic Games Layer 3 achievement adapter** and/or **keyless local Steam `.bin` reader**.
+3. Run a careful live test of zero-handle process-list-only detection on an anti-cheat title (Fortnite first, VALORANT last) and test a built portable bundle on a physical USB stick / Win10 desktop.
+4. Push local commits to GitHub (`git push`) when owner requests it.

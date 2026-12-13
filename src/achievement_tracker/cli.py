@@ -47,6 +47,7 @@ from .plugins import (
     load_enabled_plugins,
     set_plugin_enabled,
 )
+from .portable import PortableBuildError, build_portable_bundle
 from .processes import ProcessProvider, ProviderError, default_process_provider
 from .registry import (
     RegistryError,
@@ -195,6 +196,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--game", help="only this game (name or alias)")
     p.add_argument("--limit", type=int, default=None, help="maximum achievement rows to process in this run")
 
+    p = sub.add_parser("build-portable", help="build a self-contained portable Windows folder for a USB drive")
+    p.add_argument("output_dir", type=Path, help="destination folder (e.g. dist\\AchievementTracker-Portable or E:\\AchievementTracker)")
+    p.add_argument("--embed-python-zip", type=Path, default=None, help="optional official Windows embeddable Python zip to bundle into runtime\\")
+    p.add_argument("--include-data", action="store_true", help="include a safe online SQLite backup of your current database")
+    p.add_argument("--include-icons", action="store_true", help="also copy locally cached achievement/trophy icons (requires --include-data)")
+    p.add_argument("--overwrite", action="store_true", help="allow writing into a non-empty output folder")
+
     p = sub.add_parser("connector", help="run the loopback TCP connector server for Layer 2 mods/games")
     p.add_argument("--port", type=int, default=8766)
     p.add_argument("--handshake-file", type=Path, default=None, help="optional runtime JSON file for port+token (deleted on exit)")
@@ -225,6 +233,7 @@ def main(argv: Sequence[str] | None = None, *, provider_factory: ProviderFactory
         BackupError,
         SchemaTooNewError,
         PluginError,
+        PortableBuildError,
         AdapterError,
         CredentialError,
         ValueError,
@@ -974,6 +983,25 @@ def _cmd_sync_icons(args, db_path: Path, _factory) -> int:
     return 0
 
 
+def _cmd_build_portable(args, db_path: Path, _factory) -> int:
+    if args.include_icons and not args.include_data:
+        raise ValueError("--include-icons requires --include-data")
+    summary = build_portable_bundle(
+        args.output_dir,
+        python_embed_zip=args.embed_python_zip,
+        include_db_path=db_path if args.include_data else None,
+        include_icons=args.include_icons,
+        overwrite=args.overwrite,
+    )
+    print(f"built portable bundle: {summary.output_dir}")
+    print(f"  embedded Python : {'yes (runtime\\python.exe)' if summary.embedded_python else 'no (uses system Python)'}")
+    print(f"  database backup : {'copied via online backup API' if summary.database_copied else 'fresh empty data\\ folder'}")
+    if summary.database_copied:
+        print(f"  cached icons    : {summary.icons_copied}")
+    print("  launch with     : Launch Achievement Tracker.bat")
+    return 0
+
+
 def _cmd_connector(args, db_path: Path, _factory) -> int:
     from .connector import make_connector_server
 
@@ -1078,6 +1106,7 @@ _COMMANDS = {
     "import-ra": _cmd_import_ra,
     "import-psn": _cmd_import_psn,
     "sync-icons": _cmd_sync_icons,
+    "build-portable": _cmd_build_portable,
     "connector": _cmd_connector,
     "serve": _cmd_serve,
 }

@@ -29,10 +29,13 @@ def app_root() -> Path:
         return Path(override).resolve()
     if getattr(sys, "frozen", False):
         return Path(sys.executable).resolve().parent
-    # Editable / source checkout: <repo>/src/achievement_tracker/paths.py
-    repo_candidate = Path(__file__).resolve().parents[2]
-    if (repo_candidate / "pyproject.toml").is_file():
-        return repo_candidate
+    # Editable / source checkout (<repo>/src/achievement_tracker/paths.py)
+    # OR portable bundle (<bundle>/app/achievement_tracker/paths.py).
+    bundle_candidate = Path(__file__).resolve().parents[2]
+    if (bundle_candidate / PORTABLE_FLAG_NAME).is_file() or (
+        bundle_candidate / "pyproject.toml"
+    ).is_file():
+        return bundle_candidate
     return Path(sys.executable).resolve().parent
 
 
