@@ -42,6 +42,7 @@ from .discovery import (
     scan_epic,
     scan_folder,
     scan_steam,
+    scan_xbox,
     steam_library_paths,
     suggest_running_games,
 )
@@ -922,11 +923,12 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 if route == "/api/actions/scan-library":
                     do_steam = bool(body.get("steam", False))
                     do_epic = bool(body.get("epic", False))
+                    do_xbox = bool(body.get("xbox", False))
                     folder_raw = _body_opt_str(body, "folder")
                     do_add = bool(body.get("add", False))
                     by_folder = bool(body.get("by_folder", True))
-                    if not (do_steam or do_epic or folder_raw):
-                        raise ValueError("select Steam, Epic, or provide a games folder")
+                    if not (do_steam or do_epic or do_xbox or folder_raw):
+                        raise ValueError("select Steam, Epic, Xbox, or provide a games folder")
 
                     discovered = []
                     skipped_count = 0
@@ -936,6 +938,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
                         skipped_count += len(r.skipped)
                     if do_epic:
                         r = scan_epic()
+                        discovered.extend(r.games)
+                        skipped_count += len(r.skipped)
+                    if do_xbox:
+                        r = scan_xbox()
                         discovered.extend(r.games)
                         skipped_count += len(r.skipped)
                     if folder_raw:

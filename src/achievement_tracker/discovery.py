@@ -26,6 +26,7 @@ import os
 import re
 import sqlite3
 import sys
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Sequence
@@ -236,6 +237,7 @@ class DiscoveredGame:
     primary_exe: Path | None
     candidate_exes: tuple[Path, ...] = ()
     steam_appid: str | None = None
+    xbox_title_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -754,6 +756,105 @@ def scan_epic(
     return result
 
 
+def _default_xbox_roots() -> list[Path]:
+    roots: list[Path] = []
+    for ch in "CDEFGHIJKLMNOPQRSTUVWXYZ":
+        cand = Path(f"{ch}:\\XboxGames")
+        if cand.is_dir():
+            roots.append(cand)
+    return roots
+
+
+def _parse_microsoft_game_config(cfg_path: Path) -> tuple[str | None, str | None, str | None]:
+    """Extract ``(display_name, title_id, launch_exe)`` from ``MicrosoftGame.config``."""
+    try:
+        raw = cfg_path.read_text(encoding="utf-8-sig", errors="replace")
+        # Guard against XML entity expansion / huge manifests
+        if len(raw) > 512 * 1024 or "<!ENTITY" in raw.upper():
+            return None, None, None
+        root = ET.fromstring(raw)
+    except (OSError, ET.ParseError):
+        return None, None, None
+
+    def _local(tag: str) -> str:
+        return tag.rsplit("}", 1)[-1]
+
+    display_name: str | None = None
+    title_id: str | None = None
+    launch_exe: str | None = None
+
+    for elem in root.iter():
+        lname = _local(elem.tag)
+        if lname == "ShellVisuals" and not display_name:
+            val = (elem.attrib.get("DefaultDisplayName") or "").strip()
+            if val and not val.startswith("ms-resource:"):
+                display_name = val
+        elif lname == "TitleId" and not title_id and elem.text:
+            val = elem.text.strip()
+            if val:
+                title_id = val
+        elif lname == "Executable" and not launch_exe:
+            val = (elem.attrib.get("Name") or "").strip()
+            if val and val.lower().endswith(".exe"):
+                launch_exe = val
+    return display_name, title_id, launch_exe
+
+
+def scan_xbox(
+    roots: Sequence[Path] | None = None, *, pe_reader=read_pe_version_strings
+) -> ScanResult:
+    """Scan local Xbox App / PC Game Pass ``XboxGames`` folders via ``MicrosoftGame.config``."""
+    targets = list(roots) if roots is not None else _default_xbox_roots()
+    result = ScanResult()
+    seen_dirs: set[str] = set()
+    for root in targets:
+        if not root.is_dir():
+            continue
+        for sub in sorted(root.iterdir()):
+            if not sub.is_dir():
+                continue
+            cfg = sub / "Content" / "MicrosoftGame.config"
+            content_dir = sub / "Content"
+            if not cfg.is_file():
+                cfg = sub / "MicrosoftGame.config"
+                content_dir = sub
+            if not cfg.is_file():
+                continue
+            norm = normalize_path(str(sub))
+            if norm in seen_dirs:
+                continue
+            seen_dirs.add(norm)
+            display_name, title_id, launch_exe = _parse_microsoft_game_config(cfg)
+            exes, _ = find_exes(content_dir)
+            primary: Path | None = (content_dir / launch_exe) if launch_exe else None
+            if primary is not None and not primary.is_file():
+                primary = exes[0] if exes else None
+            elif primary is None and exes:
+                primary = exes[0]
+            title, src = resolve_title(
+                primary,
+                manifest_title=display_name,
+                top_folder_name=sub.name,
+                pe_reader=pe_reader,
+            )
+            cand = [primary] if primary else []
+            for e in exes:
+                if e not in cand:
+                    cand.append(e)
+            result.games.append(
+                DiscoveredGame(
+                    title=title,
+                    title_source=src,
+                    launcher="Xbox",
+                    install_dir=sub,
+                    primary_exe=primary,
+                    candidate_exes=tuple(cand[:6]),
+                    xbox_title_id=title_id,
+                )
+            )
+    return result
+
+
 def _read_gog_title(game_dir: Path) -> str | None:
     for info in sorted(game_dir.glob("goggame-*.info")):
         try:
@@ -894,6 +995,8 @@ def register_discovered(
             if existing is not None:
                 if g.steam_appid:
                     set_external_id(conn, existing.id, "steam", g.steam_appid, clock=clock)
+                if g.xbox_title_id:
+                    set_external_id(conn, existing.id, "xbox", g.xbox_title_id, clock=clock)
                 already.append(g.title)
                 continue
             if not by_folder and g.primary_exe is None and not g.install_dir.is_dir():
@@ -902,6 +1005,8 @@ def register_discovered(
             game_id = add_game(conn, g.title, clock=clock)
             if g.steam_appid:
                 set_external_id(conn, game_id, "steam", g.steam_appid, clock=clock)
+            if g.xbox_title_id:
+                set_external_id(conn, game_id, "xbox", g.xbox_title_id, clock=clock)
             all_exes = [p for p in ([g.primary_exe] + list(g.candidate_exes)) if p is not None]
             ac_exes = [p for p in all_exes if is_anticheat_process(p.name)]
             if ac_exes:

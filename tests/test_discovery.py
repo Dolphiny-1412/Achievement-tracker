@@ -14,6 +14,7 @@ from achievement_tracker.discovery import (
     scan_epic,
     scan_folder,
     scan_steam,
+    scan_xbox,
     suggest_running_games,
 )
 from achievement_tracker.processes import FakeProcessProvider, ProcessInfo
@@ -215,6 +216,31 @@ def test_scan_epic_v2_installations_jsonl(tmp_path: Path) -> None:
     assert res.games[0].title == "Fortnite"
     assert res.games[0].launcher == "Epic"
     assert res.games[0].primary_exe == fn_exe
+
+
+def test_scan_xbox_microsoft_game_config(tmp_path: Path) -> None:
+    xbox_root = tmp_path / "XboxGames"
+    game_dir = xbox_root / "Halo Infinite"
+    exe = _touch(game_dir / "Content" / "HaloInfinite.exe", size=1000)
+    (game_dir / "Content" / "MicrosoftGame.config").write_text(
+        """<?xml version="1.0" encoding="utf-8"?>
+<Game configVersion="1">
+  <TitleId>79F1A001</TitleId>
+  <ShellVisuals DefaultDisplayName="Halo Infinite" />
+  <ExecutableList>
+    <Executable Name="HaloInfinite.exe" Id="Game" />
+  </ExecutableList>
+</Game>
+""",
+        encoding="utf-8",
+    )
+
+    res = scan_xbox(roots=[xbox_root], pe_reader=lambda _: {})
+    assert len(res.games) == 1
+    assert res.games[0].title == "Halo Infinite"
+    assert res.games[0].launcher == "Xbox"
+    assert res.games[0].xbox_title_id == "79F1A001"
+    assert res.games[0].primary_exe == exe
 
 
 def test_scan_folder_filters_redist_helpers_and_handles_gog(tmp_path: Path) -> None:

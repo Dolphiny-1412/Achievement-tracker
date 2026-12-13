@@ -30,6 +30,7 @@ from .discovery import (
     scan_epic,
     scan_folder,
     scan_steam,
+    scan_xbox,
     steam_library_paths,
     suggest_running_games,
 )
@@ -131,6 +132,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("scan", help="discover installed or running games offline (read-only unless --add)")
     p.add_argument("--steam", action="store_true", help="scan local Steam libraries")
     p.add_argument("--epic", action="store_true", help="scan local Epic Games manifests")
+    p.add_argument("--xbox", action="store_true", help="scan local Xbox / PC Game Pass XboxGames folders")
     p.add_argument("--folder", action="append", default=[], type=Path, help="scan a games folder (repeatable)")
     p.add_argument("--running", action="store_true", help="suggest unregistered games currently running")
     p.add_argument("--add", action="store_true", help="register discovered games into the database")
@@ -418,9 +420,11 @@ def _cmd_list_games(args, db_path: Path, _factory) -> int:
 def _cmd_scan(args, db_path: Path, factory: ProviderFactory) -> int:
     use_steam = args.steam
     use_epic = args.epic
-    if not (use_steam or use_epic or args.folder or args.running):
+    use_xbox = args.xbox
+    if not (use_steam or use_epic or use_xbox or args.folder or args.running):
         use_steam = True
         use_epic = True
+        use_xbox = True
 
     if args.running:
         conn = open_database(db_path)
@@ -448,6 +452,10 @@ def _cmd_scan(args, db_path: Path, factory: ProviderFactory) -> int:
         combined.skipped.extend(r.skipped)
     if use_epic:
         r = scan_epic()
+        combined.games.extend(r.games)
+        combined.skipped.extend(r.skipped)
+    if use_xbox:
+        r = scan_xbox()
         combined.games.extend(r.games)
         combined.skipped.extend(r.skipped)
     for folder in args.folder:

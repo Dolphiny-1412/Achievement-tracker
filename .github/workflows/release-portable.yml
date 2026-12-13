@@ -14,6 +14,7 @@ jobs:
     runs-on: windows-latest
     env:
       PYTHON_EMBED_VERSION: "3.13.5"
+      PYTHON_EMBED_SHA256: "7d2650fd9d1b9d002d4a315d5f354247fd6a44f30517c7ef577b08f57a0fb6d9"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -41,6 +42,7 @@ jobs:
         run: |
           achievement-tracker build-portable dist\AchievementTracker-Portable-win64 `
             --embed-python-zip python-embed-amd64.zip `
+            --embed-python-sha256 $env:PYTHON_EMBED_SHA256 `
             --zip `
             --overwrite
 
