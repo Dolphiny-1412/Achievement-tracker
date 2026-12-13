@@ -69,3 +69,7 @@ def default_db_path(*, app_dir: Path | None = None) -> Path:
 
 def default_backups_dir(*, app_dir: Path | None = None) -> Path:
     return default_data_dir(app_dir=app_dir) / "backups"
+
+
+def default_icons_dir(*, app_dir: Path | None = None) -> Path:
+    return default_data_dir(app_dir=app_dir) / "cache" / "icons"

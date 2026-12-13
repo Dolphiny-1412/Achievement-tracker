@@ -7,14 +7,17 @@ so the session tracker can refuse to guess when a process is ambiguous.
 
 from __future__ import annotations
 
+import json
 import re
 import sqlite3
 from dataclasses import dataclass
-from typing import Iterable
+from typing import Any, Iterable
 
 from .db import transaction
 from .processes import ProcessInfo
 from .timeutil import Clock, to_iso, utc_now
+
+VALID_EXTERNAL_PLATFORMS = frozenset({"steam", "psn", "retroachievements", "xbox", "gog", "epic"})
 
 PORTABLE_DRIVE_TOKEN = "{DRIVE}"
 _WIN_DRIVE_PATH = re.compile(r"^([a-z]):(/.*)$")
@@ -147,6 +150,79 @@ def find_game(conn: sqlite3.Connection, name_or_alias: str) -> Game | None:
         (key, key),
     ).fetchone()
     return Game(int(row["id"]), row["name"]) if row else None
+
+
+@dataclass(frozen=True)
+class ExternalId:
+    game_id: int
+    platform: str
+    external_id: str
+    extra: dict[str, Any]
+
+
+def set_external_id(
+    conn: sqlite3.Connection,
+    game_id: int,
+    platform: str,
+    external_id: str,
+    *,
+    extra: dict[str, Any] | None = None,
+    clock: Clock = utc_now,
+) -> None:
+    """Link a registered game to an external platform identifier (idempotent)."""
+    plat = platform.strip().lower()
+    if plat not in VALID_EXTERNAL_PLATFORMS:
+        raise RegistryError(f"unsupported platform {platform!r}")
+    ext = str(external_id).strip()
+    if not ext:
+        raise RegistryError("external_id must not be empty")
+    body = json.dumps(dict(extra or {}), sort_keys=True, separators=(",", ":"))
+    try:
+        conn.execute(
+            """
+            INSERT INTO game_external_ids (game_id, platform, external_id, extra, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT (platform, external_id) DO UPDATE SET
+                game_id = excluded.game_id,
+                extra = excluded.extra
+            """,
+            (game_id, plat, ext, body, to_iso(clock())),
+        )
+    except sqlite3.IntegrityError as exc:
+        raise RegistryError(f"no game with id {game_id}") from exc
+
+
+def find_game_by_external_id(
+    conn: sqlite3.Connection, platform: str, external_id: str
+) -> Game | None:
+    row = conn.execute(
+        """
+        SELECT g.id, g.name
+        FROM games g
+        JOIN game_external_ids e ON e.game_id = g.id
+        WHERE e.platform = ? AND e.external_id = ?
+        """,
+        (platform.strip().lower(), str(external_id).strip()),
+    ).fetchone()
+    return Game(int(row["id"]), row["name"]) if row else None
+
+
+def list_external_ids(conn: sqlite3.Connection, game_id: int | None = None) -> list[ExternalId]:
+    sql = "SELECT game_id, platform, external_id, extra FROM game_external_ids"
+    params: tuple = ()
+    if game_id is not None:
+        sql += " WHERE game_id = ?"
+        params = (game_id,)
+    sql += " ORDER BY platform, external_id"
+    return [
+        ExternalId(
+            int(r["game_id"]),
+            r["platform"],
+            r["external_id"],
+            json.loads(r["extra"]),
+        )
+        for r in conn.execute(sql, params)
+    ]
 
 
 def list_rules(conn: sqlite3.Connection, game_id: int | None = None) -> list[ExecutableRule]:

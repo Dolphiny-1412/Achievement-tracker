@@ -32,7 +32,14 @@ from typing import Any, Iterable, Sequence
 
 from .db import transaction
 from .processes import ProcessInfo
-from .registry import add_executable, add_game, find_game, load_matcher, normalize_path
+from .registry import (
+    add_executable,
+    add_game,
+    find_game,
+    load_matcher,
+    normalize_path,
+    set_external_id,
+)
 from .timeutil import Clock, utc_now
 
 #: Steam AppIDs for common non-game tools/redistributables that run in the
@@ -228,6 +235,7 @@ class DiscoveredGame:
     install_dir: Path
     primary_exe: Path | None
     candidate_exes: tuple[Path, ...] = ()
+    steam_appid: str | None = None
 
 
 @dataclass(frozen=True)
@@ -545,6 +553,7 @@ def scan_steam(steam_root: Path | None = None, *, pe_reader=read_pe_version_stri
                     install_dir=game_dir,
                     primary_exe=primary,
                     candidate_exes=tuple(exes[:6]),
+                    steam_appid=appid or None,
                 )
             )
     return result
@@ -731,13 +740,18 @@ def register_discovered(
 
     with transaction(conn):
         for g in games:
-            if find_game(conn, g.title) is not None:
+            existing = find_game(conn, g.title)
+            if existing is not None:
+                if g.steam_appid:
+                    set_external_id(conn, existing.id, "steam", g.steam_appid, clock=clock)
                 already.append(g.title)
                 continue
             if not by_folder and g.primary_exe is None and not g.install_dir.is_dir():
                 skipped.append((g.title, "no executable or install directory"))
                 continue
             game_id = add_game(conn, g.title, clock=clock)
+            if g.steam_appid:
+                set_external_id(conn, game_id, "steam", g.steam_appid, clock=clock)
             if by_folder or g.primary_exe is None:
                 add_executable(conn, game_id, install_dir=str(g.install_dir), clock=clock)
                 for helper in DEFAULT_FOLDER_EXCLUDED_PROCESSES:

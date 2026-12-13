@@ -10,20 +10,21 @@ Last updated: 2026-12-13
 
 ## Summary
 
-- **Current phase:** Milestone 5 (Optional Layer 3 Adapters, Plugin Isolation & Windows Credentials) — **COMPLETE** (pending live API test with owner's optional keys).
-- **Next milestone:** Milestone 6 (Post-Core) — Anti-cheat `psutil` handle audit (before careful VALORANT testing), optional Lethal Company BepInEx mod demo, and portable Windows packaging.
+- **Current phase:** Milestone 5.5 (Local Icon Cache, Steam Schema Sync, PSN Trophy Adapter & Cross-Platform Game Unification) — **COMPLETE**.
+- **Next milestone:** Owner hands-on verification (dashboard icons/catalog, optional Steam/PSN live sync) and post-core picks (anti-cheat handle audit, portable USB bundle, Lethal Company BepInEx mod, GitHub push).
 
 ## Completed
 
 - **Core package rebuilt (`src/achievement_tracker/`):**
   - `timeutil.py`: fixed-width UTC ISO timestamps (`YYYY-MM-DDTHH:MM:SS.mmmZ`), naive-datetime rejection.
-  - `db.py` + `migrations/001_initial.sql`, `002_session_heartbeat.sql`, `003_install_dir.sql`: SQLite connection (`foreign_keys=ON`, `WAL`, `busy_timeout`), explicit `BEGIN IMMEDIATE` transactions, transactional migrations with `PRAGMA user_version` (currently v3), refusal of newer schemas, schema-level invariants (one active session per game, `ended_at >= started_at`, one unlock per achievement, constrained provenance columns).
+  - `db.py` + `migrations/001_initial.sql` .. `004_metadata_and_platforms.sql`: SQLite connection (`foreign_keys=ON`, `WAL`, `busy_timeout`), explicit `BEGIN IMMEDIATE` transactions, transactional migrations with `PRAGMA user_version` (currently v4), refusal of newer schemas, schema-level invariants, achievement metadata (`platform`, `grade`, local `icon_path`/`icon_locked_path`), and `game_external_ids`.
   - `events.py`: `record_event()` with `idempotency_key` deduplication (first delivery wins).
   - `rules.py` + `rulesets/default_rules.json`: Milestone 1 declarative JSON rule definitions (`first_launch`, `total_playtime_seconds`, `session_count`, `daily_streak`; `per_game` and `global` scopes), strict validation (no `eval`, no user Python), pure `evaluate_rules()`, and `compute_rule_progress()`.
   - `unlocks.py`: transactional `evaluate_database()`, `record_rule_matches()`, `record_connector_event()`, `record_manual_achievement()`, `record_imported_achievements()`, and `list_unlocks()` keeping every provenance source (`tracker_auto`, `game_connector`, `tracker_manual`, `platform_import`, `emulator`) strictly separated.
   - `credentials.py`: Milestone 5 secret resolution (env vars first, then Windows Credential Manager via `advapi32.dll` `CredReadW`/`CredWriteW`/`CredDeleteW` with zero third-party deps; never printed or stored in repo/SQLite).
   - `plugins.py` + `sdk/example_save_reader/`: plugin manifest schema validation, closed-set permissions (`network:steam`, `network:retroachievements`, `read_files`), **disabled by default** state (`<data_dir>/plugins.json`), and out-of-process subprocess runner with stripped environment for external/untrusted plugins.
-  - `adapters/steam.py` + `adapters/retroachievements.py`: strictly read-only Layer 3 adapters behind plugin manifests (`GetSchemaForGame`/`GetPlayerAchievements` with explicit profile-privacy error reporting; `API_GetGameInfoAndUserProgress` with softcore/hardcore timestamp parsing).
+  - `icons.py`: Milestone 5.5 local icon cache (`<data_dir>/cache/icons/`), HTTPS + CDN host allowlist, raster magic-byte verification (PNG/JPEG/WebP/GIF — rejects SVG/HTML), 512 KiB size cap, SHA-256 deterministic paths, resumable downloads, served locally at `GET /api/icons/<platform>/<file>`.
+  - `adapters/steam.py`, `adapters/retroachievements.py`, `adapters/psn.py`: strictly read-only Layer 3 adapters behind disabled-by-default manifests — Steam (`GetSchemaForGame` schema-only + `GetPlayerAchievements` with icons), RetroAchievements (with badge icons), and PlayStation Network (unofficial `NPSSO` Trophy v1 OAuth + zero-auth offline `--from-json` import; unifies cross-progression games like ZZZ with PC tracking and creates console-only games cleanly).
   - `verification.py`: Milestone 2 pure verification/validation layer (operation (c)) — size cap (16 KiB), UTF-8/JSON checks, protocol v1 schema, constant-time token verification (`hmac.compare_digest`), unknown-field rejection, token dropped before recording.
   - `connector.py`: loopback-only TCP NDJSON server (`127.0.0.1`, per-session 256-bit random token, 5s socket timeout, 16-connection ceiling, `allow_reuse_address=False`).
   - `sdk/python_connector_client.py` + `fixtures/test_game.py`: zero-dependency protocol v1 client and runnable fake test game (`--auto` or interactive).
@@ -100,9 +101,17 @@ Environment: Windows (win32), Python 3.13.5 (`C:\Users\youss\AppData\Local\Progr
 | Live RetroAchievements import | **NOT RUN** | Requires owner's optional RetroAchievements username + Web API key and `achievement-tracker plugin enable retroachievements`. |
 | Live Windows Credential Manager write/read (`achievement-tracker secret set/status`) | **NOT RUN** | Unit tests use `MemoryCredentialStore` so tests never touch the owner's real Windows Credential Manager; real Win32 `CredWriteW`/`CredReadW` call awaits owner verification. |
 
+## Milestone 5.5: Real Achievement Catalogs, Local Icon Cache & PSN Adapter Results
+
+| Check | Status | Details |
+|---|---|---|
+| Full automated test suite (`pytest`) | **VERIFIED** | `192 passed in 12.37s` (187 existing + 5 new end-to-end test suites in `tests/test_psn_and_icons.py` covering CDN host/SVG/size rejection + resumable icon caching, Steam schema-only sync + local `/api/icons/...` serving & traversal rejection, PSN disabled-by-default & expired NPSSO errors, cross-progression unification of Zenless Zone Zero + console-only Astro Bot with Bronze/Gold/Platinum grades, and offline PSN JSON import + `--console` / `link-game` CLI). |
+| Live PSN trophy sync (`plugin enable psn` + `secret set psn_npsso` + `import-psn --cache-icons`) | **NOT RUN** | Requires owner's temporary 64-character `NPSSO` cookie from `ca.account.sony.com/api/v1/ssocookie`. |
+| Live Steam schema & icon cache (`sync-steam-schemas --cache-icons`) | **NOT RUN** | Requires owner's optional Steam Web API key and `plugin enable steam`. |
+
 ## Next Actions
 
-1. Owner reviews the upgraded dashboard (`achievement-tracker serve --with-monitor`) and optionally tests `plugin enable steam` + `import-steam` with Elden Ring Nightreign.
+1. Owner tests the upgraded dashboard (`achievement-tracker serve --with-monitor`) and optionally tries live Steam schema/icon sync or PSN trophy sync (either via `NPSSO` or offline `--from-json`).
 2. Decide which post-core item to tackle next:
    - **Anti-cheat `psutil` handle audit** (check `OpenProcess` vs snapshot-only provider before VALORANT testing)
    - **Lethal Company BepInEx mod demo** using connector protocol v1

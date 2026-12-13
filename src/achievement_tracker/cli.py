@@ -17,8 +17,9 @@ from typing import Callable, Sequence
 
 from . import __version__
 from .adapters import AdapterError
+from .adapters.psn import import_psn_json_file, sync_psn_account
 from .adapters.retroachievements import fetch_retroachievements
-from .adapters.steam import fetch_steam_achievements
+from .adapters.steam import fetch_steam_achievements, fetch_steam_schema_only
 from .backup import BackupError, backup_database, restore_database, write_export_json
 from .credentials import KNOWN_SECRETS, CredentialError, default_credential_store, resolve_secret
 from .db import SchemaTooNewError, open_database, schema_version, transaction
@@ -31,7 +32,14 @@ from .discovery import (
     steam_library_paths,
     suggest_running_games,
 )
-from .paths import app_root, default_backups_dir, default_data_dir, default_db_path, is_portable
+from .icons import cache_icons_for_database
+from .paths import (
+    app_root,
+    default_backups_dir,
+    default_data_dir,
+    default_db_path,
+    is_portable,
+)
 from .plugins import (
     PluginError,
     discover_plugins,
@@ -45,10 +53,12 @@ from .registry import (
     add_executable,
     add_game,
     find_game,
+    list_external_ids,
     list_games,
     list_rules,
     relocate_drive,
     rename_game,
+    set_external_id,
 )
 from .rules import Rule, RuleValidationError, load_default_rules, load_rules_file
 from .sessions import SessionTracker, playtime_seconds
@@ -83,9 +93,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--process", action="append", default=[], help="process name, e.g. Game.exe (repeatable)")
     p.add_argument("--exe", action="append", default=[], help="full executable path (repeatable)")
     p.add_argument("--dir", action="append", default=[], help="install directory prefix (repeatable)")
+    p.add_argument("--console", action="store_true", help="register a console-only game with no PC executable")
+    p.add_argument("--external-id", action="append", default=[], help="link platform ID, e.g. steam:2622380 or psn:NPWR12345_00")
     p.add_argument("--exclude-process", action="append", default=[], help="process name that must NOT count")
     p.add_argument("--exclude-exe", action="append", default=[], help="executable path that must NOT count")
     p.add_argument("--alias", action="append", default=[], help="alternative name (repeatable)")
+
+    p = sub.add_parser("link-game", help="link an existing game to a platform ID (steam, psn, retroachievements)")
+    p.add_argument("game", help="game name or alias")
+    p.add_argument("platform", help="steam | psn | retroachievements | xbox | gog | epic")
+    p.add_argument("external_id", help="platform identifier (e.g. Steam AppID or PSN npCommunicationId)")
 
     p = sub.add_parser("add-rule", help="add a match rule to an existing game")
     p.add_argument("game", help="game name or alias")
@@ -155,11 +172,26 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--game", required=True, help="registered game name or alias")
     p.add_argument("--steam-id", required=True, help="64-bit Steam ID")
     p.add_argument("--app-id", required=True, help="Steam AppID")
+    p.add_argument("--cache-icons", action="store_true", help="also download achievement icons into local cache")
+
+    p = sub.add_parser("sync-steam-schemas", help="fetch official Steam achievement titles, descriptions & icon URLs for linked games")
+    p.add_argument("--game", help="only this game (name or alias)")
+    p.add_argument("--cache-icons", action="store_true", help="also download achievement icons into local cache")
 
     p = sub.add_parser("import-ra", help="read-only import of RetroAchievements (requires enabled retroachievements plugin)")
     p.add_argument("--game", required=True, help="registered game name or alias")
     p.add_argument("--user", required=True, help="RetroAchievements username")
     p.add_argument("--ra-game-id", required=True, help="RetroAchievements game ID")
+    p.add_argument("--cache-icons", action="store_true", help="also download badge icons into local cache")
+
+    p = sub.add_parser("import-psn", help="read-only import of PlayStation trophies (NPSSO plugin or offline --from-json)")
+    p.add_argument("--filter", default="", help="only sync PSN titles matching this text")
+    p.add_argument("--from-json", type=Path, default=None, help="offline JSON file import (no Sony token required)")
+    p.add_argument("--cache-icons", action="store_true", help="also download trophy icons into local cache")
+
+    p = sub.add_parser("sync-icons", help="download uncached achievement/trophy icons into local cache")
+    p.add_argument("--game", help="only this game (name or alias)")
+    p.add_argument("--limit", type=int, default=None, help="maximum achievement rows to process in this run")
 
     p = sub.add_parser("connector", help="run the loopback TCP connector server for Layer 2 mods/games")
     p.add_argument("--port", type=int, default=8766)
@@ -203,8 +235,16 @@ def main(argv: Sequence[str] | None = None, *, provider_factory: ProviderFactory
 
 
 def _cmd_add_game(args, db_path: Path, _factory) -> int:
-    if not (args.process or args.exe or args.dir):
-        raise RegistryError("give at least one --process, --exe, or --dir so the game can be detected")
+    if not (args.process or args.exe or args.dir or args.console or args.external_id):
+        raise RegistryError(
+            "give at least one --process, --exe, --dir, --external-id, or --console"
+        )
+    parsed_ext: list[tuple[str, str]] = []
+    for raw in args.external_id:
+        if ":" not in raw:
+            raise RegistryError(f"--external-id must be PLATFORM:ID (got {raw!r})")
+        plat, ext = raw.split(":", 1)
+        parsed_ext.append((plat, ext))
     conn = open_database(db_path)
     try:
         with transaction(conn):
@@ -221,9 +261,24 @@ def _cmd_add_game(args, db_path: Path, _factory) -> int:
                 add_executable(conn, game_id, exe_path=path, excluded=True)
             for alias in args.alias:
                 add_alias(conn, game_id, alias)
+            for plat, ext in parsed_ext:
+                set_external_id(conn, game_id, plat, ext)
     finally:
         conn.close()
     print(f"added game {args.name!r} (id {game_id})")
+    return 0
+
+
+def _cmd_link_game(args, db_path: Path, _factory) -> int:
+    conn = open_database(db_path)
+    try:
+        game = find_game(conn, args.game)
+        if game is None:
+            raise RegistryError(f"no game named {args.game!r}")
+        set_external_id(conn, game.id, args.platform, args.external_id)
+    finally:
+        conn.close()
+    print(f"linked {game.name!r} -> {args.platform.lower()}:{args.external_id}")
     return 0
 
 
@@ -621,6 +676,10 @@ def _cmd_secret(args, _db_path: Path, _factory) -> int:
     return 0
 
 
+def _icons_dir_for_db(db_path: Path) -> Path:
+    return db_path.parent / "cache" / "icons"
+
+
 def _cmd_import_steam(args, db_path: Path, _factory) -> int:
     conn = open_database(db_path)
     try:
@@ -634,6 +693,7 @@ def _cmd_import_steam(args, db_path: Path, _factory) -> int:
             app_id=args.app_id,
             data_dir=default_data_dir(),
         )
+        set_external_id(conn, game.id, "steam", str(args.app_id))
         summary = record_imported_achievements(
             conn,
             game_id=game.id,
@@ -643,12 +703,70 @@ def _cmd_import_steam(args, db_path: Path, _factory) -> int:
             verification_level="platform_verified",
             adapter_id="steam",
         )
+        icon_summary = (
+            cache_icons_for_database(conn, cache_dir=_icons_dir_for_db(db_path), game_id=game.id)
+            if args.cache_icons
+            else None
+        )
     finally:
         conn.close()
     print(
         f"Steam import for {game.name!r}: {summary.definitions_seen} achievements seen, "
         f"{summary.newly_unlocked} newly unlocked, {summary.already_unlocked} already unlocked"
     )
+    if icon_summary is not None:
+        print(
+            f"icons cached: {icon_summary.downloaded} downloaded, "
+            f"{icon_summary.already_cached} already cached, {icon_summary.failed} failed"
+        )
+    return 0
+
+
+def _cmd_sync_steam_schemas(args, db_path: Path, _factory) -> int:
+    api_key = resolve_secret("steam_api_key") or ""
+    conn = open_database(db_path)
+    try:
+        target_gid = None
+        if args.game:
+            game = find_game(conn, args.game)
+            if game is None:
+                raise RegistryError(f"no game named {args.game!r}")
+            target_gid = game.id
+        links = [e for e in list_external_ids(conn, game_id=target_gid) if e.platform == "steam"]
+        if not links:
+            print("no games linked to a Steam AppID yet (run: scan --steam --add --by-folder or link-game)")
+            return 0
+        total_defs = 0
+        games_done = 0
+        for link in links:
+            items = fetch_steam_schema_only(
+                api_key=api_key, app_id=link.external_id, data_dir=default_data_dir()
+            )
+            if items:
+                res = record_imported_achievements(
+                    conn,
+                    game_id=link.game_id,
+                    items=items,
+                    source="platform_import",
+                    origin="platform_import",
+                    verification_level="platform_verified",
+                    adapter_id="steam",
+                )
+                total_defs += res.definitions_seen
+                games_done += 1
+        icon_summary = (
+            cache_icons_for_database(conn, cache_dir=_icons_dir_for_db(db_path), game_id=target_gid)
+            if args.cache_icons
+            else None
+        )
+    finally:
+        conn.close()
+    print(f"synced Steam schemas: {total_defs} achievement definition(s) across {games_done} game(s)")
+    if icon_summary is not None:
+        print(
+            f"icons cached: {icon_summary.downloaded} downloaded, "
+            f"{icon_summary.already_cached} already cached, {icon_summary.failed} failed"
+        )
     return 0
 
 
@@ -665,6 +783,7 @@ def _cmd_import_ra(args, db_path: Path, _factory) -> int:
             ra_game_id=args.ra_game_id,
             data_dir=default_data_dir(),
         )
+        set_external_id(conn, game.id, "retroachievements", str(args.ra_game_id))
         summary = record_imported_achievements(
             conn,
             game_id=game.id,
@@ -674,11 +793,75 @@ def _cmd_import_ra(args, db_path: Path, _factory) -> int:
             verification_level="platform_verified",
             adapter_id="retroachievements",
         )
+        icon_summary = (
+            cache_icons_for_database(conn, cache_dir=_icons_dir_for_db(db_path), game_id=game.id)
+            if args.cache_icons
+            else None
+        )
     finally:
         conn.close()
     print(
         f"RetroAchievements import for {game.name!r}: {summary.definitions_seen} achievements seen, "
         f"{summary.newly_unlocked} newly unlocked, {summary.already_unlocked} already unlocked"
+    )
+    if icon_summary is not None:
+        print(
+            f"icons cached: {icon_summary.downloaded} downloaded, "
+            f"{icon_summary.already_cached} already cached, {icon_summary.failed} failed"
+        )
+    return 0
+
+
+def _cmd_import_psn(args, db_path: Path, _factory) -> int:
+    conn = open_database(db_path)
+    try:
+        if args.from_json is not None:
+            summary = import_psn_json_file(conn, args.from_json)
+        else:
+            npsso = resolve_secret("psn_npsso") or ""
+            summary = sync_psn_account(
+                conn,
+                npsso=npsso,
+                data_dir=default_data_dir(),
+                title_filter=args.filter,
+            )
+        icon_summary = (
+            cache_icons_for_database(conn, cache_dir=_icons_dir_for_db(db_path))
+            if args.cache_icons
+            else None
+        )
+    finally:
+        conn.close()
+    print(
+        f"PSN import: {summary.games_synced} game(s) ({summary.games_linked_existing} linked to existing, "
+        f"{summary.games_created} new console-only), {summary.trophies_seen} trophies seen, "
+        f"{summary.newly_unlocked} newly unlocked, {summary.already_unlocked} already unlocked"
+    )
+    if icon_summary is not None:
+        print(
+            f"icons cached: {icon_summary.downloaded} downloaded, "
+            f"{icon_summary.already_cached} already cached, {icon_summary.failed} failed"
+        )
+    return 0
+
+
+def _cmd_sync_icons(args, db_path: Path, _factory) -> int:
+    conn = open_database(db_path)
+    try:
+        gid = None
+        if args.game:
+            game = find_game(conn, args.game)
+            if game is None:
+                raise RegistryError(f"no game named {args.game!r}")
+            gid = game.id
+        summary = cache_icons_for_database(
+            conn, cache_dir=_icons_dir_for_db(db_path), game_id=gid, limit=args.limit
+        )
+    finally:
+        conn.close()
+    print(
+        f"icons cached ({_icons_dir_for_db(db_path)}): {summary.downloaded} downloaded, "
+        f"{summary.already_cached} already cached, {summary.failed} failed"
     )
     return 0
 
@@ -765,6 +948,7 @@ def _cmd_serve(args, db_path: Path, factory: ProviderFactory) -> int:
 
 _COMMANDS = {
     "add-game": _cmd_add_game,
+    "link-game": _cmd_link_game,
     "add-rule": _cmd_add_rule,
     "rename-game": _cmd_rename_game,
     "list-games": _cmd_list_games,
@@ -782,7 +966,10 @@ _COMMANDS = {
     "plugin": _cmd_plugin,
     "secret": _cmd_secret,
     "import-steam": _cmd_import_steam,
+    "sync-steam-schemas": _cmd_sync_steam_schemas,
     "import-ra": _cmd_import_ra,
+    "import-psn": _cmd_import_psn,
+    "sync-icons": _cmd_sync_icons,
     "connector": _cmd_connector,
     "serve": _cmd_serve,
 }

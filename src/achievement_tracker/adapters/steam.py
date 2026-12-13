@@ -31,12 +31,12 @@ def _validate_id(value: str | int, label: str) -> str:
     return clean
 
 
-def _parse_schema(data: dict[str, Any]) -> dict[str, tuple[str, str | None]]:
-    """Map Steam ``apiname`` -> ``(displayName, description)``."""
+def _parse_schema(data: dict[str, Any]) -> dict[str, tuple[str, str | None, str | None, str | None]]:
+    """Map Steam ``apiname`` -> ``(displayName, description, icon_url, icon_locked_url)``."""
     game = data.get("game") or {}
     stats = game.get("availableGameStats") or {}
     items = stats.get("achievements") or []
-    result: dict[str, tuple[str, str | None]] = {}
+    result: dict[str, tuple[str, str | None, str | None, str | None]] = {}
     if isinstance(items, list):
         for entry in items:
             if not isinstance(entry, dict):
@@ -47,8 +47,52 @@ def _parse_schema(data: dict[str, Any]) -> dict[str, tuple[str, str | None]]:
             title = str(entry.get("displayName") or key).strip()
             raw_desc = entry.get("description")
             desc = str(raw_desc).strip() if isinstance(raw_desc, str) and raw_desc.strip() else None
-            result[key] = (title, desc)
+            raw_icon = entry.get("icon")
+            icon = str(raw_icon).strip() if isinstance(raw_icon, str) and raw_icon.strip() else None
+            raw_gray = entry.get("icongray")
+            icongray = str(raw_gray).strip() if isinstance(raw_gray, str) and raw_gray.strip() else None
+            result[key] = (title, desc, icon, icongray)
     return result
+
+
+def fetch_steam_schema_only(
+    *,
+    api_key: str,
+    app_id: int | str,
+    data_dir: Path,
+    fetcher: HttpFetcher | None = None,
+) -> list[ImportedAchievement]:
+    """Fetch only global achievement definitions & icon URLs (never blocked by privacy)."""
+    require_plugin_enabled(
+        BUILTIN_MANIFESTS["steam"],
+        data_dir=data_dir,
+        required_permission="network:steam",
+    )
+    if not api_key or not api_key.strip():
+        raise AdapterError("Steam Web API key is missing (set STEAM_API_KEY or save via secret set)")
+    aid = _validate_id(app_id, "app_id")
+    http = fetcher or UrllibFetcher(frozenset({STEAM_HOST}))
+    schema_url = f"{_SCHEMA_URL}?{urlencode({'key': api_key.strip(), 'appid': aid, 'l': 'english'})}"
+    resp = http.get(schema_url)
+    if resp.status == 403:
+        raise AdapterError("Steam rejected the API key (HTTP 403)")
+    if resp.status != 200:
+        raise AdapterError(f"Steam GetSchemaForGame returned HTTP {resp.status}")
+    schema_map = _parse_schema(parse_json_body(resp))
+    return [
+        ImportedAchievement(
+            key=key,
+            title=title,
+            description=desc,
+            achieved=False,
+            unlocked_at=None,
+            payload={"steam_appid": int(aid)},
+            platform="steam",
+            icon_url=icon,
+            icon_locked_url=icongray,
+        )
+        for key, (title, desc, icon, icongray) in schema_map.items()
+    ]
 
 
 def fetch_steam_achievements(
@@ -81,7 +125,7 @@ def fetch_steam_achievements(
     schema_resp = http.get(schema_url)
     if schema_resp.status == 403:
         raise AdapterError("Steam rejected the API key (HTTP 403)")
-    schema_map: dict[str, tuple[str, str | None]] = {}
+    schema_map: dict[str, tuple[str, str | None, str | None, str | None]] = {}
     if schema_resp.status == 200:
         schema_map = _parse_schema(parse_json_body(schema_resp))
 
@@ -122,7 +166,9 @@ def fetch_steam_achievements(
         if not apiname:
             continue
         achieved = bool(item.get("achieved"))
-        schema_title, schema_desc = schema_map.get(apiname, (apiname, None))
+        schema_title, schema_desc, icon_url, icon_locked_url = schema_map.get(
+            apiname, (apiname, None, None, None)
+        )
         title = str(item.get("name") or schema_title).strip() or apiname
         desc = item.get("description")
         description = str(desc).strip() if isinstance(desc, str) and desc.strip() else schema_desc
@@ -138,6 +184,9 @@ def fetch_steam_achievements(
                 achieved=achieved,
                 unlocked_at=unlocked_at,
                 payload={"steam_appid": int(aid)},
+                platform="steam",
+                icon_url=icon_url,
+                icon_locked_url=icon_locked_url,
             )
         )
     return imported

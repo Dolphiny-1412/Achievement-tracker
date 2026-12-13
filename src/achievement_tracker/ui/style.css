@@ -166,8 +166,26 @@ tr:last-child td { border-bottom: none; }
   gap: 6px;
 }
 .ach-card.unlocked { border-left: 3px solid var(--good); }
+.ach-card.locked { opacity: 0.78; }
+.ach-head { display: flex; gap: 12px; align-items: flex-start; }
+.ach-icon {
+  width: 48px;
+  height: 48px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  object-fit: cover;
+  flex-shrink: 0;
+  background: var(--panel-alt);
+}
+.ach-icon.locked-img { filter: grayscale(85%); opacity: 0.75; }
+.ach-body { display: flex; flex-direction: column; gap: 5px; min-width: 0; flex: 1; }
 .ach-title { font-weight: 650; font-size: 0.98rem; }
 .ach-meta { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+
+.badge.grade-bronze { color: #d89b6c; border-color: #d89b6c; }
+.badge.grade-silver { color: #cfd8e3; border-color: #cfd8e3; }
+.badge.grade-gold { color: #ffd166; border-color: #ffd166; }
+.badge.grade-platinum { color: #8be9fd; border-color: #8be9fd; }
 
 .badge {
   display: inline-block;

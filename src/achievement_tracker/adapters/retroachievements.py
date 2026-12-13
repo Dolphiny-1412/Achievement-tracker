@@ -88,6 +88,9 @@ def fetch_retroachievements(
         earned_ts = _parse_ra_timestamp(hardcore_raw) or _parse_ra_timestamp(softcore_raw)
         achieved = earned_ts is not None
         points = _pick(entry, "Points", "points")
+        badge = _pick(entry, "BadgeName", "badgeName")
+        icon_url = f"https://media.retroachievements.org/Badge/{badge}.png" if isinstance(badge, str) and badge.strip() else None
+        icon_locked_url = f"https://media.retroachievements.org/Badge/{badge}_lock.png" if icon_url else None
         imported.append(
             ImportedAchievement(
                 key=f"ra_{ach_id}",
@@ -101,6 +104,9 @@ def fetch_retroachievements(
                     "hardcore": bool(hardcore_raw),
                     **({"points": int(points)} if isinstance(points, int) else {}),
                 },
+                platform="retroachievements",
+                icon_url=icon_url,
+                icon_locked_url=icon_locked_url,
             )
         )
     return imported

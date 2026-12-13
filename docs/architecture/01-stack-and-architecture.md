@@ -35,7 +35,7 @@ detection; recording is idempotent so re-delivery is harmless.
 |---|---|
 | `timeutil.py` | UTC only, fixed-width `YYYY-MM-DDTHH:MM:SS.mmmZ` text so SQL string order = time order. |
 | `db.py` | `connect()` (foreign keys ON, WAL, busy timeout), `transaction()` (BEGIN IMMEDIATE), `migrate()` (numbered SQL files, each in one transaction with the `user_version` bump; refuses newer schemas). |
-| `migrations/` | `001_initial.sql` (games, executables, aliases, sessions, achievements, events, unlocks), `002_session_heartbeat.sql` (`sessions.last_seen_at`), `003_install_dir.sql` (`game_executables.install_dir`). |
+| `migrations/` | `001_initial.sql` .. `004_metadata_and_platforms.sql` (schema v4: games, rules with `install_dir`, sessions with heartbeat, achievements with platform/grade/cached icon paths, `game_external_ids`, events, unlocks). |
 | `processes.py` | `ProcessInfo`, `ProcessProvider` protocol, `FakeProcessProvider`, `PsutilProcessProvider`. |
 | `registry.py` | Games, aliases, `rename_game()`, `relocate_drive()`, match rules (`process_name`, `exe_path`, `install_dir`, `{DRIVE}:\` portable paths, `excluded`), and `Matcher`. |
 | `discovery.py` | Offline read-only scanners (Steam, Epic, GOG, custom folders), 5-tier title waterfall, live unregistered game suggestions, and idempotent registration. |
@@ -48,7 +48,8 @@ detection; recording is idempotent so re-delivery is harmless.
 | `connector.py` | Loopback-only TCP NDJSON server (`127.0.0.1`, per-session 256-bit random token, timeout & connection cap). See `02-connector-protocol.md`. |
 | `credentials.py` | Secret lookup (env vars first, then Windows Credential Manager via `advapi32.dll` `ctypes`); zero secrets in repo/DB. |
 | `plugins.py` | Plugin manifest validation, closed-set permissions, disabled-by-default state (`<data_dir>/plugins.json`), and out-of-process runner with stripped env. |
-| `adapters/` | Read-only Layer 3 adapters: `steam.py` (`platform_import`), `retroachievements.py` (`emulator`). |
+| `icons.py` | Local icon cache (`<data_dir>/cache/icons/`), allowlisted HTTPS CDNs, raster magic-byte validation, served same-origin at `/api/icons/...`. |
+| `adapters/` | Read-only Layer 3 adapters: `steam.py` (`platform_import`), `retroachievements.py` (`emulator`), `psn.py` (`platform_import` via NPSSO or offline JSON). |
 | `cli.py` | `add-game`, `add-rule`, `rename-game`, `relocate-drive`, `list-games`, `scan`, `processes`, `monitor`, `sessions`, `evaluate`, `achievements`, `status`, `backup`, `restore`, `export`, `plugin`, `secret`, `import-steam`, `import-ra`, `connector`, `serve`. |
 | `server.py`, `ui/` | Local browser-tab dashboard with achievement views, progress bars, live 1s ticker, and CSRF-protected `POST /api/actions/*`. |
 | `paths.py` | Installed (`%LOCALAPPDATA%\AchievementTracker`) vs portable (`<app_root>/data/` when `portable.flag` exists), or `$ACHIEVEMENT_TRACKER_DB`. |

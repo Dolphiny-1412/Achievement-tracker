@@ -18,6 +18,14 @@ const SOURCE_LABELS = {
   unknown: "Unknown",
 };
 
+const PLATFORM_LABELS = {
+  steam: "Steam",
+  psn: "PSN",
+  retroachievements: "RetroAchievements",
+  xbox: "Xbox",
+  gog: "GOG",
+};
+
 const state = {
   csrfToken: null,
   summary: null,
@@ -28,6 +36,7 @@ const state = {
   gameSearch: "",
   achGameFilter: "all",
   achSourceFilter: "all",
+  achStatusFilter: "all",
 };
 
 const FOLDER_STORAGE_KEY = "achievement_tracker_extra_folder";
@@ -247,32 +256,71 @@ function renderAchievements() {
 
   const gf = state.achGameFilter;
   const sf = state.achSourceFilter;
+  const stf = state.achStatusFilter;
   const matchGame = (gid) => {
     if (gf === "all") return true;
     if (gf === "global") return gid === null;
     return String(gid) === gf;
   };
 
-  const unlocks = data.unlocks.filter(
-    (u) => matchGame(u.game_id) && (sf === "all" || u.source === sf)
-  );
+  const items = (data.catalog || data.unlocks || []).filter((u) => {
+    if (!matchGame(u.game_id)) return false;
+    if (sf !== "all" && u.source !== sf) return false;
+    const isUnlocked = u.unlocked !== undefined ? u.unlocked : true;
+    if (stf === "unlocked" && !isUnlocked) return false;
+    if (stf === "locked" && isUnlocked) return false;
+    return true;
+  });
+  // Unlocked first, newest unlocks at the top
+  items.sort((a, b) => {
+    const ua = Number(a.unlocked !== undefined ? a.unlocked : true);
+    const ub = Number(b.unlocked !== undefined ? b.unlocked : true);
+    if (ub !== ua) return ub - ua;
+    return String(b.unlocked_at || "").localeCompare(String(a.unlocked_at || ""));
+  });
+
   const unlockWrap = document.getElementById("unlock-list");
-  if (unlocks.length === 0) {
-    unlockWrap.replaceChildren(el("p", "No unlocked achievements match this filter.", "muted"));
+  if (items.length === 0) {
+    unlockWrap.replaceChildren(el("p", "No achievements match this filter.", "muted"));
   } else {
     unlockWrap.replaceChildren(
-      ...unlocks.map((u) => {
-        const card = el("div", null, "ach-card unlocked");
-        card.appendChild(el("div", u.title, "ach-title"));
+      ...items.slice(0, 200).map((u) => {
+        const isUnlocked = u.unlocked !== undefined ? u.unlocked : true;
+        const card = el("div", null, `ach-card ${isUnlocked ? "unlocked" : "locked"}`);
+        const head = el("div", null, "ach-head");
+        if (u.icon) {
+          const img = document.createElement("img");
+          img.src = u.icon;
+          img.alt = u.title;
+          img.loading = "lazy";
+          img.className = `ach-icon ${isUnlocked ? "" : "locked-img"}`;
+          head.appendChild(img);
+        }
+        const body = el("div", null, "ach-body");
+        body.appendChild(el("div", u.title, "ach-title"));
         const meta = el("div", null, "ach-meta");
         meta.appendChild(el("span", u.game_name || "Global", "badge"));
         meta.appendChild(
           el("span", SOURCE_LABELS[u.source] || u.source, `badge src-${u.source}`)
         );
-        meta.appendChild(el("span", u.verification_level, "badge muted"));
-        card.appendChild(meta);
-        if (u.description) card.appendChild(el("div", u.description, "small muted"));
-        card.appendChild(el("div", `Unlocked ${fmtTime(u.unlocked_at)}`, "small muted"));
+        if (u.platform && PLATFORM_LABELS[u.platform]) {
+          meta.appendChild(el("span", PLATFORM_LABELS[u.platform], "badge"));
+        }
+        if (u.grade) {
+          meta.appendChild(el("span", u.grade.toUpperCase(), `badge grade-${u.grade}`));
+        }
+        if (isUnlocked && u.verification_level) {
+          meta.appendChild(el("span", u.verification_level, "badge muted"));
+        } else if (!isUnlocked) {
+          meta.appendChild(el("span", "Locked", "badge muted"));
+        }
+        body.appendChild(meta);
+        if (u.description) body.appendChild(el("div", u.description, "small muted"));
+        if (isUnlocked && u.unlocked_at) {
+          body.appendChild(el("div", `Unlocked ${fmtTime(u.unlocked_at)}`, "small muted"));
+        }
+        head.appendChild(body);
+        card.appendChild(head);
         return card;
       })
     );
@@ -462,6 +510,10 @@ function wireEvents() {
   });
   document.getElementById("ach-source-filter").addEventListener("change", (e) => {
     state.achSourceFilter = e.target.value;
+    renderAchievements();
+  });
+  document.getElementById("ach-status-filter").addEventListener("change", (e) => {
+    state.achStatusFilter = e.target.value;
     renderAchievements();
   });
 

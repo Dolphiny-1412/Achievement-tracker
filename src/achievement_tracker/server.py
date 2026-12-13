@@ -39,6 +39,7 @@ from .discovery import (
     steam_library_paths,
     suggest_running_games,
 )
+from .icons import MIME_BY_EXT, is_safe_cached_relpath
 from .paths import is_portable
 from .processes import ProcessProvider, ProviderError, PsutilProcessProvider
 from .registry import RegistryError, add_alias, add_executable, add_game, rename_game
@@ -240,15 +241,63 @@ def build_sessions(
     }
 
 
+def _local_icon_route(relpath: str | None) -> str | None:
+    if not relpath or not is_safe_cached_relpath(relpath):
+        return None
+    return f"/api/icons/{relpath}"
+
+
 def build_achievements(conn: sqlite3.Connection, *, game_id: int | None = None) -> dict[str, Any]:
     game_names = {int(r["id"]): r["name"] for r in conn.execute("SELECT id, name FROM games")}
     unlocks = list_unlocks(conn, game_id=game_id)
+    unlock_by_aid = {u.achievement_id: u for u in unlocks}
     unlocked_rule_keys = {
         (u.game_id, u.key) for u in unlocks if u.source == "tracker_auto"
     }
     counts_by_source: dict[str, int] = {}
     for u in unlocks:
         counts_by_source[u.source] = counts_by_source.get(u.source, 0) + 1
+
+    # Full achievement catalog (both unlocked and locked definitions with cached icons & grades)
+    cat_sql = """
+        SELECT a.id, a.game_id, g.name AS game_name, a.key, a.title, a.description,
+               a.source, a.platform, a.grade, a.icon_path, a.icon_locked_path
+        FROM achievements a
+        LEFT JOIN games g ON g.id = a.game_id
+    """
+    cat_params: tuple = ()
+    if game_id is not None:
+        cat_sql += " WHERE a.game_id = ?"
+        cat_params = (game_id,)
+    cat_sql += " ORDER BY a.game_id, a.source, a.id"
+    catalog = []
+    for r in conn.execute(cat_sql, cat_params):
+        aid = int(r["id"])
+        u = unlock_by_aid.get(aid)
+        is_unlocked = u is not None
+        chosen_icon = (
+            _local_icon_route(r["icon_path"])
+            if is_unlocked
+            else (_local_icon_route(r["icon_locked_path"]) or _local_icon_route(r["icon_path"]))
+        )
+        catalog.append(
+            {
+                "achievement_id": aid,
+                "game_id": int(r["game_id"]) if r["game_id"] is not None else None,
+                "game_name": r["game_name"],
+                "key": r["key"],
+                "title": r["title"],
+                "description": r["description"],
+                "source": r["source"],
+                "platform": r["platform"],
+                "grade": r["grade"],
+                "icon": chosen_icon,
+                "unlocked": is_unlocked,
+                "unlocked_at": u.unlocked_at if u else None,
+                "verification_level": u.verification_level if u else None,
+                "origin": u.origin if u else None,
+            }
+        )
 
     facts = load_session_facts(conn)
     target_ids = [game_id] if game_id is not None else sorted(game_names.keys())
@@ -284,12 +333,16 @@ def build_achievements(conn: sqlite3.Connection, *, game_id: int | None = None) 
                 "title": u.title,
                 "description": u.description,
                 "source": u.source,
+                "platform": u.platform,
+                "grade": u.grade,
+                "icon": _local_icon_route(u.icon_path),
                 "verification_level": u.verification_level,
                 "origin": u.origin,
                 "unlocked_at": u.unlocked_at,
             }
             for u in unlocks
         ],
+        "catalog": catalog,
         "progress": progress,
     }
 
@@ -417,6 +470,27 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     extra_folders=q.get("folder", []),
                 ),
                 parts.query,
+            )
+            return
+        if route.startswith("/api/icons/"):
+            rel = route[len("/api/icons/") :]
+            if not is_safe_cached_relpath(rel):
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+                return
+            icon_file = (self.server.db_path.parent / "cache" / "icons" / rel).resolve()
+            cache_root = (self.server.db_path.parent / "cache" / "icons").resolve()
+            if cache_root not in icon_file.parents or not icon_file.is_file():
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+                return
+            mime = MIME_BY_EXT.get(icon_file.suffix.lower())
+            if not mime:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+                return
+            self._send(
+                HTTPStatus.OK,
+                icon_file.read_bytes(),
+                mime,
+                extra={"Cache-Control": "private, max-age=86400"},
             )
             return
         if route in ACTION_ROUTES:

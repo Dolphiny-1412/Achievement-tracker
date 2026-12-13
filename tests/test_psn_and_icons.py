@@ -1,0 +1,385 @@
+from __future__ import annotations
+
+import http.client
+import json
+import sqlite3
+import threading
+from pathlib import Path
+from typing import Mapping
+
+import pytest
+
+from achievement_tracker.adapters import AdapterError, HttpResponse
+from achievement_tracker.adapters.psn import (
+    PsnHttpResponse,
+    import_psn_json_file,
+    sync_psn_account,
+)
+from achievement_tracker.adapters.steam import fetch_steam_schema_only
+from achievement_tracker.cli import main as cli_main
+from achievement_tracker.icons import (
+    MAX_ICON_BYTES,
+    cache_icons_for_database,
+    detect_image_ext,
+    download_icon,
+)
+from achievement_tracker.plugins import PluginDisabledError, set_plugin_enabled
+from achievement_tracker.registry import (
+    add_executable,
+    add_game,
+    find_game,
+    find_game_by_external_id,
+    list_games,
+    list_rules,
+)
+from achievement_tracker.server import make_server
+from achievement_tracker.unlocks import evaluate_database, list_unlocks, record_imported_achievements
+
+# Minimal valid PNG header (12+ bytes)
+FAKE_PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+FAKE_JPG = b"\xff\xd8\xff\xe0" + b"\x00" * 32
+
+
+class FakeHttpFetcher:
+    def __init__(self, responses: dict[str, HttpResponse]) -> None:
+        self._responses = responses
+        self.calls: list[str] = []
+
+    def get(self, url: str, *, timeout: float = 15.0) -> HttpResponse:
+        self.calls.append(url)
+        for key, resp in self._responses.items():
+            if key in url:
+                return resp
+        return HttpResponse(404, b"")
+
+
+class FakePsnTransport:
+    def __init__(self, routes: dict[str, PsnHttpResponse]) -> None:
+        self._routes = routes
+        self.calls: list[tuple[str, str]] = []
+
+    def request(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: Mapping[str, str] | None = None,
+        body: bytes | None = None,
+        follow_redirects: bool = True,
+        timeout: float = 15.0,
+    ) -> PsnHttpResponse:
+        self.calls.append((method, url))
+        for key, resp in sorted(self._routes.items(), key=lambda kv: -len(kv[0])):
+            if key in url:
+                return resp
+        return PsnHttpResponse(404, {}, b"{}")
+
+
+# -- Local icon cache & security ----------------------------------------------
+
+
+def test_icon_download_validates_host_format_and_size(tmp_path: Path) -> None:
+    cache = tmp_path / "icons"
+
+    # Disallowed host rejected
+    with pytest.raises(AdapterError, match="not allowlisted"):
+        download_icon("https://evil.example/a.png", platform="steam", cache_dir=cache)
+
+    # SVG / HTML rejected even from an allowlisted host (prevents XSS)
+    svg_fetcher = FakeHttpFetcher(
+        {"steamcdn": HttpResponse(200, b"<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>")}
+    )
+    with pytest.raises(AdapterError, match="raster image"):
+        download_icon(
+            "https://steamcdn-a.akamaihd.net/icon.svg", platform="steam", cache_dir=cache, fetcher=svg_fetcher
+        )
+
+    # Oversized file rejected
+    big_fetcher = FakeHttpFetcher({"steamcdn": HttpResponse(200, FAKE_PNG + b"0" * (MAX_ICON_BYTES + 10))})
+    with pytest.raises(AdapterError, match="exceeds"):
+        download_icon(
+            "https://steamcdn-a.akamaihd.net/big.png", platform="steam", cache_dir=cache, fetcher=big_fetcher
+        )
+
+    # Valid PNG downloads once, then hits cache on second call
+    ok_fetcher = FakeHttpFetcher({"steamcdn": HttpResponse(200, FAKE_PNG)})
+    rel1, new1 = download_icon(
+        "https://steamcdn-a.akamaihd.net/ok.png", platform="steam", cache_dir=cache, fetcher=ok_fetcher
+    )
+    rel2, new2 = download_icon(
+        "https://steamcdn-a.akamaihd.net/ok.png", platform="steam", cache_dir=cache, fetcher=ok_fetcher
+    )
+    assert rel1 == rel2 and rel1.startswith("steam/") and rel1.endswith(".png")
+    assert new1 is True and new2 is False
+    assert len(ok_fetcher.calls) == 1
+    assert detect_image_ext(FAKE_JPG) == ".jpg"
+
+
+# -- Steam schema-only sync + icon caching + local icon HTTP route ------------
+
+
+def test_steam_schema_only_caches_icons_and_serves_locally(
+    conn: sqlite3.Connection, db_path: Path, tmp_path: Path, clock
+) -> None:
+    gid = add_game(conn, "Cuphead", clock=clock)
+    set_plugin_enabled(tmp_path, "steam", True)
+    fetcher = FakeHttpFetcher(
+        {
+            "GetSchemaForGame": HttpResponse(
+                200,
+                json.dumps(
+                    {
+                        "game": {
+                            "availableGameStats": {
+                                "achievements": [
+                                    {
+                                        "name": "ACH_1",
+                                        "displayName": "Taking Names",
+                                        "description": "Defeat a boss.",
+                                        "icon": "https://steamcdn-a.akamaihd.net/ach1.png",
+                                        "icongray": "https://steamcdn-a.akamaihd.net/ach1_gray.jpg",
+                                    }
+                                ]
+                            }
+                        }
+                    }
+                ).encode("utf-8"),
+            ),
+            "ach1.png": HttpResponse(200, FAKE_PNG),
+            "ach1_gray.jpg": HttpResponse(200, FAKE_JPG),
+        }
+    )
+
+    items = fetch_steam_schema_only(api_key="k", app_id=268910, data_dir=tmp_path, fetcher=fetcher)
+    assert len(items) == 1 and items[0].achieved is False
+    record_imported_achievements(
+        conn,
+        game_id=gid,
+        items=items,
+        source="platform_import",
+        origin="platform_import",
+        verification_level="platform_verified",
+        adapter_id="steam",
+        clock=clock,
+    )
+
+    cache_dir = db_path.parent / "cache" / "icons"
+    summary = cache_icons_for_database(conn, cache_dir=cache_dir, fetcher=fetcher)
+    assert summary.downloaded == 2 and summary.failed == 0
+
+    # Dashboard serves the locked gray icon locally (never remote URL!)
+    srv = make_server(db_path, port=0, clock=clock)
+    t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    t.start()
+    try:
+        port = srv.server_address[1]
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            c.request("GET", "/api/achievements", headers={"Host": f"127.0.0.1:{port}"})
+            ach_data = json.loads(c.getresponse().read())
+            cat = ach_data["catalog"]
+            assert len(cat) == 1
+            assert cat[0]["unlocked"] is False
+            assert cat[0]["platform"] == "steam"
+            icon_route = cat[0]["icon"]
+            assert icon_route.startswith("/api/icons/steam/") and icon_route.endswith(".jpg")
+
+            c.request("GET", icon_route, headers={"Host": f"127.0.0.1:{port}"})
+            resp = c.getresponse()
+            assert resp.status == 200
+            assert resp.getheader("Content-Type") == "image/jpeg"
+            assert resp.getheader("X-Content-Type-Options") == "nosniff"
+            assert resp.read() == FAKE_JPG
+
+            # Path traversal rejected
+            c.request("GET", "/api/icons/../../tracker.db", headers={"Host": f"127.0.0.1:{port}"})
+            assert c.getresponse().status == 404
+        finally:
+            c.close()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        t.join(timeout=5)
+
+
+# -- PSN read-only adapter: cross-progression + console-only games ------------
+
+
+def test_psn_disabled_by_default_and_expired_npsso_error(conn: sqlite3.Connection, tmp_path: Path) -> None:
+    with pytest.raises(PluginDisabledError):
+        sync_psn_account(conn, npsso="x" * 64, data_dir=tmp_path)
+
+    set_plugin_enabled(tmp_path, "psn", True)
+    bad_transport = FakePsnTransport({"/oauth/authorize": PsnHttpResponse(302, {"location": "https://err"}, b"")})
+    with pytest.raises(AdapterError, match="expired or invalid"):
+        sync_psn_account(conn, npsso="x" * 64, data_dir=tmp_path, transport=bad_transport)
+
+
+def test_psn_sync_unifies_cross_progression_zzz_and_creates_console_only_game(
+    conn: sqlite3.Connection, tmp_path: Path, clock
+) -> None:
+    # Existing PC game (Zenless Zone Zero) with a recorded PC session + Layer 1 unlock
+    zzz_id = add_game(conn, "Zenless Zone Zero", clock=clock)
+    add_executable(conn, zzz_id, process_name="ZenlessZoneZero.exe", clock=clock)
+    conn.execute(
+        "INSERT INTO sessions (game_id, started_at, last_seen_at) VALUES (?, '2026-01-01T10:00:00.000Z', '2026-01-01T10:20:00.000Z')",
+        (zzz_id,),
+    )
+    evaluate_database(conn, clock=clock)
+
+    set_plugin_enabled(tmp_path, "psn", True)
+    transport = FakePsnTransport(
+        {
+            "/oauth/authorize": PsnHttpResponse(
+                302,
+                {"location": "com.scee.psxandroid.scecompcall://redirect?code=v3.TESTCODE"},
+                b"",
+            ),
+            "/oauth/token": PsnHttpResponse(
+                200, {}, json.dumps({"access_token": "bearer-test-token"}).encode("utf-8")
+            ),
+            "/trophyTitles": PsnHttpResponse(
+                200,
+                {},
+                json.dumps(
+                    {
+                        "trophyTitles": [
+                            {
+                                "npCommunicationId": "NPWR32100_00",
+                                "trophyTitleName": "Zenless Zone Zero",
+                                "trophyTitlePlatform": "PS5",
+                                "npServiceName": "trophy2",
+                            },
+                            {
+                                "npCommunicationId": "NPWR40000_00",
+                                "trophyTitleName": "Astro Bot",
+                                "trophyTitlePlatform": "PS5",
+                                "npServiceName": "trophy2",
+                            },
+                        ]
+                    }
+                ).encode("utf-8"),
+            ),
+            "/npCommunicationIds/NPWR32100_00/trophyGroups/all/trophies": PsnHttpResponse(
+                200,
+                {},
+                json.dumps(
+                    {
+                        "trophies": [
+                            {
+                                "trophyId": 0,
+                                "trophyName": "Proxy Legend",
+                                "trophyDetail": "Earn all trophies.",
+                                "trophyType": "platinum",
+                                "trophyIconUrl": "https://image.api.playstation.com/zzz_plat.png",
+                            },
+                            {
+                                "trophyId": 1,
+                                "trophyName": "Welcome to New Eridu",
+                                "trophyDetail": "Finish the prologue.",
+                                "trophyType": "bronze",
+                                "trophyIconUrl": "https://image.api.playstation.com/zzz_bronze.png",
+                            },
+                        ]
+                    }
+                ).encode("utf-8"),
+            ),
+            "/users/me/npCommunicationIds/NPWR32100_00/trophyGroups/all/trophies": PsnHttpResponse(
+                200,
+                {},
+                json.dumps(
+                    {
+                        "trophies": [
+                            {"trophyId": 0, "earned": False},
+                            {"trophyId": 1, "earned": True, "earnedDateTime": "2026-01-02T14:30:00Z"},
+                        ]
+                    }
+                ).encode("utf-8"),
+            ),
+            "/npCommunicationIds/NPWR40000_00/trophyGroups/all/trophies": PsnHttpResponse(
+                200,
+                {},
+                json.dumps(
+                    {
+                        "trophies": [
+                            {
+                                "trophyId": 1,
+                                "trophyName": "Astro Saved",
+                                "trophyDetail": "Rescue first bot.",
+                                "trophyType": "gold",
+                            }
+                        ]
+                    }
+                ).encode("utf-8"),
+            ),
+            "/users/me/npCommunicationIds/NPWR40000_00/trophyGroups/all/trophies": PsnHttpResponse(
+                200,
+                {},
+                json.dumps(
+                    {"trophies": [{"trophyId": 1, "earned": True, "earnedDateTime": "2026-01-03T18:00:00Z"}]}
+                ).encode("utf-8"),
+            ),
+        }
+    )
+
+    res1 = sync_psn_account(conn, npsso="n" * 64, data_dir=tmp_path, transport=transport, clock=clock)
+    assert res1.games_synced == 2
+    assert res1.games_linked_existing == 1  # ZZZ linked to existing PC game!
+    assert res1.games_created == 1  # Astro Bot created as console-only!
+    assert res1.trophies_seen == 3
+    assert res1.newly_unlocked == 2
+
+    # ZZZ unified: keeps PC executable + Layer 1 unlock + PSN bronze trophy!
+    assert find_game_by_external_id(conn, "psn", "NPWR32100_00").id == zzz_id
+    zzz_unlocks = list_unlocks(conn, game_id=zzz_id)
+    assert {(u.source, u.platform, u.grade) for u in zzz_unlocks} == {
+        ("tracker_auto", None, None),
+        ("platform_import", "psn", "bronze"),
+    }
+
+    # Astro Bot exists with 0 PC executable rules and its Gold PSN trophy!
+    astro = find_game(conn, "Astro Bot")
+    assert astro is not None
+    assert list_rules(conn, astro.id) == []
+    astro_unlocks = list_unlocks(conn, game_id=astro.id)
+    assert len(astro_unlocks) == 1 and astro_unlocks[0].grade == "gold"
+
+    # Second sync is completely idempotent
+    res2 = sync_psn_account(conn, npsso="n" * 64, data_dir=tmp_path, transport=transport, clock=clock)
+    assert res2.games_created == 0 and res2.newly_unlocked == 0 and res2.already_unlocked == 2
+
+
+def test_offline_psn_json_import_and_console_cli(db_path: Path, tmp_path: Path, capsys) -> None:
+    # Console-only game via CLI
+    assert cli_main(["--db", str(db_path), "add-game", "Bloodborne", "--console", "--external-id", "psn:NPWR08266_00"]) == 0
+    assert cli_main(["--db", str(db_path), "link-game", "Bloodborne", "psn", "NPWR08266_00"]) == 0
+
+    psn_file = tmp_path / "psn.json"
+    psn_file.write_text(
+        json.dumps(
+            {
+                "games": [
+                    {
+                        "title": "Bloodborne",
+                        "np_communication_id": "NPWR08266_00",
+                        "platform": "PS4",
+                        "trophies": [
+                            {
+                                "id": "1",
+                                "title": "Father Gascoigne",
+                                "description": "Defeat the beast that once was Father Gascoigne.",
+                                "grade": "bronze",
+                                "earned": True,
+                                "earned_at": "2026-01-04T20:00:00.000Z",
+                            }
+                        ],
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert cli_main(["--db", str(db_path), "import-psn", "--from-json", str(psn_file)]) == 0
+    out = capsys.readouterr().out
+    assert "1 newly unlocked" in out
+    assert "1 linked to existing" in out

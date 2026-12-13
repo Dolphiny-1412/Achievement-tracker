@@ -34,6 +34,7 @@ VALID_PERMISSIONS = frozenset(
     {
         "network:steam",
         "network:retroachievements",
+        "network:psn",
         "read_files",
     }
 )
@@ -90,6 +91,10 @@ class ImportedAchievement:
     achieved: bool
     unlocked_at: datetime | None = None
     payload: dict[str, Any] | None = None
+    platform: str | None = None
+    grade: str | None = None  # "bronze" | "silver" | "gold" | "platinum" | None
+    icon_url: str | None = None
+    icon_locked_url: str | None = None
 
 
 # -- Built-in adapter manifests (disabled by default!) ------------------------
@@ -99,7 +104,7 @@ BUILTIN_MANIFESTS: dict[str, PluginManifest] = {
         id="steam",
         name="Steam Web API (Read-Only)",
         version="1.0.0",
-        description="Read-only import of Steam achievements via GetSchemaForGame and GetPlayerAchievements.",
+        description="Read-only import of Steam achievements and icons via GetSchemaForGame and GetPlayerAchievements.",
         source="platform_import",
         permissions=frozenset({"network:steam"}),
         trust="builtin",
@@ -108,9 +113,18 @@ BUILTIN_MANIFESTS: dict[str, PluginManifest] = {
         id="retroachievements",
         name="RetroAchievements Web API (Read-Only)",
         version="1.0.0",
-        description="Read-only import of RetroAchievements unlocks via API_GetGameInfoAndUserProgress.",
+        description="Read-only import of RetroAchievements unlocks and badges via API_GetGameInfoAndUserProgress.",
         source="emulator",
         permissions=frozenset({"network:retroachievements"}),
+        trust="builtin",
+    ),
+    "psn": PluginManifest(
+        id="psn",
+        name="PlayStation Network Trophies (Read-Only, Unofficial NPSSO)",
+        version="1.0.0",
+        description="Read-only import of PS3/PS4/PS5 trophies, grades, and icons using a user-supplied NPSSO token.",
+        source="platform_import",
+        permissions=frozenset({"network:psn"}),
         trust="builtin",
     ),
 }

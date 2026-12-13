@@ -1,0 +1,202 @@
+"""Local achievement & trophy icon cache.
+
+Why a local cache instead of remote image URLs in the dashboard:
+* Keeps the dashboard 100% offline with strict CSP (``img-src 'self'``).
+* Works from a USB drive in portable mode (stored under ``<data_dir>/cache/icons``).
+* Validates every downloaded file's magic bytes (PNG/JPEG/WebP/GIF only — never
+  SVG or HTML) and caps size at 512 KiB, so a remote CDN cannot inject script
+  or markup into the local origin.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import re
+import sqlite3
+from dataclasses import dataclass
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from .adapters import AdapterError, HttpFetcher, UrllibFetcher
+from .db import transaction
+
+MAX_ICON_BYTES = 512 * 1024
+
+ALLOWED_ICON_HOSTS = frozenset(
+    {
+        "steamcdn-a.akamaihd.net",
+        "shared.akamai.steamstatic.com",
+        "shared.fastly.steamstatic.com",
+        "media.steampowered.com",
+        "image.api.playstation.com",
+        "psnobj.prod.dl.playstation.net",
+        "media.retroachievements.org",
+    }
+)
+
+_SAFE_SEGMENT = re.compile(r"^[a-z0-9_-]{1,32}$")
+_SAFE_FILENAME = re.compile(r"^[a-f0-9]{24}\.(png|jpg|webp|gif)$")
+
+MIME_BY_EXT = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+}
+
+
+@dataclass(frozen=True)
+class IconCacheSummary:
+    downloaded: int
+    already_cached: int
+    failed: int
+
+
+def detect_image_ext(data: bytes) -> str | None:
+    """Identify safe raster image formats from magic bytes (rejects SVG/HTML)."""
+    if len(data) < 12:
+        return None
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ".png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return ".jpg"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return ".gif"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return ".webp"
+    return None
+
+
+def validate_icon_url(url: str) -> str:
+    clean = url.strip()
+    parts = urlsplit(clean)
+    if parts.scheme != "https" or (parts.hostname or "").lower() not in ALLOWED_ICON_HOSTS:
+        raise AdapterError(f"icon URL host not allowlisted: {parts.hostname!r}")
+    return clean
+
+
+def is_safe_cached_relpath(relpath: str) -> bool:
+    """Ensure a relative cache path has exactly ``<platform>/<hex>.<ext>``."""
+    parts = relpath.split("/")
+    if len(parts) != 2:
+        return False
+    return bool(_SAFE_SEGMENT.match(parts[0]) and _SAFE_FILENAME.match(parts[1]))
+
+
+def download_icon(
+    url: str,
+    *,
+    platform: str,
+    cache_dir: Path,
+    fetcher: HttpFetcher | None = None,
+) -> tuple[str, bool]:
+    """Download one icon into ``cache_dir/<platform>/<hash>.<ext>`` if missing.
+
+    Returns ``(relative_posix_path, downloaded_now)``.
+    """
+    clean_url = validate_icon_url(url)
+    plat = platform.strip().lower() or "misc"
+    if not _SAFE_SEGMENT.match(plat):
+        plat = "misc"
+
+    digest = hashlib.sha256(clean_url.encode("utf-8")).hexdigest()[:24]
+    plat_dir = cache_dir / plat
+    for ext in (".png", ".jpg", ".webp", ".gif"):
+        existing = plat_dir / f"{digest}{ext}"
+        if existing.is_file():
+            return f"{plat}/{existing.name}", False
+
+    http = fetcher or UrllibFetcher(ALLOWED_ICON_HOSTS)
+    resp = http.get(clean_url, timeout=15.0)
+    if resp.status != 200:
+        raise AdapterError(f"icon fetch failed (HTTP {resp.status})")
+    if len(resp.body) > MAX_ICON_BYTES:
+        raise AdapterError(f"icon exceeds {MAX_ICON_BYTES} bytes")
+    ext = detect_image_ext(resp.body)
+    if ext is None:
+        raise AdapterError("icon is not a supported raster image (PNG/JPEG/WebP/GIF)")
+
+    plat_dir.mkdir(parents=True, exist_ok=True)
+    target = plat_dir / f"{digest}{ext}"
+    tmp = target.with_name(f".{target.name}.tmp-{os.getpid()}")
+    try:
+        tmp.write_bytes(resp.body)
+        os.replace(tmp, target)
+    except OSError as exc:
+        tmp.unlink(missing_ok=True)
+        raise AdapterError(f"could not save cached icon: {exc}") from exc
+    return f"{plat}/{target.name}", True
+
+
+def cache_icons_for_database(
+    conn: sqlite3.Connection,
+    *,
+    cache_dir: Path,
+    fetcher: HttpFetcher | None = None,
+    game_id: int | None = None,
+    limit: int | None = None,
+) -> IconCacheSummary:
+    """Download all uncached ``icon_url`` / ``icon_locked_url`` rows into ``cache_dir``."""
+    sql = """
+        SELECT id, coalesce(platform, source) AS plat, icon_url, icon_path,
+               icon_locked_url, icon_locked_path
+        FROM achievements
+        WHERE (icon_url IS NOT NULL AND icon_path IS NULL)
+           OR (icon_locked_url IS NOT NULL AND icon_locked_path IS NULL)
+    """
+    params: list = []
+    if game_id is not None:
+        sql += " AND game_id = ?"
+        params.append(game_id)
+    sql += " ORDER BY id"
+    if limit is not None:
+        sql += " LIMIT ?"
+        params.append(max(1, limit))
+
+    rows = conn.execute(sql, params).fetchall()
+    downloaded = 0
+    already = 0
+    failed = 0
+    updates: list[tuple[str | None, str | None, int]] = []
+
+    for r in rows:
+        plat = str(r["plat"] or "misc").lower()
+        new_path = r["icon_path"]
+        new_locked = r["icon_locked_path"]
+
+        if r["icon_url"] and not new_path:
+            try:
+                rel, was_new = download_icon(r["icon_url"], platform=plat, cache_dir=cache_dir, fetcher=fetcher)
+                new_path = rel
+                if was_new:
+                    downloaded += 1
+                else:
+                    already += 1
+            except AdapterError:
+                failed += 1
+
+        if r["icon_locked_url"] and not new_locked:
+            try:
+                rel, was_new = download_icon(
+                    r["icon_locked_url"], platform=plat, cache_dir=cache_dir, fetcher=fetcher
+                )
+                new_locked = rel
+                if was_new:
+                    downloaded += 1
+                else:
+                    already += 1
+            except AdapterError:
+                failed += 1
+
+        if new_path != r["icon_path"] or new_locked != r["icon_locked_path"]:
+            updates.append((new_path, new_locked, int(r["id"])))
+
+    if updates:
+        with transaction(conn):
+            conn.executemany(
+                "UPDATE achievements SET icon_path = ?, icon_locked_path = ? WHERE id = ?",
+                updates,
+            )
+
+    return IconCacheSummary(downloaded=downloaded, already_cached=already, failed=failed)

@@ -73,6 +73,10 @@ class UnlockRecord:
     unlocked_at: str
     recorded_at: str
     event_id: int | None
+    platform: str | None = None
+    grade: str | None = None
+    icon_path: str | None = None
+    icon_locked_path: str | None = None
 
 
 def load_session_facts(conn: sqlite3.Connection) -> list[SessionFact]:
@@ -106,23 +110,54 @@ def _ensure_achievement(
     title: str,
     description: str | None,
     now_iso: str,
+    platform: str | None = None,
+    grade: str | None = None,
+    icon_url: str | None = None,
+    icon_locked_url: str | None = None,
 ) -> int:
-    """Insert an achievement definition for ``(game_id, source, key)`` if missing."""
+    """Insert an achievement definition for ``(game_id, source, key)`` if missing.
+
+    If it already exists, backfills any missing metadata (description, platform,
+    grade, icon URLs) without touching existing unlocks.
+    """
     row = conn.execute(
         """
-        SELECT id FROM achievements
+        SELECT id, description, platform, grade, icon_url, icon_locked_url
+        FROM achievements
         WHERE ifnull(game_id, 0) = ifnull(?, 0) AND source = ? AND key = ?
         """,
         (game_id, source, key),
     ).fetchone()
     if row is not None:
-        return int(row["id"])
+        aid = int(row["id"])
+        new_desc = row["description"] or description
+        new_plat = row["platform"] or platform
+        new_grade = row["grade"] or grade
+        new_icon = row["icon_url"] or icon_url
+        new_locked = row["icon_locked_url"] or icon_locked_url
+        if (
+            new_desc != row["description"]
+            or new_plat != row["platform"]
+            or new_grade != row["grade"]
+            or new_icon != row["icon_url"]
+            or new_locked != row["icon_locked_url"]
+        ):
+            conn.execute(
+                """
+                UPDATE achievements
+                SET description = ?, platform = ?, grade = ?, icon_url = ?, icon_locked_url = ?
+                WHERE id = ?
+                """,
+                (new_desc, new_plat, new_grade, new_icon, new_locked, aid),
+            )
+        return aid
     cur = conn.execute(
         """
-        INSERT INTO achievements (game_id, key, title, description, source, created_at)
-        VALUES (?, ?, ?, ?, ?, ?)
+        INSERT INTO achievements
+            (game_id, key, title, description, source, platform, grade, icon_url, icon_locked_url, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
-        (game_id, key, title, description, source, now_iso),
+        (game_id, key, title, description, source, platform, grade, icon_url, icon_locked_url, now_iso),
     )
     return int(cur.lastrowid)
 
@@ -323,6 +358,10 @@ def record_imported_achievements(
                 title=item.title,
                 description=item.description,
                 now_iso=now_iso,
+                platform=item.platform or adapter_id,
+                grade=item.grade,
+                icon_url=item.icon_url,
+                icon_locked_url=item.icon_locked_url,
             )
             if not item.achieved:
                 continue
@@ -440,8 +479,8 @@ def _fetch_unlocks_by_ids(conn: sqlite3.Connection, ids: Sequence[int]) -> list[
     rows = conn.execute(
         f"""
         SELECT a.id AS achievement_id, a.game_id, g.name AS game_name, a.key, a.title,
-               a.description, a.source, u.verification_level, u.origin,
-               u.unlocked_at, u.recorded_at, u.event_id
+               a.description, a.source, a.platform, a.grade, a.icon_path, a.icon_locked_path,
+               u.verification_level, u.origin, u.unlocked_at, u.recorded_at, u.event_id
         FROM achievement_unlocks u
         JOIN achievements a ON a.id = u.achievement_id
         LEFT JOIN games g ON g.id = a.game_id
@@ -457,8 +496,8 @@ def list_unlocks(conn: sqlite3.Connection, *, game_id: int | None = None) -> lis
     """List recorded achievement unlocks (optionally filtered to one game)."""
     sql = """
         SELECT a.id AS achievement_id, a.game_id, g.name AS game_name, a.key, a.title,
-               a.description, a.source, u.verification_level, u.origin,
-               u.unlocked_at, u.recorded_at, u.event_id
+               a.description, a.source, a.platform, a.grade, a.icon_path, a.icon_locked_path,
+               u.verification_level, u.origin, u.unlocked_at, u.recorded_at, u.event_id
         FROM achievement_unlocks u
         JOIN achievements a ON a.id = u.achievement_id
         LEFT JOIN games g ON g.id = a.game_id
@@ -485,4 +524,8 @@ def _row_to_record(row: sqlite3.Row) -> UnlockRecord:
         unlocked_at=row["unlocked_at"],
         recorded_at=row["recorded_at"],
         event_id=int(row["event_id"]) if row["event_id"] is not None else None,
+        platform=row["platform"],
+        grade=row["grade"],
+        icon_path=row["icon_path"],
+        icon_locked_path=row["icon_locked_path"],
     )

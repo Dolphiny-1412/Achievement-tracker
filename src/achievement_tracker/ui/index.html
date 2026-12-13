@@ -108,8 +108,15 @@
               <option value="tracker_auto">Tracker Auto (Layer 1)</option>
               <option value="game_connector">Game Connector (Layer 2)</option>
               <option value="tracker_manual">Manual (Self-Reported)</option>
-              <option value="platform_import">Platform Import (Layer 3)</option>
-              <option value="emulator">Emulator (Layer 3)</option>
+              <option value="platform_import">Platform Import (Steam / PSN)</option>
+              <option value="emulator">Emulator (RetroAchievements)</option>
+            </select>
+          </label>
+          <label class="small muted">Status
+            <select id="ach-status-filter" class="input">
+              <option value="all">All (Unlocked &amp; Locked)</option>
+              <option value="unlocked">Unlocked only</option>
+              <option value="locked">Locked only</option>
             </select>
           </label>
         </div>
@@ -117,7 +124,7 @@
       </section>
 
       <section>
-        <h2>Unlocked achievements</h2>
+        <h2>Achievements &amp; Trophies</h2>
         <div id="unlock-list" class="ach-grid"></div>
       </section>
 
