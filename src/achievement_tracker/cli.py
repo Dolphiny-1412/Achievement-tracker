@@ -113,10 +113,16 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("achievements", help="list unlocked achievements with provenance")
     p.add_argument("--game", help="only this game (name or alias)")
 
+    p = sub.add_parser("connector", help="run the loopback TCP connector server for Layer 2 mods/games")
+    p.add_argument("--port", type=int, default=8766)
+    p.add_argument("--handshake-file", type=Path, default=None, help="optional runtime JSON file for port+token (deleted on exit)")
+
     p = sub.add_parser("serve", help="open the local dashboard in a browser tab")
     p.add_argument("--port", type=int, default=8765)
     p.add_argument("--no-browser", action="store_true")
     p.add_argument("--with-monitor", action="store_true", help="also run the process monitor")
+    p.add_argument("--with-connector", action="store_true", help="also run the loopback TCP connector server")
+    p.add_argument("--connector-port", type=int, default=8766)
     p.add_argument("--interval", type=float, default=2.0)
     p.add_argument("--grace", type=float, default=10.0)
     p.add_argument("--rules", type=Path, default=None, help="custom JSON rules file (default: built-in rules)")
@@ -454,6 +460,29 @@ def _cmd_achievements(args, db_path: Path, _factory) -> int:
     return 0
 
 
+def _cmd_connector(args, db_path: Path, _factory) -> int:
+    from .connector import make_connector_server
+
+    open_database(db_path).close()
+    srv = make_connector_server(db_path, port=args.port)
+    port = srv.server_address[1]
+    handshake_path: Path | None = None
+    if args.handshake_file is not None:
+        handshake_path = srv.write_handshake_file(args.handshake_file)
+    print(f"connector listening on 127.0.0.1:{port}  (database: {db_path})", flush=True)
+    print(f"session token: {srv.token}", flush=True)
+    print("press Ctrl+C to stop", flush=True)
+    try:
+        srv.serve_forever(poll_interval=0.5)
+    except KeyboardInterrupt:
+        print("stopping")
+    finally:
+        srv.server_close()
+        if handshake_path is not None:
+            handshake_path.unlink(missing_ok=True)
+    return 0
+
+
 def _cmd_serve(args, db_path: Path, factory: ProviderFactory) -> int:
     from .server import make_server  # imported lazily: only needed here
 
@@ -464,6 +493,8 @@ def _cmd_serve(args, db_path: Path, factory: ProviderFactory) -> int:
     url = f"http://127.0.0.1:{port}/"
     stop = threading.Event()
     monitor_thread = None
+    connector_srv = None
+    connector_thread = None
     if args.with_monitor:
         provider = factory()
         monitor_thread = threading.Thread(
@@ -474,6 +505,19 @@ def _cmd_serve(args, db_path: Path, factory: ProviderFactory) -> int:
             daemon=True,
         )
         monitor_thread.start()
+    if args.with_connector:
+        from .connector import make_connector_server
+
+        connector_srv = make_connector_server(db_path, port=args.connector_port)
+        connector_thread = threading.Thread(
+            target=connector_srv.serve_forever,
+            kwargs={"poll_interval": 0.5},
+            name="connector",
+            daemon=True,
+        )
+        connector_thread.start()
+        cport = connector_srv.server_address[1]
+        print(f"connector at 127.0.0.1:{cport}  token={connector_srv.token}", flush=True)
     print(f"dashboard at {url}  (database: {db_path}); press Ctrl+C to stop", flush=True)
     if not args.no_browser:
         import webbrowser
@@ -486,6 +530,11 @@ def _cmd_serve(args, db_path: Path, factory: ProviderFactory) -> int:
     finally:
         stop.set()
         server.server_close()
+        if connector_srv is not None:
+            connector_srv.shutdown()
+            connector_srv.server_close()
+        if connector_thread is not None:
+            connector_thread.join(timeout=5)
         if monitor_thread is not None:
             monitor_thread.join(timeout=5)
     return 0
@@ -502,6 +551,7 @@ _COMMANDS = {
     "sessions": _cmd_sessions,
     "evaluate": _cmd_evaluate,
     "achievements": _cmd_achievements,
+    "connector": _cmd_connector,
     "serve": _cmd_serve,
 }
 

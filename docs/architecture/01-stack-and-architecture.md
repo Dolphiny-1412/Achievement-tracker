@@ -16,9 +16,9 @@
 
 ```mermaid
 flowchart LR
-    A["(a) Game/process detection<br/>processes.py + registry.py"] --> S["Sessions<br/>sessions.py"]
+    A["(a) Game/process detection<br/>processes.py + registry.py + discovery.py"] --> S["Sessions<br/>sessions.py"]
     S --> D["(b) Achievement detection<br/>rules.py"]
-    C["Connectors - planned"] --> V["(c) Verification<br/>validator - planned"]
+    C["Connectors<br/>connector.py"] --> V["(c) Verification<br/>verification.py"]
     V --> R["(d) Recording<br/>events.py + unlocks.py"]
     D --> R
     R --> DB[("SQLite")]
@@ -42,8 +42,10 @@ detection; recording is idempotent so re-delivery is harmless.
 | `sessions.py` | `SessionTracker.recover()` / `poll()`, `playtime_seconds()`. |
 | `events.py` | `record_event()` with idempotency-key dedup. |
 | `rules.py`, `rulesets/default_rules.json` | Declarative Layer 1 JSON rule schema, strict validation (no `eval`/user Python), and pure `evaluate_rules()`. |
-| `unlocks.py` | Transactional recording (`evaluate_database()`, `record_rule_matches()`, `list_unlocks()`) with provenance (`tracker_auto` / `rule_derived` / `rules_engine`). |
-| `cli.py` | `add-game`, `add-rule`, `rename-game`, `list-games`, `scan`, `processes`, `monitor`, `sessions`, `evaluate`, `achievements`, `serve`. |
+| `unlocks.py` | Transactional recording (`evaluate_database()`, `record_rule_matches()`, `record_connector_event()`, `list_unlocks()`) with strict provenance. |
+| `verification.py` | Pure verification/validation (operation (c)) for untrusted connector NDJSON messages (token, schema, size/depth bounds). |
+| `connector.py` | Loopback-only TCP NDJSON server (`127.0.0.1`, per-session 256-bit random token, timeout & connection cap). See `02-connector-protocol.md`. |
+| `cli.py` | `add-game`, `add-rule`, `rename-game`, `list-games`, `scan`, `processes`, `monitor`, `sessions`, `evaluate`, `achievements`, `connector`, `serve`. |
 | `server.py`, `ui/` | Read-only dashboard. |
 | `paths.py` | Default DB location (`%LOCALAPPDATA%\AchievementTracker\tracker.db`, or `$ACHIEVEMENT_TRACKER_DB`). |
 
@@ -92,6 +94,6 @@ Anti-cheat titles (Vanguard, EAC, BattlEye) get process-list detection only.
 
 ## Planned (design only)
 
-- **Connector protocol** (milestone 2): loopback TCP + per-session random token;
-  threat model (spoofed events, local port abuse, token leakage) to be written here first.
-- **Portable mode** (milestone 3): `portable.flag` next to the app selects the base data dir.
+- **Portable mode & backup** (milestone 3): `portable.flag` next to the app selects the base data dir; SQLite online backup API; drive-letter resilience.
+- **UI improvements** (milestone 4): achievement views, live timers, CSRF-protected local editing.
+- **Optional Layer 3 adapters** (milestone 5): Steam Web API, RetroAchievements, plugin manifest isolation.

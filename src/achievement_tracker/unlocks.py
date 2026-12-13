@@ -21,12 +21,30 @@ from typing import Sequence
 
 from .db import transaction
 from .events import record_event
+from .registry import find_game
 from .rules import Rule, RuleMatch, SessionFact, evaluate_rules, load_default_rules
 from .timeutil import Clock, from_iso, to_iso, utc_now
+from .verification import VerifiedConnectorEvent
 
 RULE_SOURCE = "tracker_auto"
 RULE_VERIFICATION_LEVEL = "rule_derived"
 RULE_ORIGIN = "rules_engine"
+
+CONNECTOR_SOURCE = "game_connector"
+CONNECTOR_VERIFICATION_LEVEL = "connector_reported"
+CONNECTOR_ORIGIN = "connector"
+
+
+class UnknownGameError(LookupError):
+    """Connector referenced a game that is not registered in the tracker."""
+
+
+@dataclass(frozen=True)
+class ConnectorRecordResult:
+    event_id: int
+    created: bool
+    unlocked: bool
+    achievement_id: int | None = None
 
 
 @dataclass(frozen=True)
@@ -67,16 +85,23 @@ def load_session_facts(conn: sqlite3.Connection) -> list[SessionFact]:
     ]
 
 
-def _ensure_rule_achievement(
-    conn: sqlite3.Connection, rule: Rule, game_id: int | None, now_iso: str
+def _ensure_achievement(
+    conn: sqlite3.Connection,
+    *,
+    game_id: int | None,
+    source: str,
+    key: str,
+    title: str,
+    description: str | None,
+    now_iso: str,
 ) -> int:
-    """Insert the ``tracker_auto`` achievement definition if missing, returning its id."""
+    """Insert an achievement definition for ``(game_id, source, key)`` if missing."""
     row = conn.execute(
         """
         SELECT id FROM achievements
         WHERE ifnull(game_id, 0) = ifnull(?, 0) AND source = ? AND key = ?
         """,
-        (game_id, RULE_SOURCE, rule.key),
+        (game_id, source, key),
     ).fetchone()
     if row is not None:
         return int(row["id"])
@@ -85,9 +110,100 @@ def _ensure_rule_achievement(
         INSERT INTO achievements (game_id, key, title, description, source, created_at)
         VALUES (?, ?, ?, ?, ?, ?)
         """,
-        (game_id, rule.key, rule.title, rule.description, RULE_SOURCE, now_iso),
+        (game_id, key, title, description, source, now_iso),
     )
     return int(cur.lastrowid)
+
+
+def _ensure_rule_achievement(
+    conn: sqlite3.Connection, rule: Rule, game_id: int | None, now_iso: str
+) -> int:
+    """Insert the ``tracker_auto`` achievement definition if missing, returning its id."""
+    return _ensure_achievement(
+        conn,
+        game_id=game_id,
+        source=RULE_SOURCE,
+        key=rule.key,
+        title=rule.title,
+        description=rule.description,
+        now_iso=now_iso,
+    )
+
+
+def record_connector_event(
+    conn: sqlite3.Connection,
+    event: VerifiedConnectorEvent,
+    *,
+    clock: Clock = utc_now,
+) -> ConnectorRecordResult:
+    """Record a verified connector event (and optional unlock) transactionally.
+
+    Connector unlocks are always tagged ``source = 'game_connector'``,
+    ``verification_level = 'connector_reported'``, ``origin = 'connector'``
+    and can only target already-registered games.
+    """
+    if event.event_type == "ping" or event.game is None or event.idempotency_key is None:
+        raise ValueError("only verified custom_event or achievement_unlock events can be recorded")
+
+    game = find_game(conn, event.game)
+    if game is None:
+        raise UnknownGameError(f"game {event.game!r} is not registered")
+
+    now = clock()
+    now_iso = to_iso(now)
+    occurred = event.occurred_at or now
+    stored_payload = dict(event.payload)
+    if event.achievement_key is not None:
+        stored_payload.setdefault("achievement_key", event.achievement_key)
+    if event.title is not None:
+        stored_payload.setdefault("title", event.title)
+
+    with transaction(conn):
+        event_id, created = record_event(
+            conn,
+            idempotency_key=f"connector:{event.connector_id}:{event.idempotency_key}",
+            event_type=event.event_type,
+            source=f"connector:{event.connector_id}",
+            game_id=game.id,
+            payload=stored_payload,
+            occurred_at=occurred,
+            clock=clock,
+        )
+        if event.event_type != "achievement_unlock":
+            return ConnectorRecordResult(event_id=event_id, created=created, unlocked=False)
+
+        assert event.achievement_key is not None and event.title is not None
+        achievement_id = _ensure_achievement(
+            conn,
+            game_id=game.id,
+            source=CONNECTOR_SOURCE,
+            key=event.achievement_key,
+            title=event.title,
+            description=event.description,
+            now_iso=now_iso,
+        )
+        cur = conn.execute(
+            """
+            INSERT INTO achievement_unlocks
+                (achievement_id, unlocked_at, verification_level, origin, event_id, recorded_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT (achievement_id) DO NOTHING
+            """,
+            (
+                achievement_id,
+                to_iso(occurred),
+                CONNECTOR_VERIFICATION_LEVEL,
+                CONNECTOR_ORIGIN,
+                event_id,
+                now_iso,
+            ),
+        )
+        return ConnectorRecordResult(
+            event_id=event_id,
+            created=created,
+            unlocked=(cur.rowcount == 1),
+            achievement_id=achievement_id,
+        )
 
 
 def record_rule_matches(

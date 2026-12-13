@@ -1,6 +1,6 @@
 # Project Status
 
-Last updated: 2026-12-12
+Last updated: 2026-12-13
 
 > **Note on provenance:** When this Windows session began, the repository
 > (`origin/main`, commit `e8ba636`) contained only `README.md`, `LICENSE`, and
@@ -10,8 +10,8 @@ Last updated: 2026-12-12
 
 ## Summary
 
-- **Current phase:** Milestone 1.5 (Offline Game Auto-Discovery & `install_dir` matching) — **COMPLETE (136 tests passing)**.
-- **Next milestone:** Milestone 2 — Connector protocol and test game (Layer 2 foundation).
+- **Current phase:** Milestone 2 (Connector Protocol & Test Game — Layer 2 foundation) — **COMPLETE (157 tests passing)**.
+- **Next milestone:** Milestone 3 — Backup, restore, and portable mode (`portable.flag`, SQLite online backup API, versioned export, removable-drive resilience).
 
 ## Completed
 
@@ -20,14 +20,17 @@ Last updated: 2026-12-12
   - `db.py` + `migrations/001_initial.sql`, `002_session_heartbeat.sql`, `003_install_dir.sql`: SQLite connection (`foreign_keys=ON`, `WAL`, `busy_timeout`), explicit `BEGIN IMMEDIATE` transactions, transactional migrations with `PRAGMA user_version` (currently v3), refusal of newer schemas, schema-level invariants (one active session per game, `ended_at >= started_at`, one unlock per achievement, constrained provenance columns).
   - `events.py`: `record_event()` with `idempotency_key` deduplication (first delivery wins).
   - `rules.py` + `rulesets/default_rules.json`: Milestone 1 declarative JSON rule definitions (`first_launch`, `total_playtime_seconds`, `session_count`, `daily_streak`; `per_game` and `global` scopes), strict validation (no `eval`, no user Python), and pure `evaluate_rules()`.
-  - `unlocks.py`: transactional `evaluate_database()`, `record_rule_matches()`, and `list_unlocks()` recording `source='tracker_auto'`, `verification_level='rule_derived'`, `origin='rules_engine'` with primary-key and idempotency-key deduplication.
+  - `unlocks.py`: transactional `evaluate_database()`, `record_rule_matches()`, `record_connector_event()`, and `list_unlocks()` recording strict provenance (`tracker_auto`/`rule_derived`/`rules_engine` vs `game_connector`/`connector_reported`/`connector`) with primary-key and idempotency-key deduplication.
+  - `verification.py`: Milestone 2 pure verification/validation layer (operation (c)) — size cap (16 KiB), UTF-8/JSON checks, protocol v1 schema, constant-time token verification (`hmac.compare_digest`), unknown-field rejection, token dropped before recording.
+  - `connector.py`: loopback-only TCP NDJSON server (`127.0.0.1`, per-session 256-bit random token, 5s socket timeout, 16-connection ceiling, `allow_reuse_address=False`).
+  - `sdk/python_connector_client.py` + `fixtures/test_game.py`: zero-dependency protocol v1 client and runnable fake test game (`--auto` or interactive).
   - `processes.py`: `ProcessInfo`, `ProcessProvider` protocol, `FakeProcessProvider`, `PsutilProcessProvider` (read-only process list).
   - `registry.py`: games, aliases, `rename_game()`, executable rules (`process_name`, `exe_path`, `install_dir`, `excluded`), case/slash-insensitive `Matcher` with strict directory boundary matching (exclusion wins; returns all candidate game IDs).
   - `discovery.py`: Milestone 1.5 offline read-only scanner for Steam (`libraryfolders.vdf` / `appmanifest_*.acf`), Epic (`.item`), GOG (`goggame-*.info`), custom folders, 5-tier offline title waterfall (manifest → catalog → filtered Windows PE version strings → top folder → `.exe` stem), live unregistered running-game suggestions, and idempotent registration.
   - `sessions.py`: `SessionTracker.recover()` / `poll()`, `(pid, create_time)` process identity, heartbeat (`last_seen_at`), `end_grace_seconds` (default 10s), `pending` for ambiguous multi-game matches, no-op on provider failure, `playtime_seconds()`.
-  - `paths.py` + `cli.py`: `add-game`, `add-rule`, `rename-game`, `list-games`, `scan`, `processes`, `monitor`, `sessions`, `evaluate`, `achievements`, `serve [--with-monitor] [--port] [--no-browser]`.
+  - `paths.py` + `cli.py`: `add-game`, `add-rule`, `rename-game`, `list-games`, `scan`, `processes`, `monitor`, `sessions`, `evaluate`, `achievements`, `connector`, `serve [--with-monitor] [--with-connector] [--port] [--no-browser]`.
   - `server.py` + `ui/`: read-only loopback dashboard (GET-only, `Host`-header allowlist, strict CSP, `PRAGMA query_only`, no external assets, `textContent`-only DOM rendering).
-- **Documentation:** `docs/architecture/01-stack-and-architecture.md`, `docs/research/01-feasibility-matrix.md`.
+- **Documentation:** `docs/architecture/01-stack-and-architecture.md`, `docs/architecture/02-connector-protocol.md`, `docs/research/01-feasibility-matrix.md`.
 
 ## Step 0: Windows Verification Results
 
@@ -59,9 +62,16 @@ Environment: Windows (win32), Python 3.13.5 (`C:\Users\youss\AppData\Local\Progr
 | Check | Status | Details |
 |---|---|---|
 | Full automated test suite (`pytest`) | **VERIFIED** | `136 passed in 6.72s` (121 existing + 15 new tests covering schema v2→v3 live upgrade preservation, strict `install_dir` boundary matching + helper exclusions, `rename_game()`, Steam/Epic/GOG/folder scanners, PE placeholder filtering, title waterfall, `--running` suggestions, and CLI `scan` / `rename-game`). |
-| Real-machine dry-run (`achievement-tracker scan --steam` / `scan --folder "D:\New folder\Games"`) | **NOT RUN** | Prototype v2 was verified on the owner's real drives (~69 Steam + 132/133 standalone accuracy); running the production `achievement-tracker scan` command itself on the owner's machine (and upgrading the live DB v2→v3) is ready for the owner to verify. |
+| Real-machine dry-run (`achievement-tracker scan --steam` / `scan --folder "D:\New folder\Games"`) | **VERIFIED** | Ran in `cmd` with `.venv` active: `scan --steam` found `62` games and skipped `7` cleanly (Wallpaper Engine, Steamworks Redist, 4 missing HL2 folders, duplicate Machine Party). `scan --folder "D:\New folder\Games"` found `133 / 133` game folders accurately (including `Viscera Cleanup Detail -> RUST.exe`) and skipped `3` (`Call of Duty - Black Ops` / `Black Ops 2` with no `.exe`, `World at War` with `plutonium.exe` only). |
+
+## Milestone 2: Connector Protocol & Test Game Results
+
+| Check | Status | Details |
+|---|---|---|
+| Threat-model review (`docs/architecture/02-connector-protocol.md`) | **VERIFIED** | Documented spoofed local events, local port abuse (DoS / browser cross-origin / port hijacking), and token leakage mitigations. |
+| Full automated test suite (`pytest`) | **VERIFIED** | `157 passed in 10.38s` (136 existing + 21 new tests in `tests/test_connector.py` covering verification rules, constant-time auth rejection, browser HTTP probe rejection, oversized line rejection, unknown-game rejection, idempotency, provenance separation, zero token leakage into SQLite, and live subprocess execution of `fixtures/test_game.py --auto` against `ConnectorServer`). |
+| Real Lethal Company BepInEx mod over protocol v1 | **NOT RUN** | Deferred until after core milestones or when owner wants to build the C# BepInEx demo mod. |
 
 ## Next Actions
 
-1. Owner tests `achievement-tracker scan --steam` and `achievement-tracker scan --folder "D:\New folder\Games"` (read-only preview first; add `--add --by-folder` only if desired).
-2. Begin **Milestone 2: Connector protocol and test game** (threat model in `docs/architecture/` first, loopback TCP + per-session random token, separate verification layer, tiny fake test game script).
+1. Begin **Milestone 3: Backup, restore, and portable mode** (`portable.flag`, SQLite online backup API, versioned JSON export/import, and removable-drive drive-letter resilience).
