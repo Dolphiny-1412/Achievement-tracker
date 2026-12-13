@@ -29,12 +29,18 @@ from datetime import timedelta
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import parse_qs, urlsplit
 
 from .backup import BackupError, backup_database
 from .db import open_database, transaction
+from .discovery import (
+    DEFAULT_FOLDER_EXCLUDED_PROCESSES,
+    steam_library_paths,
+    suggest_running_games,
+)
 from .paths import is_portable
+from .processes import ProcessProvider, ProviderError, PsutilProcessProvider
 from .registry import RegistryError, add_alias, add_executable, add_game, rename_game
 from .rules import compute_rule_progress, load_default_rules
 from .timeutil import Clock, from_iso, to_iso, utc_now
@@ -85,11 +91,18 @@ class DashboardServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = False
 
-    def __init__(self, port: int, db_path: Path, clock: Clock = utc_now) -> None:
+    def __init__(
+        self,
+        port: int,
+        db_path: Path,
+        clock: Clock = utc_now,
+        provider_factory: Callable[[], ProcessProvider] | None = None,
+    ) -> None:
         super().__init__(("127.0.0.1", port), DashboardHandler)
         self.db_path = Path(db_path)
         self.clock = clock
         self.csrf_token = secrets.token_hex(32)
+        self.provider_factory = provider_factory or PsutilProcessProvider
 
     @property
     def allowed_hosts(self) -> set[str]:
@@ -98,11 +111,16 @@ class DashboardServer(ThreadingHTTPServer):
 
 
 def make_server(
-    db_path: str | Path, *, host: str = "127.0.0.1", port: int = 8765, clock: Clock = utc_now
+    db_path: str | Path,
+    *,
+    host: str = "127.0.0.1",
+    port: int = 8765,
+    clock: Clock = utc_now,
+    provider_factory: Callable[[], ProcessProvider] | None = None,
 ) -> DashboardServer:
     if host not in ALLOWED_BIND_HOSTS:
         raise ValueError(f"refusing to bind to {host!r}: the dashboard is loopback-only")
-    return DashboardServer(port, Path(db_path), clock)
+    return DashboardServer(port, Path(db_path), clock, provider_factory=provider_factory)
 
 
 def _read_connection(db_path: Path) -> sqlite3.Connection:
@@ -276,6 +294,52 @@ def build_achievements(conn: sqlite3.Connection, *, game_id: int | None = None) 
     }
 
 
+def build_running_suggestions(
+    conn: sqlite3.Connection,
+    provider: ProcessProvider,
+    *,
+    extra_folders: list[str] | None = None,
+) -> dict[str, Any]:
+    """Read-only snapshot of unregistered running games inside known library roots."""
+    roots: list[Path] = []
+    seen: set[str] = set()
+
+    def _add_root(p: Path) -> None:
+        key = str(p).casefold()
+        if key and key not in seen:
+            seen.add(key)
+            roots.append(p)
+
+    for folder in extra_folders or []:
+        clean = folder.strip()
+        if clean:
+            _add_root(Path(clean))
+    for lib in steam_library_paths():
+        _add_root(lib / "steamapps" / "common")
+    for row in conn.execute(
+        "SELECT DISTINCT install_dir FROM game_executables WHERE install_dir IS NOT NULL"
+    ):
+        parent = Path(row["install_dir"]).parent
+        if parent.name:
+            _add_root(parent)
+
+    procs = provider.list_processes()
+    suggestions = suggest_running_games(conn, procs, search_roots=roots)
+    return {
+        "suggestions": [
+            {
+                "pid": s.pid,
+                "process_name": s.process_name,
+                "exe_path": s.exe_path,
+                "suggested_title": s.suggested_title,
+                "title_source": s.title_source,
+                "install_dir": s.install_dir,
+            }
+            for s in suggestions
+        ]
+    }
+
+
 def _int_param(query: dict[str, list[str]], name: str, default: int, lo: int, hi: int) -> int:
     values = query.get(name)
     if not values:
@@ -342,6 +406,16 @@ class DashboardHandler(BaseHTTPRequestHandler):
         if route == "/api/achievements":
             self._api_read(
                 lambda conn, q: build_achievements(conn, game_id=_optional_int_param(q, "game_id")),
+                parts.query,
+            )
+            return
+        if route == "/api/running-suggestions":
+            self._api_read(
+                lambda conn, q: build_running_suggestions(
+                    conn,
+                    self.server.provider_factory(),
+                    extra_folders=q.get("folder", []),
+                ),
                 parts.query,
             )
             return
@@ -413,6 +487,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     exe = _body_opt_str(body, "exe_path")
                     idir = _body_opt_str(body, "install_dir")
                     alias = _body_opt_str(body, "alias")
+                    with_exclusions = bool(body.get("with_helper_exclusions", False))
                     if not (proc or exe or idir):
                         raise ValueError("provide process_name, exe_path, or install_dir")
                     with transaction(conn):
@@ -420,6 +495,11 @@ class DashboardHandler(BaseHTTPRequestHandler):
                         add_executable(
                             conn, gid, process_name=proc, exe_path=exe, install_dir=idir, clock=self.server.clock
                         )
+                        if idir and with_exclusions:
+                            for helper in DEFAULT_FOLDER_EXCLUDED_PROCESSES:
+                                add_executable(
+                                    conn, gid, process_name=helper, excluded=True, clock=self.server.clock
+                                )
                         if alias:
                             add_alias(conn, gid, alias)
                     self._send_json(HTTPStatus.CREATED, {"ok": True, "game_id": gid, "name": name})
@@ -540,8 +620,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
         except ValueError as exc:
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
             return
-        except sqlite3.Error:
-            self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "database error"})
+        except (ProviderError, sqlite3.Error):
+            self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "backend error"})
             return
         finally:
             conn.close()

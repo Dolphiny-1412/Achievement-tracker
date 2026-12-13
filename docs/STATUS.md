@@ -66,7 +66,7 @@ Environment: Windows (win32), Python 3.13.5 (`C:\Users\youss\AppData\Local\Progr
 | Check | Status | Details |
 |---|---|---|
 | Full automated test suite (`pytest`) | **VERIFIED** | `136 passed in 6.72s` (121 existing + 15 new tests covering schema v2→v3 live upgrade preservation, strict `install_dir` boundary matching + helper exclusions, `rename_game()`, Steam/Epic/GOG/folder scanners, PE placeholder filtering, title waterfall, `--running` suggestions, and CLI `scan` / `rename-game`). |
-| Real-machine dry-run (`achievement-tracker scan --steam` / `scan --folder "D:\New folder\Games"`) | **VERIFIED** | Ran in `cmd` with `.venv` active: `scan --steam` found `62` games and skipped `7` cleanly (Wallpaper Engine, Steamworks Redist, 4 missing HL2 folders, duplicate Machine Party). `scan --folder "D:\New folder\Games"` found `133 / 133` game folders accurately (including `Viscera Cleanup Detail -> RUST.exe`) and skipped `3` (`Call of Duty - Black Ops` / `Black Ops 2` with no `.exe`, `World at War` with `plutonium.exe` only). |
+| Real-machine dry-run (`achievement-tracker scan --steam` / `scan --folder "D:\New folder\Games"` / `scan --running`) | **VERIFIED** | Ran in `cmd` with `.venv` active: `scan --steam` found `62` games and skipped `7` cleanly; `scan --folder "D:\New folder\Games"` found `133 / 133` accurately; `scan --running` live-detected **Phantom Blade Zero** (`PBZ.exe`, title resolved via Windows PE `ProductName`). |
 
 ## Milestone 2: Connector Protocol & Test Game Results
 
@@ -88,7 +88,7 @@ Environment: Windows (win32), Python 3.13.5 (`C:\Users\youss\AppData\Local\Progr
 | Check | Status | Details |
 |---|---|---|
 | Full automated test suite (`pytest`) | **VERIFIED** | `170 passed in 11.26s` (167 existing + 3 comprehensive new test suites in `tests/test_server.py` covering `/api/achievements` + progress fractions, CSRF token + `Origin`/`Sec-Fetch-Site`/`Content-Type`/body-size rejection, and authenticated `add-game`, `rename-game`, `manual-achievement`, `evaluate`, and `backup` actions; all CSP, no-external-URL, and no-`innerHTML` tests remain green). |
-| Visual inspection & interactive click-through in owner's browser (`achievement-tracker serve --with-monitor`) | **NOT RUN** | Ready for owner to open `http://127.0.0.1:8765/` and try the Overview, Achievements, and Manage tabs live. |
+| Visual inspection & interactive click-through in owner's browser (`achievement-tracker serve --with-monitor`) | **PARTIALLY VERIFIED** | Upgraded Overview UI verified in owner's browser (`Mode: installed`, `Idle`, Overview/Achievements/Manage tabs, `Achievements: 2`, `Synced ... (local-only, CSRF enabled)`). Added one-click **Detect Running Games** + **Track Game** panel (`/api/running-suggestions`) with multi-process deduplication; live click-through of Achievements/Manage/Track Game awaits owner test. |
 
 ## Milestone 5: Optional Layer 3 Adapters & Plugin Isolation Results
 

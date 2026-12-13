@@ -51,6 +51,20 @@
         </div>
       </section>
 
+      <section class="detect-bar">
+        <div class="section-head">
+          <div>
+            <h2 class="compact-title">Detect running games</h2>
+            <p class="muted small">Spots unregistered games running from Steam or a custom games folder.</p>
+          </div>
+          <div class="filters">
+            <input id="extra-games-folder" type="text" class="input" placeholder="Extra games folder (e.g. D:\New folder\Games)" aria-label="Extra games folder">
+            <button type="button" id="btn-detect-running" class="btn primary">Detect Running Games</button>
+          </div>
+        </div>
+        <div id="running-suggestions" class="suggest-list"></div>
+      </section>
+
       <section>
         <h2>Last 14 days</h2>
         <p class="muted small">Days are split in this browser's local time; the database stores UTC.</p>

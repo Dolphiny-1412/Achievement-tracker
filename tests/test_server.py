@@ -300,3 +300,60 @@ def test_authenticated_add_rename_manual_achievement_and_backup(server, db_path:
     bkp = json.loads(body3)
     assert bkp["ok"] is True and bkp["size_bytes"] > 0
     assert (db_path.parent / "backups" / bkp["filename"]).is_file()
+
+
+def test_running_suggestions_dedups_multi_process_and_track_adds_exclusions(
+    conn, db_path: Path, clock, tmp_path: Path
+) -> None:
+    games_root = tmp_path / "Games"
+    provider = FakeProcessProvider(
+        [
+            ProcessInfo(101, "PBZ.exe", str(games_root / "Phantom Blade Zero" / "steam" / "PBZ.exe"), 1.0),
+            ProcessInfo(102, "PBZ.exe", str(games_root / "Phantom Blade Zero" / "platform" / "PBZ.exe"), 2.0),
+            ProcessInfo(103, "crashpad_handler.exe", str(games_root / "Phantom Blade Zero" / "crashpad_handler.exe"), 3.0),
+        ]
+    )
+    srv = make_server(db_path, port=0, clock=clock, provider_factory=lambda: provider)
+    thread = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    thread.start()
+    try:
+        from urllib.parse import quote
+
+        st, _, body = request(srv, path=f"/api/running-suggestions?folder={quote(str(games_root))}")
+        assert st == 200
+        sugg = json.loads(body)["suggestions"]
+        # Both PBZ.exe processes collapse into 1 clean suggestion; crashpad_handler is ignored
+        assert len(sugg) == 1
+        assert sugg[0]["suggested_title"] == "Phantom Blade Zero"
+
+        # POST on GET-only running-suggestions -> 405
+        assert request(srv, method="POST", path="/api/running-suggestions")[0] == 405
+
+        # Track it via CSRF action with with_helper_exclusions=True
+        csrf = json.loads(request(srv, path="/api/csrf")[2])["csrf_token"]
+        st_add, _, _ = post_json(
+            srv,
+            "/api/actions/add-game",
+            {
+                "name": sugg[0]["suggested_title"],
+                "install_dir": sugg[0]["install_dir"],
+                "with_helper_exclusions": True,
+            },
+            token=csrf,
+        )
+        assert st_add == 201
+
+        # Now running-suggestions returns empty because Phantom Blade Zero is tracked!
+        st2, _, body2 = request(srv, path=f"/api/running-suggestions?folder={quote(str(games_root))}")
+        assert st2 == 200
+        assert json.loads(body2)["suggestions"] == []
+
+        # Helper exclusions were attached automatically
+        excluded_count = conn.execute(
+            "SELECT count(*) FROM game_executables WHERE excluded = 1"
+        ).fetchone()[0]
+        assert excluded_count >= 5
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=5)

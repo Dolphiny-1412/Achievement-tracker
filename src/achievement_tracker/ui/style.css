@@ -234,6 +234,28 @@ tr:last-child td { border-bottom: none; }
 .btn.primary { background: var(--accent); color: #0a1017; border-color: var(--accent); }
 .btn.primary:hover { filter: brightness(1.08); }
 
+.detect-bar {
+  margin-top: 16px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 14px 16px;
+}
+.compact-title { margin: 0; font-size: 1rem; }
+.suggest-list { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; }
+.suggest-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  background: var(--panel-alt);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+.suggest-info { display: flex; flex-direction: column; gap: 2px; min-width: 220px; }
+
 footer { padding-top: 24px; padding-bottom: 24px; }
 
 @media (max-width: 780px) {

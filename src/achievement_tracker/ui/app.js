@@ -23,11 +23,14 @@ const state = {
   summary: null,
   sessions: null,
   achievements: null,
+  runningSuggestions: null,
   snapshotAtMs: 0,
   gameSearch: "",
   achGameFilter: "all",
   achSourceFilter: "all",
 };
+
+const FOLDER_STORAGE_KEY = "achievement_tracker_extra_folder";
 
 function el(tag, text, className) {
   const node = document.createElement(tag);
@@ -356,6 +359,77 @@ async function refresh() {
   }
 }
 
+function renderRunningSuggestions() {
+  const wrap = document.getElementById("running-suggestions");
+  if (state.runningSuggestions === null) {
+    wrap.replaceChildren();
+    return;
+  }
+  if (state.runningSuggestions.length === 0) {
+    wrap.replaceChildren(el("p", "No unregistered running games detected right now.", "muted small"));
+    return;
+  }
+  wrap.replaceChildren(
+    ...state.runningSuggestions.map((s) => {
+      const item = el("div", null, "suggest-row");
+      const info = el("div", null, "suggest-info");
+      info.appendChild(el("div", s.suggested_title, "ach-title"));
+      const detail = `${s.process_name} · title via ${s.title_source} · ${s.install_dir || s.exe_path}`;
+      info.appendChild(el("div", detail, "small muted"));
+      item.appendChild(info);
+
+      const btn = el("button", "Track Game", "btn primary");
+      btn.type = "button";
+      btn.addEventListener("click", async () => {
+        btn.disabled = true;
+        try {
+          const res = await postAction("/api/actions/add-game", {
+            name: s.suggested_title,
+            install_dir: s.install_dir || null,
+            exe_path: s.install_dir ? null : s.exe_path,
+            with_helper_exclusions: Boolean(s.install_dir),
+          });
+          showToast(`Now tracking "${res.name}" — will appear in Playing now shortly!`, true);
+          state.runningSuggestions = state.runningSuggestions.filter((x) => x !== s);
+          renderRunningSuggestions();
+          await refresh();
+        } catch (err) {
+          btn.disabled = false;
+          showToast(err.message, false);
+        }
+      });
+      item.appendChild(btn);
+      return item;
+    })
+  );
+}
+
+async function detectRunningGames() {
+  const folderInput = document.getElementById("extra-games-folder");
+  const folder = folderInput.value.trim();
+  try {
+    if (folder) localStorage.setItem(FOLDER_STORAGE_KEY, folder);
+    else localStorage.removeItem(FOLDER_STORAGE_KEY);
+  } catch (_e) {
+    // Ignore storage restrictions
+  }
+  const query = folder ? `?folder=${encodeURIComponent(folder)}` : "";
+  const btn = document.getElementById("btn-detect-running");
+  btn.disabled = true;
+  try {
+    const data = await getJson(`/api/running-suggestions${query}`);
+    state.runningSuggestions = data.suggestions || [];
+    renderRunningSuggestions();
+    if (state.runningSuggestions.length > 0) {
+      showToast(`Found ${state.runningSuggestions.length} unregistered running game(s).`, true);
+    }
+  } catch (err) {
+    showToast(`Could not scan running games: ${err.message}`, false);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
 function wireEvents() {
   // Tabs
   for (const btn of document.querySelectorAll(".tab")) {
@@ -374,6 +448,14 @@ function wireEvents() {
     state.gameSearch = e.target.value;
     renderOverview();
   });
+  const folderInput = document.getElementById("extra-games-folder");
+  try {
+    const saved = localStorage.getItem(FOLDER_STORAGE_KEY);
+    if (saved) folderInput.value = saved;
+  } catch (_e) {
+    // Ignore storage restrictions
+  }
+  document.getElementById("btn-detect-running").addEventListener("click", detectRunningGames);
   document.getElementById("ach-game-filter").addEventListener("change", (e) => {
     state.achGameFilter = e.target.value;
     renderAchievements();

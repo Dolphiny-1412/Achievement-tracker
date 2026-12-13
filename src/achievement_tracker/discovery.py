@@ -663,7 +663,7 @@ def suggest_running_games(
     matcher = load_matcher(conn)
     norm_roots = [(r, normalize_path(str(r))) for r in search_roots]
     suggestions: list[RunningSuggestion] = []
-    seen_exes: set[str] = set()
+    seen_keys: set[tuple[str, str]] = set()
 
     for proc in processes:
         if not proc.exe_path:
@@ -674,8 +674,6 @@ def suggest_running_games(
         if is_ignored_exe(exe):
             continue
         norm_exe = normalize_path(proc.exe_path)
-        if norm_exe in seen_exes:
-            continue
 
         matched_folder: Path | None = None
         top_name: str | None = None
@@ -693,8 +691,16 @@ def suggest_running_games(
         if matched_folder is None and proc.name.lower() not in KNOWN_CATALOG:
             continue
 
-        seen_exes.add(norm_exe)
         title, src = resolve_title(exe, top_folder_name=top_name, pe_reader=pe_reader)
+        # Deduplicate multi-process games (e.g. two PBZ.exe binaries in one install dir).
+        dedup_key = (
+            title.casefold(),
+            normalize_path(str(matched_folder)) if matched_folder else norm_exe,
+        )
+        if dedup_key in seen_keys:
+            continue
+        seen_keys.add(dedup_key)
+
         suggestions.append(
             RunningSuggestion(
                 pid=proc.pid,
