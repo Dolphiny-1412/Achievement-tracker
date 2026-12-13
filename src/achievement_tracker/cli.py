@@ -47,7 +47,7 @@ from .plugins import (
     load_enabled_plugins,
     set_plugin_enabled,
 )
-from .processes import ProcessProvider, ProviderError, PsutilProcessProvider
+from .processes import ProcessProvider, ProviderError, default_process_provider
 from .registry import (
     RegistryError,
     add_alias,
@@ -214,7 +214,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None, *, provider_factory: ProviderFactory | None = None) -> int:
     args = build_parser().parse_args(argv)
     db_path: Path = args.db or default_db_path()
-    factory = provider_factory or PsutilProcessProvider
+    factory = provider_factory or default_process_provider
     handler = _COMMANDS[args.command]
     try:
         return handler(args, db_path, factory)

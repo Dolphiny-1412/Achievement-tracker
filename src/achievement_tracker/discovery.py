@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import Any, Iterable, Sequence
 
 from .db import transaction
-from .processes import ProcessInfo
+from .processes import ProcessInfo, is_anticheat_process
 from .registry import (
     add_executable,
     add_game,
@@ -902,7 +902,19 @@ def register_discovered(
             game_id = add_game(conn, g.title, clock=clock)
             if g.steam_appid:
                 set_external_id(conn, game_id, "steam", g.steam_appid, clock=clock)
-            if by_folder or g.primary_exe is None:
+            all_exes = [p for p in ([g.primary_exe] + list(g.candidate_exes)) if p is not None]
+            ac_exes = [p for p in all_exes if is_anticheat_process(p.name)]
+            if ac_exes:
+                # Anti-cheat titles intentionally have exe_path=None (zero-handle
+                # process-list-only detection), so match strictly by process_name.
+                preferred = [p for p in ac_exes if "shipping" in p.name.lower()] or ac_exes
+                added_names: set[str] = set()
+                for exe in preferred:
+                    key = exe.name.lower()
+                    if key not in added_names:
+                        add_executable(conn, game_id, process_name=exe.name, clock=clock)
+                        added_names.add(key)
+            elif by_folder or g.primary_exe is None:
                 add_executable(conn, game_id, install_dir=str(g.install_dir), clock=clock)
                 for helper in DEFAULT_FOLDER_EXCLUDED_PROCESSES:
                     add_executable(conn, game_id, process_name=helper, excluded=True, clock=clock)
