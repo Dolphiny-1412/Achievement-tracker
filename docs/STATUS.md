@@ -120,6 +120,15 @@ Environment: Windows (win32), Python 3.13.5 (`C:\Users\youss\AppData\Local\Progr
 | Portable Windows USB packager (`portable.py`, `__main__.py`, `achievement-tracker build-portable`) | **VERIFIED** | Pure-stdlib 64-bit Windows runtime (`Launch Achievement Tracker.bat`, `achievement-tracker.bat`, `portable.flag`, optional official embeddable Python ZIP extraction with Zip Slip protection + `python*._pth` config, optional online SQLite backup + safe icon copy, never copies secrets/credentials). Subprocess isolation verified in `tests/test_portable_bundle.py`; physical USB drive test on second PC remains **NOT RUN**. |
 | Full automated test suite (`pytest`) | **VERIFIED** | `206 passed` (202 existing + 4 portable USB bundle tests in `tests/test_portable_bundle.py`). |
 
+## Milestone 7: Launcher Integration Surface (`/api/v1`, Playnite/Heroic Bridges) & Standalone Release Packaging
+
+| Check | Status | Details |
+|---|---|---|
+| Read-only Integration API v1 (`/api/v1/health`, `/api/v1/games`, `/api/v1/games/<id>/achievements`, `/?game=<id>`) | **VERIFIED** | Loopback-only, Host-allowlisted, GET-only API returning external IDs, completion %, playtime, provenance, and connector port (never tokens). `serve --with-connector` writes and cleans up `<data_dir>/runtime-connector.json` for local mod/launcher discovery. |
+| Playnite & Heroic integration templates (`integrations/playnite/`, `integrations/heroic/`, `docs/architecture/03-integrations-and-distribution.md`) | **VERIFIED** (files & static checks); live Playnite plugin load **NOT RUN** | Playnite PowerShell Generic Extension looks up games by Steam AppID or title via `/api/v1/games` and opens `/?game=<id>` or displays completion summary; Heroic post-game hook triggers `achievement-tracker evaluate`. |
+| Standalone downloadable Windows ZIP (`build-portable --zip --embed-python-sha256` + `.github/workflows/release-portable.yml`) | **VERIFIED** (automated tests); GitHub Actions tag run **NOT RUN** | Packages standalone folder into `<name>.zip` + `<name>.zip.sha256` with optional SHA-256 verification of the official Windows embeddable Python zip; GitHub Actions workflow runs `pytest`, bundles embedded Python 3.13.5, smoke-tests zero-system-Python execution, and attaches `.zip` + `.sha256` to GitHub Releases on `v*` tags. |
+| Full automated test suite (`pytest`) | **VERIFIED** | `209 passed` (206 existing + 3 integration API / standalone ZIP / bridge tests in `tests/test_integrations_and_standalone.py`). |
+
 ## Next Actions
 
 1. Build the **Lethal Company BepInEx connector demo** (real Layer 2 C# mod speaking Connector Protocol v1 over loopback TCP).

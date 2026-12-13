@@ -16,6 +16,7 @@ Why a dedicated packager:
 
 from __future__ import annotations
 
+import hashlib
 import shutil
 import zipfile
 from dataclasses import dataclass
@@ -101,15 +102,34 @@ class PortableBuildSummary:
     embedded_python: bool
     database_copied: bool
     icons_copied: int
+    zip_path: Path | None = None
+    zip_sha256: str | None = None
 
 
 def _package_source_dir() -> Path:
     return Path(__file__).resolve().parent
 
 
-def _extract_embed_python(zip_path: Path, runtime_dir: Path) -> None:
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _extract_embed_python(
+    zip_path: Path, runtime_dir: Path, *, expected_sha256: str | None = None
+) -> None:
     if not zip_path.is_file():
         raise PortableBuildError(f"embeddable Python zip not found: {zip_path}")
+    if expected_sha256 is not None:
+        actual = _sha256_file(zip_path).lower()
+        want = expected_sha256.strip().lower()
+        if actual != want:
+            raise PortableBuildError(
+                f"embeddable Python SHA-256 mismatch: expected {want}, got {actual}"
+            )
     runtime_dir.mkdir(parents=True, exist_ok=True)
     resolved_root = runtime_dir.resolve()
     try:
@@ -158,12 +178,28 @@ def _copy_icons(src_icons_dir: Path, dst_icons_dir: Path) -> int:
     return copied
 
 
+def _zip_bundle(bundle_dir: Path) -> tuple[Path, str]:
+    zip_path = bundle_dir.with_suffix(".zip")
+    root_name = bundle_dir.name
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for file_path in sorted(bundle_dir.rglob("*")):
+            if file_path.is_file():
+                rel = file_path.relative_to(bundle_dir).as_posix()
+                zf.write(file_path, f"{root_name}/{rel}")
+    digest = _sha256_file(zip_path)
+    sha_file = zip_path.with_name(f"{zip_path.name}.sha256")
+    sha_file.write_text(f"{digest}  {zip_path.name}\n", encoding="utf-8")
+    return zip_path, digest
+
+
 def build_portable_bundle(
     output_dir: str | Path,
     *,
     python_embed_zip: Path | None = None,
+    python_embed_sha256: str | None = None,
     include_db_path: Path | None = None,
     include_icons: bool = False,
+    make_zip: bool = False,
     overwrite: bool = False,
 ) -> PortableBuildSummary:
     """Create a self-contained portable Windows bundle in ``output_dir``."""
@@ -205,7 +241,9 @@ def build_portable_bundle(
         runtime_dir = out / "runtime"
         if runtime_dir.exists():
             shutil.rmtree(runtime_dir)
-        _extract_embed_python(Path(python_embed_zip), runtime_dir)
+        _extract_embed_python(
+            Path(python_embed_zip), runtime_dir, expected_sha256=python_embed_sha256
+        )
         embedded = True
 
     # 4. Optional live online SQLite backup + cached icons (never secrets!)
@@ -222,9 +260,16 @@ def build_portable_bundle(
         if include_icons:
             icons_copied = _copy_icons(src_db.parent / "cache" / "icons", data_dir / "cache" / "icons")
 
+    zip_path: Path | None = None
+    zip_sha256: str | None = None
+    if make_zip:
+        zip_path, zip_sha256 = _zip_bundle(out)
+
     return PortableBuildSummary(
         output_dir=out,
         embedded_python=embedded,
         database_copied=db_copied,
         icons_copied=icons_copied,
+        zip_path=zip_path,
+        zip_sha256=zip_sha256,
     )
