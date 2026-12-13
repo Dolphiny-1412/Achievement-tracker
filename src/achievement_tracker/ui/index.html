@@ -165,6 +165,41 @@
     <div id="tab-manage" class="tab-panel hidden">
       <div class="manage-grid">
         <section class="panel">
+          <h2>Scan &amp; Register Games</h2>
+          <p class="muted small">Offline auto-discovery for Steam, Epic v1/v2, and custom game folders — no account or internet needed.</p>
+          <form id="form-scan-library" class="stack">
+            <div class="check-row">
+              <label class="inline-check"><input type="checkbox" name="steam" checked> Steam libraries</label>
+              <label class="inline-check"><input type="checkbox" name="epic" checked> Epic Games</label>
+            </div>
+            <label>Custom games folder (optional)
+              <input name="folder" id="scan-custom-folder" class="input" placeholder="e.g. D:\New folder\Games">
+            </label>
+            <div class="btn-row">
+              <button type="button" id="btn-scan-preview" class="btn">Preview Scan</button>
+              <button type="submit" class="btn primary">Scan &amp; Register</button>
+            </div>
+            <p id="scan-info" class="muted small"></p>
+          </form>
+        </section>
+
+        <section class="panel">
+          <h2>Offline Steam Sync &amp; Icons</h2>
+          <p class="muted small">Reads Steam's local <code>appcache\stats</code> cache offline (no API key, works even on Private profiles).</p>
+          <div class="stack">
+            <button type="button" id="btn-steam-local" class="btn primary">Sync Local Steam Achievements (Keyless)</button>
+            <button type="button" id="btn-sync-icons" class="btn">Cache Missing Icons (up to 200)</button>
+            <p id="sync-info" class="muted small"></p>
+          </div>
+        </section>
+
+        <section class="panel">
+          <h2>Optional Plugins (Layer 3)</h2>
+          <p class="muted small">Read-only platform adapters are disabled by default. Secrets stay in Windows Credential Manager (never stored here).</p>
+          <div id="plugin-list" class="stack"></div>
+        </section>
+
+        <section class="panel">
           <h2>Add game</h2>
           <p class="muted small">Provide at least one match rule (process name, executable path, or install folder).</p>
           <form id="form-add-game" class="stack">

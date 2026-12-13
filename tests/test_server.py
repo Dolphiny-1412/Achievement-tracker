@@ -427,3 +427,58 @@ def test_large_library_summary_and_paginated_achievement_search(conn, server, cl
     assert page2["has_more"] is False
     assert len(page2["catalog"]) == 1
     assert page2["catalog"][0]["unlocked"] is False
+
+
+def test_manage_scan_plugins_and_offline_steam_actions(
+    server, tmp_path: Path, monkeypatch
+) -> None:
+    csrf = json.loads(request(server, path="/api/csrf")[2])["csrf_token"]
+
+    # 1. Plugins status reports disabled-by-default and never leaks secret values
+    monkeypatch.setenv("STEAM_API_KEY", "super-secret-value-never-expose")
+    st, _, body = request(server, path="/api/plugins-status")
+    assert st == 200
+    assert b"super-secret-value-never-expose" not in body
+    plugins = {p["id"]: p for p in json.loads(body)["plugins"]}
+    assert plugins["steam"]["enabled"] is False
+    assert plugins["steam"]["secret_configured"] is True
+
+    # Toggle plugin via CSRF-authenticated POST
+    assert post_json(server, "/api/actions/toggle-plugin", {"plugin_id": "steam", "enabled": True}, token=None)[0] == 403
+    st, _, _ = post_json(server, "/api/actions/toggle-plugin", {"plugin_id": "steam", "enabled": True}, token=csrf)
+    assert st == 200
+    plugins_after = {p["id"]: p for p in json.loads(request(server, path="/api/plugins-status")[2])["plugins"]}
+    assert plugins_after["steam"]["enabled"] is True
+
+    # 2. Scan custom folder preview + register
+    games_dir = tmp_path / "MyGames"
+    exe = games_dir / "Cool Indie" / "CoolIndie.exe"
+    exe.parent.mkdir(parents=True)
+    exe.write_bytes(b"MZ" + b"\x00" * 32)
+
+    st, _, prev_body = post_json(
+        server,
+        "/api/actions/scan-library",
+        {"steam": False, "epic": False, "folder": str(games_dir), "add": False},
+        token=csrf,
+    )
+    assert st == 200
+    prev = json.loads(prev_body)
+    assert prev["found"] == 1 and prev["added"] == 0
+
+    st, _, add_body = post_json(
+        server,
+        "/api/actions/scan-library",
+        {"steam": False, "epic": False, "folder": str(games_dir), "add": True},
+        token=csrf,
+    )
+    assert st == 200
+    added = json.loads(add_body)
+    assert added["found"] == 1 and added["added"] == 1
+
+    # 3. Offline Steam sync & icon sync endpoints work cleanly with empty Steam links
+    st, _, ls_body = post_json(server, "/api/actions/import-steam-local", {}, token=csrf)
+    assert st == 200 and json.loads(ls_body)["ok"] is True
+
+    st, _, ic_body = post_json(server, "/api/actions/sync-icons", {"limit": 50}, token=csrf)
+    assert st == 200 and json.loads(ic_body)["downloaded"] == 0

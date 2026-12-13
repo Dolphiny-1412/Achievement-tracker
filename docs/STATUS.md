@@ -128,13 +128,10 @@ Environment: Windows (win32), Python 3.13.5 (`C:\Users\youss\AppData\Local\Progr
 | Playnite & Heroic integration templates (`integrations/playnite/`, `integrations/heroic/`, `docs/architecture/03-integrations-and-distribution.md`) | **VERIFIED** (files & static checks); live Playnite plugin load **NOT RUN** | Playnite PowerShell Generic Extension looks up games by Steam AppID or title via `/api/v1/games` and opens `/?game=<id>` or displays completion summary; Heroic post-game hook triggers `achievement-tracker evaluate`. |
 | Standalone downloadable Windows ZIP (`build-portable --zip --embed-python-sha256` + `.github/workflows/release-portable.yml`) | **VERIFIED** (automated tests); GitHub Actions tag run **NOT RUN** | Packages standalone folder into `<name>.zip` + `<name>.zip.sha256` with optional SHA-256 verification of the official Windows embeddable Python zip; GitHub Actions workflow runs `pytest`, bundles embedded Python 3.13.5, smoke-tests zero-system-Python execution, and attaches `.zip` + `.sha256` to GitHub Releases on `v*` tags. |
 | Keyless offline local Steam `.bin` reader (`steam_local.py`, `achievement-tracker import-steam-local`) | **VERIFIED** | Pure-Python Valve binary VDF parser reading `<Steam>\appcache\stats\UserGameStatsSchema_<appid>.bin` + `UserGameStats_<acct>_<appid>.bin` with zero API key, zero network, and Private-profile support. Verified live on owner's Steam cache (*ELDEN RING NIGHTREIGN* `37/37`, *Phantom Blade Zero* `8/66`, *Red Dead Redemption 2* `51` catalog defs, *Hollow Knight* `63` defs with blank gray icons cleaned). |
-| Full automated test suite (`pytest`) | **VERIFIED** | `212 passed` (209 existing + 3 binary VDF & offline Steam import tests in `tests/test_steam_local.py`). |
+| Manage tab one-click Scan, Offline Steam Sync, Icon Cache & Plugins UI (`server.py`, `ui/`) | **VERIFIED** (automated); live browser click-through **NOT RUN** | Added CSRF-protected `POST /api/actions/scan-library`, `import-steam-local`, `sync-icons`, `toggle-plugin`, and read-only `GET /api/plugins-status` (never exposes secret values), plus `README.md` updated for standalone & developer setup. |
+| Full automated test suite (`pytest`) | **VERIFIED** | `213 passed` (212 existing + Manage scan/plugins/sync CSRF test suite in `tests/test_server.py`). |
 
 ## Next Actions
 
-1. Optionally run `achievement-tracker import-steam-local --all` to pick up any newer local Steam unlocks offline (e.g. your 3 newest *Phantom Blade Zero* achievements).
-2. Decide next step:
-   - **Push local commits to GitHub** (and optionally tag `v0.1.0` to trigger the standalone Windows ZIP release build)
-   - **Optional Epic Games Layer 3 achievement adapter**
-   - **Careful live test of zero-handle anti-cheat detection** (Fortnite first, VALORANT last)
-   - **UI Onboarding polish** (one-click Scan / Sync buttons inside the Manage tab)
+1. Review `git log` / `README.md` and push local `main` to GitHub (`origin/main`) when owner gives the go-ahead — optionally tag `v0.1.0` to trigger GitHub Actions to build `AchievementTracker-Portable-win64.zip`.
+2. Optional future work: Xbox (`scan --xbox` + OpenXBL/OAuth adapter), Epic Games Layer 3 adapter, careful live anti-cheat detection test (Fortnite first, VALORANT last), and physical USB stick test on Windows 10 desktop.

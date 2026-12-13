@@ -34,23 +34,40 @@ from urllib.parse import parse_qs, urlsplit
 
 from . import __version__
 from .backup import BackupError, backup_database
+from .credentials import KNOWN_SECRETS, resolve_secret
 from .db import open_database, transaction
 from .discovery import (
     DEFAULT_FOLDER_EXCLUDED_PROCESSES,
+    register_discovered,
+    scan_epic,
+    scan_folder,
+    scan_steam,
     steam_library_paths,
     suggest_running_games,
 )
-from .icons import MIME_BY_EXT, is_safe_cached_relpath
+from .icons import MIME_BY_EXT, cache_icons_for_database, is_safe_cached_relpath
 from .paths import is_portable
+from .plugins import BUILTIN_MANIFESTS, load_enabled_plugins, set_plugin_enabled
 from .processes import ProcessProvider, ProviderError, default_process_provider
-from .registry import RegistryError, add_alias, add_executable, add_game, rename_game
+from .registry import (
+    RegistryError,
+    add_alias,
+    add_executable,
+    add_game,
+    list_external_ids,
+    list_games,
+    rename_game,
+    set_external_id,
+)
 from .rules import compute_rule_progress, load_default_rules
+from .steam_local import LocalSteamError, read_local_steam_achievements
 from .timeutil import Clock, from_iso, to_iso, utc_now
 from .unlocks import (
     UnknownGameError,
     evaluate_database,
     list_unlocks,
     load_session_facts,
+    record_imported_achievements,
     record_manual_achievement,
 )
 
@@ -84,8 +101,17 @@ ACTION_ROUTES = frozenset(
         "/api/actions/manual-achievement",
         "/api/actions/evaluate",
         "/api/actions/backup",
+        "/api/actions/scan-library",
+        "/api/actions/import-steam-local",
+        "/api/actions/sync-icons",
+        "/api/actions/toggle-plugin",
     }
 )
+_PLUGIN_SECRETS = {
+    "steam": "steam_api_key",
+    "psn": "psn_npsso",
+    "retroachievements": "ra_api_key",
+}
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
 
 
@@ -704,6 +730,26 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
             self._api_read(_handle_achievements, parts.query)
             return
+        if route == "/api/plugins-status":
+            data_dir = self.server.db_path.parent
+            enabled_set = load_enabled_plugins(data_dir)
+            items = []
+            for pid, manifest in sorted(BUILTIN_MANIFESTS.items()):
+                sec_name = _PLUGIN_SECRETS.get(pid)
+                sec_ok = bool(sec_name and resolve_secret(sec_name) is not None)
+                items.append(
+                    {
+                        "id": pid,
+                        "name": manifest.name,
+                        "enabled": pid in enabled_set,
+                        "permissions": list(manifest.permissions),
+                        "secret_name": sec_name,
+                        "secret_env": KNOWN_SECRETS.get(sec_name) if sec_name else None,
+                        "secret_configured": sec_ok,
+                    }
+                )
+            self._send_json(HTTPStatus.OK, {"plugins": items})
+            return
         if route == "/api/running-suggestions":
             self._api_read(
                 lambda conn, q: build_running_suggestions(
@@ -870,9 +916,133 @@ class DashboardHandler(BaseHTTPRequestHandler):
                         },
                     )
                     return
+
+                if route == "/api/actions/scan-library":
+                    do_steam = bool(body.get("steam", False))
+                    do_epic = bool(body.get("epic", False))
+                    folder_raw = _body_opt_str(body, "folder")
+                    do_add = bool(body.get("add", False))
+                    by_folder = bool(body.get("by_folder", True))
+                    if not (do_steam or do_epic or folder_raw):
+                        raise ValueError("select Steam, Epic, or provide a games folder")
+
+                    discovered = []
+                    skipped_count = 0
+                    if do_steam:
+                        r = scan_steam()
+                        discovered.extend(r.games)
+                        skipped_count += len(r.skipped)
+                    if do_epic:
+                        r = scan_epic()
+                        discovered.extend(r.games)
+                        skipped_count += len(r.skipped)
+                    if folder_raw:
+                        folder_path = Path(folder_raw)
+                        if not folder_path.is_dir():
+                            raise ValueError(f"folder not found: {folder_raw}")
+                        r = scan_folder(folder_path)
+                        discovered.extend(r.games)
+                        skipped_count += len(r.skipped)
+
+                    added_count = 0
+                    already_count = 0
+                    if do_add and discovered:
+                        reg = register_discovered(
+                            conn, discovered, by_folder=by_folder, clock=self.server.clock
+                        )
+                        added_count = len(reg.added)
+                        already_count = len(reg.already_registered)
+                        skipped_count += len(reg.skipped)
+
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "found": len(discovered),
+                            "added": added_count,
+                            "already_registered": already_count,
+                            "skipped": skipped_count,
+                            "sample": [
+                                {"title": g.title, "launcher": g.launcher}
+                                for g in discovered[:20]
+                            ],
+                        },
+                    )
+                    return
+
+                if route == "/api/actions/import-steam-local":
+                    names_by_id = {g.id: g.name for g in list_games(conn)}
+                    targets = [
+                        (link.game_id, names_by_id[link.game_id], link.external_id)
+                        for link in list_external_ids(conn)
+                        if link.platform == "steam" and link.game_id in names_by_id
+                    ]
+                    synced = missing = defs = newly = already = 0
+                    for gid, _gname, aid in targets:
+                        items = read_local_steam_achievements(aid)
+                        if not items:
+                            missing += 1
+                            continue
+                        set_external_id(conn, gid, "steam", aid, clock=self.server.clock)
+                        res = record_imported_achievements(
+                            conn,
+                            game_id=gid,
+                            items=items,
+                            source="platform_import",
+                            origin="platform_import",
+                            verification_level="platform_verified",
+                            adapter_id="steam",
+                            clock=self.server.clock,
+                        )
+                        synced += 1
+                        defs += res.definitions_seen
+                        newly += res.newly_unlocked
+                        already += res.already_unlocked
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "synced_games": synced,
+                            "missing_cache": missing,
+                            "definitions": defs,
+                            "newly_unlocked": newly,
+                            "already_unlocked": already,
+                        },
+                    )
+                    return
+
+                if route == "/api/actions/sync-icons":
+                    raw_limit = body.get("limit", 200)
+                    if isinstance(raw_limit, bool) or not isinstance(raw_limit, int) or not 1 <= raw_limit <= 500:
+                        raise ValueError("limit must be an integer between 1 and 500")
+                    res = cache_icons_for_database(
+                        conn,
+                        cache_dir=self.server.db_path.parent / "cache" / "icons",
+                        limit=raw_limit,
+                    )
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "downloaded": res.downloaded,
+                            "already_cached": res.already_cached,
+                            "failed": res.failed,
+                            "sample_error": res.sample_error,
+                        },
+                    )
+                    return
+
+                if route == "/api/actions/toggle-plugin":
+                    pid = _body_str(body, "plugin_id").lower()
+                    if pid not in BUILTIN_MANIFESTS:
+                        raise ValueError(f"unknown plugin {pid!r}")
+                    enabled = bool(body.get("enabled"))
+                    set_plugin_enabled(self.server.db_path.parent, pid, enabled)
+                    self._send_json(HTTPStatus.OK, {"ok": True, "plugin_id": pid, "enabled": enabled})
+                    return
             finally:
                 conn.close()
-        except (RegistryError, UnknownGameError, ValueError) as exc:
+        except (RegistryError, UnknownGameError, LocalSteamError, ValueError) as exc:
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
         except BackupError as exc:
             self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})

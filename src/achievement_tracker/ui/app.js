@@ -471,6 +471,55 @@ function switchTab(target) {
   if (target === "achievements" && !state.achievements) {
     fetchAchievements().catch((err) => showToast(err.message, false));
   }
+  if (target === "manage") {
+    loadPluginsStatus().catch(() => {});
+  }
+}
+
+async function loadPluginsStatus() {
+  const wrap = document.getElementById("plugin-list");
+  if (!wrap) return;
+  const data = await getJson("/api/plugins-status");
+  const plugins = data.plugins || [];
+  if (plugins.length === 0) {
+    wrap.replaceChildren(el("p", "No plugins available.", "muted small"));
+    return;
+  }
+  wrap.replaceChildren(
+    ...plugins.map((p) => {
+      const item = el("div", null, "plugin-row");
+      const left = el("div", null, "ach-body");
+      left.appendChild(el("div", p.name, "ach-title"));
+      const meta = el("div", null, "ach-meta");
+      meta.appendChild(el("span", p.enabled ? "Enabled" : "Disabled", `badge ${p.enabled ? "src-platform_import" : "muted"}`));
+      if (p.secret_name) {
+        meta.appendChild(
+          el("span", p.secret_configured ? "Secret configured" : "Secret not set", "badge muted")
+        );
+      }
+      left.appendChild(meta);
+      item.appendChild(left);
+
+      const btn = el("button", p.enabled ? "Disable" : "Enable", "btn");
+      btn.type = "button";
+      btn.addEventListener("click", async () => {
+        btn.disabled = true;
+        try {
+          await postAction("/api/actions/toggle-plugin", {
+            plugin_id: p.id,
+            enabled: !p.enabled,
+          });
+          showToast(`${p.name} ${!p.enabled ? "enabled" : "disabled"}.`, true);
+          await loadPluginsStatus();
+        } catch (err) {
+          btn.disabled = false;
+          showToast(err.message, false);
+        }
+      });
+      item.appendChild(btn);
+      return item;
+    })
+  );
 }
 
 function openGameAchievements(gameId) {
@@ -689,6 +738,74 @@ function wireEvents() {
       showToast(msg, true);
     } catch (err) {
       showToast(err.message, false);
+    }
+  });
+
+  const runLibraryScan = async (doAdd) => {
+    const form = document.getElementById("form-scan-library");
+    const fd = new FormData(form);
+    const info = document.getElementById("scan-info");
+    info.textContent = doAdd ? "Scanning and registering games..." : "Scanning...";
+    try {
+      const res = await postAction("/api/actions/scan-library", {
+        steam: fd.get("steam") !== null,
+        epic: fd.get("epic") !== null,
+        folder: (fd.get("folder") || "").toString().trim() || null,
+        add: doAdd,
+        by_folder: true,
+      });
+      const msg = doAdd
+        ? `Found ${res.found} game(s): registered ${res.added} new, ${res.already_registered} already tracked.`
+        : `Preview found ${res.found} game(s) (${res.skipped} skipped). Click "Scan & Register" to add them.`;
+      info.textContent = msg;
+      showToast(msg, true);
+      if (doAdd) await refresh({ forceAchievements: true });
+    } catch (err) {
+      info.textContent = err.message;
+      showToast(err.message, false);
+    }
+  };
+  document.getElementById("btn-scan-preview").addEventListener("click", () => runLibraryScan(false));
+  document.getElementById("form-scan-library").addEventListener("submit", (e) => {
+    e.preventDefault();
+    runLibraryScan(true);
+  });
+
+  document.getElementById("btn-steam-local").addEventListener("click", async (e) => {
+    const btn = e.currentTarget;
+    const info = document.getElementById("sync-info");
+    btn.disabled = true;
+    info.textContent = "Reading local Steam appcache/stats files offline...";
+    try {
+      const res = await postAction("/api/actions/import-steam-local", {});
+      const msg = `Local Steam sync: ${res.synced_games} game(s), ${res.definitions} achievements, ${res.newly_unlocked} newly unlocked (${res.already_unlocked} already unlocked).`;
+      info.textContent = msg;
+      showToast(msg, true);
+      await refresh({ forceAchievements: true });
+    } catch (err) {
+      info.textContent = err.message;
+      showToast(err.message, false);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  document.getElementById("btn-sync-icons").addEventListener("click", async (e) => {
+    const btn = e.currentTarget;
+    const info = document.getElementById("sync-info");
+    btn.disabled = true;
+    info.textContent = "Caching missing achievement icons...";
+    try {
+      const res = await postAction("/api/actions/sync-icons", { limit: 200 });
+      const msg = `Icons cached: ${res.downloaded} downloaded, ${res.already_cached} already cached, ${res.failed} failed.`;
+      info.textContent = msg;
+      showToast(msg, true);
+      await refresh({ forceAchievements: true });
+    } catch (err) {
+      info.textContent = err.message;
+      showToast(err.message, false);
+    } finally {
+      btn.disabled = false;
     }
   });
 
