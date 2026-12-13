@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Callable, Sequence
 
 from . import __version__
-from .adapters import AdapterError
+from .adapters import AdapterError, PrivacyBlockedError
 from .adapters.psn import import_psn_json_file, sync_psn_account
 from .adapters.retroachievements import fetch_retroachievements
 from .adapters.steam import fetch_steam_achievements, fetch_steam_schema_only
@@ -736,8 +736,9 @@ def _cmd_import_steam(args, db_path: Path, _factory) -> int:
                 app_id = steam_links[0].external_id
             targets.append((game.id, game.name, str(app_id)))
 
-        total_defs = total_new = total_already = synced_games = skipped_games = 0
+        total_defs = total_new = total_already = synced_games = catalog_only_games = skipped_games = 0
         for gid, gname, aid in targets:
+            is_catalog_only = False
             try:
                 items = fetch_steam_achievements(
                     api_key=api_key,
@@ -745,8 +746,27 @@ def _cmd_import_steam(args, db_path: Path, _factory) -> int:
                     app_id=aid,
                     data_dir=default_data_dir(),
                 )
+            except PrivacyBlockedError:
+                if not args.all:
+                    raise
+                # Steam returns per-game HTTP 403 ("Profile is not public") for
+                # family-shared, unowned, or individually hidden games even when
+                # the profile is Public. Keep going and fall back to schema-only.
+                try:
+                    items = fetch_steam_schema_only(
+                        api_key=api_key,
+                        app_id=aid,
+                        data_dir=default_data_dir(),
+                    )
+                except AdapterError:
+                    skipped_games += 1
+                    continue
+                if not items:
+                    skipped_games += 1
+                    continue
+                is_catalog_only = True
             except AdapterError as exc:
-                if args.all and "not public" not in str(exc).lower() and "403" not in str(exc):
+                if args.all and "rejected the api key" not in str(exc).lower():
                     skipped_games += 1
                     continue
                 raise
@@ -760,7 +780,10 @@ def _cmd_import_steam(args, db_path: Path, _factory) -> int:
                 verification_level="platform_verified",
                 adapter_id="steam",
             )
-            synced_games += 1
+            if is_catalog_only:
+                catalog_only_games += 1
+            else:
+                synced_games += 1
             total_defs += summary.definitions_seen
             total_new += summary.newly_unlocked
             total_already += summary.already_unlocked
@@ -779,8 +802,13 @@ def _cmd_import_steam(args, db_path: Path, _factory) -> int:
         conn.close()
 
     if args.all:
+        parts = [f"{synced_games} synced"]
+        if catalog_only_games:
+            parts.append(f"{catalog_only_games} private/unowned (catalog only)")
+        if skipped_games:
+            parts.append(f"{skipped_games} without Steam achievements")
         print(
-            f"Steam import across {synced_games} game(s) ({skipped_games} without Steam achievements): "
+            f"Steam import ({', '.join(parts)}): "
             f"{total_defs} definitions, {total_new} newly unlocked, {total_already} already unlocked"
         )
     else:
@@ -793,6 +821,8 @@ def _cmd_import_steam(args, db_path: Path, _factory) -> int:
             f"icons cached: {icon_summary.downloaded} downloaded, "
             f"{icon_summary.already_cached} already cached, {icon_summary.failed} failed"
         )
+        if icon_summary.sample_error:
+            print(f"  sample icon error: {icon_summary.sample_error}")
     return 0
 
 

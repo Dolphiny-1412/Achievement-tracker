@@ -342,3 +342,51 @@ def test_validate_secret_shape_catches_extra_text() -> None:
     assert _validate_secret_shape("psn_npsso", '{"npsso":"' + "B" * 64 + '"}') == "B" * 64
     with pytest.raises(ValueError, match="64 letters/digits"):
         _validate_secret_shape("psn_npsso", "not-a-token")
+
+
+def test_cli_import_steam_all_falls_back_to_schema_on_per_game_privacy(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    from achievement_tracker import cli as cli_mod
+    from achievement_tracker.db import open_database
+    from achievement_tracker.plugins import ImportedAchievement
+    from achievement_tracker.registry import set_external_id
+
+    monkeypatch.setenv(paths.ENV_APP_DIR, str(tmp_path))
+    (tmp_path / paths.PORTABLE_FLAG_NAME).write_text("", encoding="utf-8")
+    monkeypatch.setenv("STEAM_API_KEY", "a" * 32)
+    db_file = tmp_path / "data" / "tracker.db"
+    conn = open_database(db_file)
+    try:
+        g_pub = add_game(conn, "Public Game")
+        g_priv = add_game(conn, "Shared Game")
+        set_external_id(conn, g_pub, "steam", "100")
+        set_external_id(conn, g_priv, "steam", "200")
+    finally:
+        conn.close()
+
+    def fake_fetch(*, api_key, steam_id, app_id, data_dir):
+        if str(app_id) == "200":
+            raise PrivacyBlockedError("Steam returned HTTP 403")
+        return [
+            ImportedAchievement(
+                key="pub_1", title="Public Ach", description=None, achieved=True, platform="steam"
+            )
+        ]
+
+    def fake_schema(*, api_key, app_id, data_dir):
+        assert str(app_id) == "200"
+        return [
+            ImportedAchievement(
+                key="priv_1", title="Catalog Ach", description=None, achieved=False, platform="steam"
+            )
+        ]
+
+    monkeypatch.setattr(cli_mod, "fetch_steam_achievements", fake_fetch)
+    monkeypatch.setattr(cli_mod, "fetch_steam_schema_only", fake_schema)
+
+    assert cli_main(["--db", str(db_file), "import-steam", "--all", "--steam-id", "76561198000000000"]) == 0
+    out = capsys.readouterr().out
+    assert "1 synced" in out
+    assert "1 private/unowned (catalog only)" in out
+    assert "2 definitions, 1 newly unlocked" in out
