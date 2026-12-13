@@ -657,6 +657,27 @@ def _cmd_plugin(args, _db_path: Path, _factory) -> int:
     return 0
 
 
+def _validate_secret_shape(name: str, raw: str) -> str:
+    """Sanity-check known API key shapes without ever echoing the secret."""
+    val = raw.strip()
+    if name == "psn_npsso":
+        from .adapters.psn import _extract_npsso
+
+        val = _extract_npsso(val)
+        if len(val) != 64 or not val.isalnum():
+            raise ValueError(
+                f"psn_npsso should be 64 letters/digits (got {len(val)} chars); "
+                "copy ONLY the npsso token from ca.account.sony.com/api/v1/ssocookie"
+            )
+    elif name == "steam_api_key":
+        if len(val) != 32 or not all(c in "0123456789abcdefABCDEF" for c in val):
+            raise ValueError(
+                f"steam_api_key should be 32 hex characters (got {len(val)} chars); "
+                "copy ONLY the Key value from steamcommunity.com/dev/apikey (no 'Key:' label or URL)"
+            )
+    return val
+
+
 def _cmd_secret(args, _db_path: Path, _factory) -> int:
     store = default_credential_store()
     if args.action == "status":
@@ -670,8 +691,9 @@ def _cmd_secret(args, _db_path: Path, _factory) -> int:
         val = getpass.getpass(f"Enter secret for {args.name} (input hidden): ").strip()
         if not val:
             raise ValueError("secret must not be empty")
+        val = _validate_secret_shape(args.name, val)
         store.set(args.name, val)
-        print(f"saved {args.name!r} to OS credential store")
+        print(f"saved {args.name!r} to OS credential store ({len(val)} chars)")
         return 0
     removed = store.delete(args.name)
     print(f"deleted {args.name!r}" if removed else f"{args.name!r} was not stored")

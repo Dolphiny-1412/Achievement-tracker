@@ -330,3 +330,15 @@ def test_cli_plugin_enable_disable_and_list(tmp_path: Path, monkeypatch, capsys)
 
     assert cli_main(["plugin", "disable", "steam"]) == 0
     assert "disabled" in capsys.readouterr().out
+
+
+def test_validate_secret_shape_catches_extra_text() -> None:
+    from achievement_tracker.cli import _validate_secret_shape
+
+    assert _validate_secret_shape("steam_api_key", "a" * 32) == "a" * 32
+    with pytest.raises(ValueError, match="32 hex"):
+        _validate_secret_shape("steam_api_key", "Key: " + "a" * 32)
+
+    assert _validate_secret_shape("psn_npsso", '{"npsso":"' + "B" * 64 + '"}') == "B" * 64
+    with pytest.raises(ValueError, match="64 letters/digits"):
+        _validate_secret_shape("psn_npsso", "not-a-token")
