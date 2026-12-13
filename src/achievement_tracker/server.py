@@ -41,7 +41,7 @@ from .discovery import (
 )
 from .icons import MIME_BY_EXT, is_safe_cached_relpath
 from .paths import is_portable
-from .processes import ProcessProvider, ProviderError, PsutilProcessProvider
+from .processes import ProcessProvider, ProviderError, default_process_provider
 from .registry import RegistryError, add_alias, add_executable, add_game, rename_game
 from .rules import compute_rule_progress, load_default_rules
 from .timeutil import Clock, from_iso, to_iso, utc_now
@@ -103,7 +103,7 @@ class DashboardServer(ThreadingHTTPServer):
         self.db_path = Path(db_path)
         self.clock = clock
         self.csrf_token = secrets.token_hex(32)
-        self.provider_factory = provider_factory or PsutilProcessProvider
+        self.provider_factory = provider_factory or default_process_provider
 
     @property
     def allowed_hosts(self) -> set[str]:
@@ -141,6 +141,7 @@ def _duration(start: str, stop: str | None) -> float:
 def build_summary(conn: sqlite3.Connection, clock: Clock = utc_now) -> dict[str, Any]:
     now = clock()
     stale_cutoff = to_iso(now - timedelta(seconds=STALE_AFTER_SECONDS))
+
     unlock_counts: dict[int | None, int] = {}
     total_unlocks = 0
     for row in conn.execute(
@@ -156,18 +157,46 @@ def build_summary(conn: sqlite3.Connection, clock: Clock = utc_now) -> dict[str,
         unlock_counts[gid] = cnt
         total_unlocks += cnt
 
+    def_counts: dict[int | None, int] = {}
+    total_definitions = 0
+    for row in conn.execute("SELECT game_id, count(*) AS cnt FROM achievements GROUP BY game_id"):
+        gid = int(row["game_id"]) if row["game_id"] is not None else None
+        cnt = int(row["cnt"])
+        def_counts[gid] = cnt
+        total_definitions += cnt
+
+    trophy_grades: dict[str, int] = {"platinum": 0, "gold": 0, "silver": 0, "bronze": 0}
+    for row in conn.execute(
+        """
+        SELECT lower(a.grade) AS g, count(*) AS cnt
+        FROM achievement_unlocks u
+        JOIN achievements a ON a.id = u.achievement_id
+        WHERE a.grade IS NOT NULL
+        GROUP BY lower(a.grade)
+        """
+    ):
+        g_key = str(row["g"])
+        if g_key in trophy_grades:
+            trophy_grades[g_key] = int(row["cnt"])
+
+    platforms_by_game: dict[int, list[str]] = {}
+    for row in conn.execute(
+        "SELECT DISTINCT game_id, lower(platform) AS plat FROM game_external_ids ORDER BY plat"
+    ):
+        platforms_by_game.setdefault(int(row["game_id"]), []).append(str(row["plat"]))
+
+    sessions_by_game: dict[int, list[sqlite3.Row]] = {}
+    for srow in conn.execute(
+        "SELECT game_id, started_at, ended_at, last_seen_at FROM sessions ORDER BY started_at"
+    ):
+        sessions_by_game.setdefault(int(srow["game_id"]), []).append(srow)
+
     games = []
     playing = []
     total = 0.0
     for g in conn.execute("SELECT id, name FROM games ORDER BY name COLLATE NOCASE"):
         gid = int(g["id"])
-        rows = conn.execute(
-            """
-            SELECT started_at, ended_at, last_seen_at FROM sessions
-            WHERE game_id = ? ORDER BY started_at
-            """,
-            (gid,),
-        ).fetchall()
+        rows = sessions_by_game.get(gid, [])
         playtime = sum(
             _duration(r["started_at"], r["ended_at"] or r["last_seen_at"]) for r in rows
         )
@@ -183,6 +212,8 @@ def build_summary(conn: sqlite3.Connection, clock: Clock = utc_now) -> dict[str,
             "playtime_seconds": round(playtime, 3),
             "session_count": len(rows),
             "unlock_count": unlock_counts.get(gid, 0),
+            "achievement_total": def_counts.get(gid, 0),
+            "platforms": platforms_by_game.get(gid, []),
             "last_played": last_played,
             "playing_now": bool(open_row) and not stale,
             "open_session_stale": stale,
@@ -202,6 +233,8 @@ def build_summary(conn: sqlite3.Connection, clock: Clock = utc_now) -> dict[str,
         "mode": "portable" if is_portable() else "installed",
         "total_playtime_seconds": round(total, 3),
         "total_unlocks": total_unlocks,
+        "total_definitions": total_definitions,
+        "trophy_grades": trophy_grades,
         "games": games,
         "playing_now": playing,
     }
@@ -247,34 +280,88 @@ def _local_icon_route(relpath: str | None) -> str | None:
     return f"/api/icons/{relpath}"
 
 
-def build_achievements(conn: sqlite3.Connection, *, game_id: int | None = None) -> dict[str, Any]:
+def build_achievements(
+    conn: sqlite3.Connection,
+    *,
+    game_id: int | None = None,
+    global_only: bool = False,
+    source: str | None = None,
+    platform: str | None = None,
+    status: str | None = None,
+    search: str | None = None,
+    offset: int = 0,
+    limit: int | None = None,
+) -> dict[str, Any]:
     game_names = {int(r["id"]): r["name"] for r in conn.execute("SELECT id, name FROM games")}
-    unlocks = list_unlocks(conn, game_id=game_id)
+    unlocks = list_unlocks(conn, game_id=None if global_only else game_id)
+    if global_only:
+        unlocks = [u for u in unlocks if u.game_id is None]
     unlock_by_aid = {u.achievement_id: u for u in unlocks}
     unlocked_rule_keys = {
         (u.game_id, u.key) for u in unlocks if u.source == "tracker_auto"
     }
     counts_by_source: dict[str, int] = {}
+    counts_by_grade: dict[str, int] = {"platinum": 0, "gold": 0, "silver": 0, "bronze": 0}
     for u in unlocks:
         counts_by_source[u.source] = counts_by_source.get(u.source, 0) + 1
+        if u.grade and u.grade.lower() in counts_by_grade:
+            counts_by_grade[u.grade.lower()] += 1
 
     # Full achievement catalog (both unlocked and locked definitions with cached icons & grades)
-    cat_sql = """
-        SELECT a.id, a.game_id, g.name AS game_name, a.key, a.title, a.description,
-               a.source, a.platform, a.grade, a.icon_path, a.icon_locked_path
+    where_clauses: list[str] = []
+    cat_params: list[Any] = []
+    if global_only:
+        where_clauses.append("a.game_id IS NULL")
+    elif game_id is not None:
+        where_clauses.append("a.game_id = ?")
+        cat_params.append(game_id)
+    if source and source != "all":
+        where_clauses.append("a.source = ?")
+        cat_params.append(source)
+    if platform and platform != "all":
+        where_clauses.append("lower(coalesce(a.platform, '')) = ?")
+        cat_params.append(platform.strip().lower())
+    if status == "unlocked":
+        where_clauses.append("u.achievement_id IS NOT NULL")
+    elif status == "locked":
+        where_clauses.append("u.achievement_id IS NULL")
+    if search and search.strip():
+        pat = f"%{search.strip()}%"
+        where_clauses.append(
+            "(a.title LIKE ? COLLATE NOCASE OR coalesce(a.description, '') LIKE ? COLLATE NOCASE "
+            "OR coalesce(g.name, '') LIKE ? COLLATE NOCASE)"
+        )
+        cat_params.extend([pat, pat, pat])
+
+    where_sql = (" WHERE " + " AND ".join(where_clauses)) if where_clauses else ""
+    base_from = """
         FROM achievements a
         LEFT JOIN games g ON g.id = a.game_id
+        LEFT JOIN achievement_unlocks u ON u.achievement_id = a.id
     """
-    cat_params: tuple = ()
-    if game_id is not None:
-        cat_sql += " WHERE a.game_id = ?"
-        cat_params = (game_id,)
-    cat_sql += " ORDER BY a.game_id, a.source, a.id"
+    catalog_total = int(
+        conn.execute(f"SELECT count(*) {base_from}{where_sql}", cat_params).fetchone()[0]
+    )
+
+    cat_sql = (
+        """
+        SELECT a.id, a.game_id, g.name AS game_name, a.key, a.title, a.description,
+               a.source, a.platform, a.grade, a.icon_path, a.icon_locked_path,
+               u.unlocked_at, u.verification_level, u.origin
+        """
+        + base_from
+        + where_sql
+        + " ORDER BY (u.achievement_id IS NOT NULL) DESC, coalesce(u.unlocked_at, '') DESC, a.game_id, a.id"
+    )
+    query_params = list(cat_params)
+    if limit is not None:
+        cat_sql += " LIMIT ? OFFSET ?"
+        query_params.extend([limit, offset])
+
     catalog = []
-    for r in conn.execute(cat_sql, cat_params):
+    for r in conn.execute(cat_sql, query_params):
         aid = int(r["id"])
-        u = unlock_by_aid.get(aid)
-        is_unlocked = u is not None
+        is_unlocked = r["unlocked_at"] is not None
         chosen_icon = (
             _local_icon_route(r["icon_path"])
             if is_unlocked
@@ -293,17 +380,24 @@ def build_achievements(conn: sqlite3.Connection, *, game_id: int | None = None) 
                 "grade": r["grade"],
                 "icon": chosen_icon,
                 "unlocked": is_unlocked,
-                "unlocked_at": u.unlocked_at if u else None,
-                "verification_level": u.verification_level if u else None,
-                "origin": u.origin if u else None,
+                "unlocked_at": r["unlocked_at"],
+                "verification_level": r["verification_level"],
+                "origin": r["origin"],
             }
         )
 
     facts = load_session_facts(conn)
-    target_ids = [game_id] if game_id is not None else sorted(game_names.keys())
+    if global_only:
+        target_ids: list[int] = []
+    elif game_id is not None:
+        target_ids = [game_id]
+    else:
+        target_ids = sorted(game_names.keys())
     raw_progress = compute_rule_progress(load_default_rules(), facts, game_ids=target_ids)
     progress = []
     for p in raw_progress:
+        if global_only and p.game_id is not None:
+            continue
         if game_id is not None and p.game_id != game_id:
             continue
         progress.append(
@@ -321,27 +415,39 @@ def build_achievements(conn: sqlite3.Connection, *, game_id: int | None = None) 
                 "unlocked": (p.game_id, p.rule.key) in unlocked_rule_keys,
             }
         )
+    # Keep progress payload concise when viewing all 300+ games at once
+    if limit is not None and game_id is None and not global_only:
+        progress.sort(key=lambda p: (bool(p["unlocked"]), -float(p["fraction"])))
+        progress = progress[:60]
 
     return {
         "counts_by_source": counts_by_source,
-        "unlocks": [
-            {
-                "achievement_id": u.achievement_id,
-                "game_id": u.game_id,
-                "game_name": u.game_name,
-                "key": u.key,
-                "title": u.title,
-                "description": u.description,
-                "source": u.source,
-                "platform": u.platform,
-                "grade": u.grade,
-                "icon": _local_icon_route(u.icon_path),
-                "verification_level": u.verification_level,
-                "origin": u.origin,
-                "unlocked_at": u.unlocked_at,
-            }
-            for u in unlocks
-        ],
+        "counts_by_grade": counts_by_grade,
+        "catalog_total": catalog_total,
+        "offset": offset,
+        "has_more": (offset + len(catalog)) < catalog_total,
+        "unlocks": (
+            []
+            if limit is not None
+            else [
+                {
+                    "achievement_id": u.achievement_id,
+                    "game_id": u.game_id,
+                    "game_name": u.game_name,
+                    "key": u.key,
+                    "title": u.title,
+                    "description": u.description,
+                    "source": u.source,
+                    "platform": u.platform,
+                    "grade": u.grade,
+                    "icon": _local_icon_route(u.icon_path),
+                    "verification_level": u.verification_level,
+                    "origin": u.origin,
+                    "unlocked_at": u.unlocked_at,
+                }
+                for u in unlocks
+            ]
+        ),
         "catalog": catalog,
         "progress": progress,
     }
@@ -457,10 +563,29 @@ class DashboardHandler(BaseHTTPRequestHandler):
             )
             return
         if route == "/api/achievements":
-            self._api_read(
-                lambda conn, q: build_achievements(conn, game_id=_optional_int_param(q, "game_id")),
-                parts.query,
-            )
+            def _handle_achievements(conn: sqlite3.Connection, q: dict[str, list[str]]) -> dict[str, Any]:
+                raw_gid = (q.get("game_id") or [""])[-1].strip()
+                global_only = raw_gid == "global"
+                gid = None if (not raw_gid or raw_gid in ("all", "global")) else _optional_int_param(q, "game_id")
+                raw_limit = (q.get("limit") or [""])[-1].strip()
+                limit = _int_param(q, "limit", 60, 1, 500) if raw_limit else None
+                offset = _int_param(q, "offset", 0, 0, 100_000)
+                status = (q.get("status") or ["all"])[-1].strip().lower()
+                if status not in ("all", "unlocked", "locked"):
+                    raise ValueError("status must be all, unlocked, or locked")
+                return build_achievements(
+                    conn,
+                    game_id=gid,
+                    global_only=global_only,
+                    source=(q.get("source") or [None])[-1],
+                    platform=(q.get("platform") or [None])[-1],
+                    status=status,
+                    search=(q.get("q") or [None])[-1],
+                    offset=offset,
+                    limit=limit,
+                )
+
+            self._api_read(_handle_achievements, parts.query)
             return
         if route == "/api/running-suggestions":
             self._api_read(

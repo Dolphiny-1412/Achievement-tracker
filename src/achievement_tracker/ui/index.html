@@ -44,6 +44,7 @@
         <div class="card">
           <div class="label">Achievements</div>
           <div class="value" id="unlock-count">-</div>
+          <div id="trophy-grades" class="grade-row small"></div>
         </div>
         <div class="card wide">
           <div class="label">Playing now</div>
@@ -73,15 +74,26 @@
 
       <section>
         <div class="section-head">
-          <h2>Games</h2>
-          <input id="game-search" type="search" class="input" placeholder="Filter games..." aria-label="Filter games">
+          <h2>Games <span id="games-count-note" class="muted small"></span></h2>
+          <div class="filters">
+            <select id="game-sort" class="input" aria-label="Sort games">
+              <option value="recent">Recently played</option>
+              <option value="unlocks">Most unlocks</option>
+              <option value="playtime">Most playtime</option>
+              <option value="name">A–Z</option>
+            </select>
+            <input id="game-search" type="search" class="input" placeholder="Filter games..." aria-label="Filter games">
+          </div>
         </div>
         <table>
           <thead>
-            <tr><th>Game</th><th>Playtime</th><th>Sessions</th><th>Unlocks</th><th>Last played</th><th>Status</th></tr>
+            <tr><th>Game</th><th>Playtime</th><th>Sessions</th><th>Achievements</th><th>Last played</th><th>Status</th></tr>
           </thead>
           <tbody id="games"></tbody>
         </table>
+        <div id="games-more-wrap" class="more-wrap hidden">
+          <button type="button" id="btn-games-more" class="btn">Show more games</button>
+        </div>
       </section>
 
       <section>
@@ -99,8 +111,17 @@
     <div id="tab-achievements" class="tab-panel hidden">
       <section class="toolbar">
         <div class="filters">
+          <input id="ach-search" type="search" class="input" placeholder="Search achievements..." aria-label="Search achievements">
           <label class="small muted">Game
             <select id="ach-game-filter" class="input"></select>
+          </label>
+          <label class="small muted">Platform
+            <select id="ach-platform-filter" class="input">
+              <option value="all">All platforms</option>
+              <option value="steam">Steam</option>
+              <option value="psn">PlayStation (PSN)</option>
+              <option value="retroachievements">RetroAchievements</option>
+            </select>
           </label>
           <label class="small muted">Source
             <select id="ach-source-filter" class="input">
@@ -124,8 +145,13 @@
       </section>
 
       <section>
-        <h2>Achievements &amp; Trophies</h2>
+        <div class="section-head">
+          <h2>Achievements &amp; Trophies <span id="ach-count-note" class="muted small"></span></h2>
+        </div>
         <div id="unlock-list" class="ach-grid"></div>
+        <div id="ach-more-wrap" class="more-wrap hidden">
+          <button type="button" id="btn-ach-more" class="btn">Load more</button>
+        </div>
       </section>
 
       <section>

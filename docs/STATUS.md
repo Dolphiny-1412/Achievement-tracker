@@ -52,7 +52,7 @@ Environment: Windows (win32), Python 3.13.5 (`C:\Users\youss\AppData\Local\Progr
 ## Known Limitations & Open Questions
 
 - Dashboard 14-day activity strip splits days in browser local time while SQLite stores UTC.
-- **UNVERIFIED (anti-cheat check):** Confirm from `psutil`'s Windows C implementation whether `create_time` opens a `PROCESS_QUERY_LIMITED_INFORMATION` handle, and if so whether a snapshot-only provider is required before testing VALORANT.
+- **RESOLVED (anti-cheat handle audit — VERIFIED):** Inspected `psutil` 7.2.2's Windows implementation (`_pswindows.py`): `Process.create_time()` and `Process.exe()` call `OpenProcess` first before falling back. Replaced the default Windows provider with `WindowsSnapshotProcessProvider` (`NtQuerySystemInformation(SystemProcessInformation=5)` + `SystemProcessIdInformation=88` + `QueryDosDeviceW` — **zero `OpenProcess` calls across the entire OS**), plus a built-in anti-cheat process blocklist (`VALORANT`, Vanguard `vgtray.exe`/`vgc.exe`, `Fortnite`, Easy Anti-Cheat, BattlEye, etc.) that skips even per-PID path queries (`exe_path=None`, strictly `process_name`-only detection). Active VALORANT game session test remains **NOT RUN** (test last).
 - Typing bare `python` on this machine hits the Microsoft Store app-execution alias stub; use `.venv\Scripts\python.exe` (or `.venv\Scripts\achievement-tracker.exe`) instead.
 
 ## Milestone 1: Rules Engine (Layer 1) Results
@@ -110,11 +110,21 @@ Environment: Windows (win32), Python 3.13.5 (`C:\Users\youss\AppData\Local\Progr
 | Live full-account PSN trophy sync (`import-psn --cache-icons`) | **VERIFIED** | Ran live on Windows across owner's entire PSN account: **142 games** (`14` automatically unified onto existing PC games, `128` new console-only), **6,555 trophies seen**, **1,079 total unlocked** (`983` newly unlocked + `96` from prior ZZZ sync), and **6,405+ official PNG icons** cached locally (`31` high-res 512×512 PS5 PNGs like *Assassin's Creed Valhalla* at ~530 KiB exceeded the initial 512 KiB cap; raised `MAX_ICON_BYTES` to 2 MiB). |
 | Live full-library Steam sync & icon cache (`import-steam --all --cache-icons`) | **VERIFIED** | Ran live on Windows across all 62 installed Steam games: **46 synced**, **3 private/unowned (catalog only)**, **13 without Steam achievements**; **1,920 definitions**, **187 total unlocked** (`182` new + `5` prior), and **3,703 icons cached** (`2,854` downloaded + `849` already cached; `5` remote Steam CDN HTTP 403s). |
 
+## Milestone 6: Zero-Handle Windows Process Provider & Large-Library Dashboard Upgrade Results
+
+| Check | Status | Details |
+|---|---|---|
+| `psutil` Windows handle audit | **VERIFIED** | Confirmed `psutil` 7.2.2 calls `OpenProcess` first in `create_time()` and `exe()`. Built `WindowsSnapshotProcessProvider` (`NtQuerySystemInformation` only — zero `OpenProcess` calls anywhere) + built-in anti-cheat blocklist skipping per-PID path queries (`exe_path=None`). |
+| Live Windows snapshot verification (`achievement-tracker processes`) | **VERIFIED** | Ran live on Windows (`388` processes): `vgtray.exe` returned `<exe path hidden>` (blocklist enforced, zero per-PID query), while `steam.exe` and `PBZ.exe` returned full DOS paths with zero `OpenProcess` calls. |
+| Large-library dashboard upgrade (`/api/summary` + `/api/achievements` + UI) | **VERIFIED** | Eliminated N+1 session queries in `/api/summary`, added per-game completion bars (`unlocked / total`), platform badges, Platinum/Gold/Silver/Bronze trophy breakdown, server-side search + platform filter + pagination (`limit`/`offset`) on `/api/achievements`, clickable game rows, and lightweight polling (no background `/api/achievements` re-fetch). Browser click-through by owner is **NOT RUN** yet. |
+| Full automated test suite (`pytest`) | **VERIFIED** | `202 passed` (197 existing + 4 zero-handle Windows snapshot/anti-cheat tests in `tests/test_windows_snapshot.py` + 1 large-library summary/pagination/search test in `tests/test_server.py`). |
+
 ## Next Actions
 
-1. Owner tests the upgraded dashboard (`achievement-tracker serve --with-monitor`) and optionally tries live Steam schema/icon sync or PSN trophy sync (either via `NPSSO` or offline `--from-json`).
-2. Decide which post-core item to tackle next:
-   - **Anti-cheat `psutil` handle audit** (check `OpenProcess` vs snapshot-only provider before VALORANT testing)
+1. Owner refreshes `http://127.0.0.1:8765/` (after restarting `achievement-tracker serve --with-monitor`) to verify the upgraded large-library dashboard across 318 games & 8,500+ achievements, and optionally runs `achievement-tracker sync-icons` to grab the 31 PS5 Valhalla icons.
+2. Decide which remaining item to tackle next:
    - **Lethal Company BepInEx mod demo** using connector protocol v1
-   - **Portable Windows packaging** (embeddable Python bundle for USB stick)
+   - **Portable Windows packaging** (embeddable Python + `portable.flag` + one-click launcher for USB stick)
+   - **Optional Epic Games Layer 3 achievement adapter**
+   - **Careful live VALORANT / Fortnite process-list-only verification** (now zero-handle safe!)
    - **Pushing local commits to GitHub** (`git push` when owner requests it)

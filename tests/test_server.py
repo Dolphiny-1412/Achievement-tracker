@@ -357,3 +357,73 @@ def test_running_suggestions_dedups_multi_process_and_track_adds_exclusions(
         srv.shutdown()
         srv.server_close()
         thread.join(timeout=5)
+
+
+def test_large_library_summary_and_paginated_achievement_search(conn, server, clock) -> None:
+    from achievement_tracker.plugins import ImportedAchievement
+    from achievement_tracker.registry import set_external_id
+    from achievement_tracker.unlocks import record_imported_achievements
+
+    gid = add_game(conn, "Elden Ring", clock=clock)
+    set_external_id(conn, gid, "psn", "NPWR12345_00", clock=clock)
+    record_imported_achievements(
+        conn,
+        game_id=gid,
+        items=[
+            ImportedAchievement(
+                key="psn_plat",
+                title="Elden Lord",
+                description="Obtained all trophies",
+                achieved=True,
+                platform="psn",
+                grade="platinum",
+            ),
+            ImportedAchievement(
+                key="psn_gold",
+                title="Dragonlord Placidusax",
+                description="Defeated Dragonlord Placidusax",
+                achieved=True,
+                platform="psn",
+                grade="gold",
+            ),
+            ImportedAchievement(
+                key="psn_locked",
+                title="Dragon Slayer",
+                description="Defeat another dragon",
+                achieved=False,
+                platform="psn",
+                grade="bronze",
+            ),
+        ],
+        source="platform_import",
+        origin="platform_import",
+        verification_level="platform_verified",
+        adapter_id="psn",
+        clock=clock,
+    )
+
+    st, _, body = request(server, "GET", "/api/summary")
+    assert st == 200
+    summary = json.loads(body)
+    assert summary["total_unlocks"] == 2
+    assert summary["total_definitions"] == 3
+    assert summary["trophy_grades"] == {"platinum": 1, "gold": 1, "silver": 0, "bronze": 0}
+    assert summary["games"][0]["achievement_total"] == 3
+    assert summary["games"][0]["platforms"] == ["psn"]
+
+    # Search + pagination + platform filter
+    st, _, body = request(server, "GET", "/api/achievements?platform=psn&q=dragon&limit=1&offset=0")
+    assert st == 200
+    page1 = json.loads(body)
+    assert page1["catalog_total"] == 2
+    assert page1["has_more"] is True
+    assert len(page1["catalog"]) == 1
+    assert page1["catalog"][0]["unlocked"] is True
+    assert page1["catalog"][0]["title"] == "Dragonlord Placidusax"
+
+    st, _, body = request(server, "GET", "/api/achievements?platform=psn&q=dragon&limit=1&offset=1")
+    assert st == 200
+    page2 = json.loads(body)
+    assert page2["has_more"] is False
+    assert len(page2["catalog"]) == 1
+    assert page2["catalog"][0]["unlocked"] is False

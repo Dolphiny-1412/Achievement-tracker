@@ -28,16 +28,29 @@ const PLATFORM_LABELS = {
 
 const state = {
   csrfToken: null,
+  activeTab: "overview",
   summary: null,
   sessions: null,
   achievements: null,
+  achCatalog: [],
+  achTotal: 0,
+  achHasMore: false,
+  achLoading: false,
+  lastUnlockCount: -1,
   runningSuggestions: null,
   snapshotAtMs: 0,
   gameSearch: "",
+  gameSort: "recent",
+  gamesShown: 60,
   achGameFilter: "all",
+  achPlatformFilter: "all",
   achSourceFilter: "all",
   achStatusFilter: "all",
+  achSearch: "",
 };
+
+const ACH_PAGE_SIZE = 60;
+const GAMES_PAGE_SIZE = 60;
 
 const FOLDER_STORAGE_KEY = "achievement_tracker_extra_folder";
 
@@ -161,7 +174,26 @@ function renderOverview() {
     summary.total_playtime_seconds + extra * activeCount
   );
   document.getElementById("game-count").textContent = String(summary.games.length);
-  document.getElementById("unlock-count").textContent = String(summary.total_unlocks || 0);
+  const totalDefs = summary.total_definitions || 0;
+  document.getElementById("unlock-count").textContent =
+    totalDefs > 0
+      ? `${summary.total_unlocks || 0} / ${totalDefs}`
+      : String(summary.total_unlocks || 0);
+
+  const gradeWrap = document.getElementById("trophy-grades");
+  const grades = summary.trophy_grades || {};
+  const gradeNodes = [];
+  for (const [k, label] of [
+    ["platinum", "Plat"],
+    ["gold", "Gold"],
+    ["silver", "Silver"],
+    ["bronze", "Bronze"],
+  ]) {
+    if ((grades[k] || 0) > 0) {
+      gradeNodes.push(el("span", `${label} ${grades[k]}`, `badge grade-${k}`));
+    }
+  }
+  gradeWrap.replaceChildren(...gradeNodes);
 
   const playing = document.getElementById("playing-now");
   if (activeCount === 0) {
@@ -177,16 +209,68 @@ function renderOverview() {
 
   const needle = state.gameSearch.trim().toLowerCase();
   const filteredGames = summary.games.filter((g) => !needle || g.name.toLowerCase().includes(needle));
-  const gameRows = filteredGames.map((g) => {
+  filteredGames.sort((a, b) => {
+    if (a.playing_now !== b.playing_now) return Number(b.playing_now) - Number(a.playing_now);
+    if (state.gameSort === "unlocks") {
+      return (b.unlock_count || 0) - (a.unlock_count || 0) || (b.achievement_total || 0) - (a.achievement_total || 0) || a.name.localeCompare(b.name);
+    }
+    if (state.gameSort === "playtime") {
+      return (b.playtime_seconds || 0) - (a.playtime_seconds || 0) || a.name.localeCompare(b.name);
+    }
+    if (state.gameSort === "name") {
+      return a.name.localeCompare(b.name);
+    }
+    // Default: recently played first, then most unlocks, then A-Z
+    const la = a.last_played || "";
+    const lb = b.last_played || "";
+    if (la !== lb) return lb.localeCompare(la);
+    if ((b.unlock_count || 0) !== (a.unlock_count || 0)) return (b.unlock_count || 0) - (a.unlock_count || 0);
+    return a.name.localeCompare(b.name);
+  });
+
+  const shownGames = filteredGames.slice(0, state.gamesShown);
+  const countNote = document.getElementById("games-count-note");
+  countNote.textContent =
+    filteredGames.length === summary.games.length
+      ? `(${shownGames.length} of ${summary.games.length})`
+      : `(${shownGames.length} of ${filteredGames.length} matching)`;
+
+  const gameRows = shownGames.map((g) => {
     let status = "";
     if (g.playing_now) status = "Playing now";
     else if (g.open_session_stale) status = "Open session (monitor stopped?)";
     const pt = g.playtime_seconds + (activeGameIds.has(g.id) ? extra : 0);
+
+    const nameCell = el("div", null, "game-cell");
+    const link = el("button", g.name, "game-link");
+    link.type = "button";
+    link.addEventListener("click", () => openGameAchievements(g.id));
+    nameCell.appendChild(link);
+    for (const p of g.platforms || []) {
+      if (PLATFORM_LABELS[p]) nameCell.appendChild(el("span", PLATFORM_LABELS[p], "badge"));
+    }
+
+    const uCount = g.unlock_count || 0;
+    const tCount = g.achievement_total || 0;
+    let achCell;
+    if (tCount > 0) {
+      const pct = Math.min(100, Math.round((uCount / tCount) * 100));
+      achCell = el("div", null, "mini-progress");
+      achCell.appendChild(el("div", `${uCount} / ${tCount} (${pct}%)`, "small"));
+      const track = el("div", null, "progress-track");
+      const fill = el("div", null, `progress-fill ${pct === 100 ? "done" : ""}`);
+      fill.style.width = `${pct}%`;
+      track.appendChild(fill);
+      achCell.appendChild(track);
+    } else {
+      achCell = String(uCount);
+    }
+
     return row([
-      g.name,
+      nameCell,
       fmtDuration(pt),
       g.session_count,
-      g.unlock_count || 0,
+      achCell,
       fmtTime(g.last_played),
       status,
     ]);
@@ -195,6 +279,12 @@ function renderOverview() {
     gameRows.push(row(["No matching games", "", "", "", "", ""]));
   }
   document.getElementById("games").replaceChildren(...gameRows);
+  const moreGamesWrap = document.getElementById("games-more-wrap");
+  const remainingGames = filteredGames.length - shownGames.length;
+  moreGamesWrap.classList.toggle("hidden", remainingGames <= 0);
+  if (remainingGames > 0) {
+    document.getElementById("btn-games-more").textContent = `Show more games (${remainingGames} remaining)`;
+  }
 
   if (state.sessions) {
     const sessRows = state.sessions.sessions.slice(0, 30).map((s) => {
@@ -254,37 +344,16 @@ function renderAchievements() {
   const data = state.achievements;
   if (!data) return;
 
-  const gf = state.achGameFilter;
-  const sf = state.achSourceFilter;
-  const stf = state.achStatusFilter;
-  const matchGame = (gid) => {
-    if (gf === "all") return true;
-    if (gf === "global") return gid === null;
-    return String(gid) === gf;
-  };
-
-  const items = (data.catalog || data.unlocks || []).filter((u) => {
-    if (!matchGame(u.game_id)) return false;
-    if (sf !== "all" && u.source !== sf) return false;
-    const isUnlocked = u.unlocked !== undefined ? u.unlocked : true;
-    if (stf === "unlocked" && !isUnlocked) return false;
-    if (stf === "locked" && isUnlocked) return false;
-    return true;
-  });
-  // Unlocked first, newest unlocks at the top
-  items.sort((a, b) => {
-    const ua = Number(a.unlocked !== undefined ? a.unlocked : true);
-    const ub = Number(b.unlocked !== undefined ? b.unlocked : true);
-    if (ub !== ua) return ub - ua;
-    return String(b.unlocked_at || "").localeCompare(String(a.unlocked_at || ""));
-  });
+  const items = state.achCatalog;
+  const note = document.getElementById("ach-count-note");
+  note.textContent = `(showing ${items.length} of ${state.achTotal})`;
 
   const unlockWrap = document.getElementById("unlock-list");
   if (items.length === 0) {
     unlockWrap.replaceChildren(el("p", "No achievements match this filter.", "muted"));
   } else {
     unlockWrap.replaceChildren(
-      ...items.slice(0, 200).map((u) => {
+      ...items.map((u) => {
         const isUnlocked = u.unlocked !== undefined ? u.unlocked : true;
         const card = el("div", null, `ach-card ${isUnlocked ? "unlocked" : "locked"}`);
         const head = el("div", null, "ach-head");
@@ -326,12 +395,22 @@ function renderAchievements() {
     );
   }
 
-  const progress = data.progress.filter((p) => matchGame(p.game_id));
+  const moreWrap = document.getElementById("ach-more-wrap");
+  const remaining = Math.max(0, state.achTotal - items.length);
+  moreWrap.classList.toggle("hidden", !state.achHasMore || remaining <= 0);
+  if (state.achHasMore && remaining > 0) {
+    const btn = document.getElementById("btn-ach-more");
+    btn.disabled = state.achLoading;
+    btn.textContent = state.achLoading
+      ? "Loading..."
+      : `Load more (${remaining} remaining)`;
+  }
+
+  const progress = data.progress || [];
   const progWrap = document.getElementById("progress-list");
   if (progress.length === 0) {
     progWrap.replaceChildren(el("p", "Register a game to track Layer 1 rule progress.", "muted"));
   } else {
-    // Show unlocked-ready / highest progress first
     const sorted = [...progress].sort((a, b) => Number(a.unlocked) - Number(b.unlocked) || b.fraction - a.fraction);
     progWrap.replaceChildren(
       ...sorted.slice(0, 60).map((p) => {
@@ -354,6 +433,52 @@ function renderAchievements() {
       })
     );
   }
+}
+
+async function fetchAchievements({ append = false } = {}) {
+  const offset = append ? state.achCatalog.length : 0;
+  const params = new URLSearchParams();
+  params.set("limit", String(ACH_PAGE_SIZE));
+  params.set("offset", String(offset));
+  if (state.achGameFilter !== "all") params.set("game_id", state.achGameFilter);
+  if (state.achPlatformFilter !== "all") params.set("platform", state.achPlatformFilter);
+  if (state.achSourceFilter !== "all") params.set("source", state.achSourceFilter);
+  if (state.achStatusFilter !== "all") params.set("status", state.achStatusFilter);
+  if (state.achSearch.trim()) params.set("q", state.achSearch.trim());
+
+  state.achLoading = true;
+  if (append) renderAchievements();
+  try {
+    const data = await getJson(`/api/achievements?${params.toString()}`);
+    state.achievements = data;
+    state.achCatalog = append ? state.achCatalog.concat(data.catalog || []) : (data.catalog || []);
+    state.achTotal = data.catalog_total !== undefined ? data.catalog_total : state.achCatalog.length;
+    state.achHasMore = Boolean(data.has_more);
+  } finally {
+    state.achLoading = false;
+  }
+  renderAchievements();
+}
+
+function switchTab(target) {
+  state.activeTab = target;
+  for (const b of document.querySelectorAll(".tab")) {
+    b.classList.toggle("active", b.dataset.tab === target);
+  }
+  for (const panel of document.querySelectorAll(".tab-panel")) {
+    panel.classList.toggle("hidden", panel.id !== `tab-${target}`);
+  }
+  if (target === "achievements" && !state.achievements) {
+    fetchAchievements().catch((err) => showToast(err.message, false));
+  }
+}
+
+function openGameAchievements(gameId) {
+  state.achGameFilter = String(gameId);
+  const sel = document.getElementById("ach-game-filter");
+  if (sel) sel.value = String(gameId);
+  switchTab("achievements");
+  fetchAchievements().catch((err) => showToast(err.message, false));
 }
 
 async function getJson(url) {
@@ -386,21 +511,23 @@ async function postAction(url, body) {
   return data;
 }
 
-async function refresh() {
+async function refresh({ forceAchievements = false } = {}) {
   const status = document.getElementById("status");
   try {
-    const [summary, sessions, achievements] = await Promise.all([
+    const [summary, sessions] = await Promise.all([
       getJson("/api/summary"),
       getJson(`/api/sessions?days=${STRIP_DAYS + 1}`),
-      getJson("/api/achievements"),
     ]);
+    const unlocksChanged = (summary.total_unlocks || 0) !== state.lastUnlockCount;
+    state.lastUnlockCount = summary.total_unlocks || 0;
     state.summary = summary;
     state.sessions = sessions;
-    state.achievements = achievements;
     state.snapshotAtMs = Date.now();
     syncGameSelects();
     renderOverview();
-    renderAchievements();
+    if (state.activeTab === "achievements" && (forceAchievements || unlocksChanged || !state.achievements)) {
+      await fetchAchievements();
+    }
     status.textContent = `Synced ${new Date().toLocaleTimeString()} (local-only, CSRF enabled)`;
   } catch (err) {
     status.textContent = `Could not load data: ${err.message}`;
@@ -481,21 +608,24 @@ async function detectRunningGames() {
 function wireEvents() {
   // Tabs
   for (const btn of document.querySelectorAll(".tab")) {
-    btn.addEventListener("click", () => {
-      const target = btn.dataset.tab;
-      for (const b of document.querySelectorAll(".tab")) {
-        b.classList.toggle("active", b === btn);
-      }
-      for (const panel of document.querySelectorAll(".tab-panel")) {
-        panel.classList.toggle("hidden", panel.id !== `tab-${target}`);
-      }
-    });
+    btn.addEventListener("click", () => switchTab(btn.dataset.tab));
   }
 
   document.getElementById("game-search").addEventListener("input", (e) => {
     state.gameSearch = e.target.value;
+    state.gamesShown = GAMES_PAGE_SIZE;
     renderOverview();
   });
+  document.getElementById("game-sort").addEventListener("change", (e) => {
+    state.gameSort = e.target.value;
+    state.gamesShown = GAMES_PAGE_SIZE;
+    renderOverview();
+  });
+  document.getElementById("btn-games-more").addEventListener("click", () => {
+    state.gamesShown += GAMES_PAGE_SIZE;
+    renderOverview();
+  });
+
   const folderInput = document.getElementById("extra-games-folder");
   try {
     const saved = localStorage.getItem(FOLDER_STORAGE_KEY);
@@ -504,17 +634,34 @@ function wireEvents() {
     // Ignore storage restrictions
   }
   document.getElementById("btn-detect-running").addEventListener("click", detectRunningGames);
+
+  const reloadAchievements = () => {
+    fetchAchievements().catch((err) => showToast(err.message, false));
+  };
+  let searchTimer = null;
+  document.getElementById("ach-search").addEventListener("input", (e) => {
+    state.achSearch = e.target.value;
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(reloadAchievements, 180);
+  });
   document.getElementById("ach-game-filter").addEventListener("change", (e) => {
     state.achGameFilter = e.target.value;
-    renderAchievements();
+    reloadAchievements();
+  });
+  document.getElementById("ach-platform-filter").addEventListener("change", (e) => {
+    state.achPlatformFilter = e.target.value;
+    reloadAchievements();
   });
   document.getElementById("ach-source-filter").addEventListener("change", (e) => {
     state.achSourceFilter = e.target.value;
-    renderAchievements();
+    reloadAchievements();
   });
   document.getElementById("ach-status-filter").addEventListener("change", (e) => {
     state.achStatusFilter = e.target.value;
-    renderAchievements();
+    reloadAchievements();
+  });
+  document.getElementById("btn-ach-more").addEventListener("click", () => {
+    fetchAchievements({ append: true }).catch((err) => showToast(err.message, false));
   });
 
   const runEvaluate = async () => {
@@ -526,7 +673,7 @@ function wireEvents() {
           : "Evaluated rules: no new unlocks.",
         true
       );
-      await refresh();
+      await refresh({ forceAchievements: true });
     } catch (err) {
       showToast(err.message, false);
     }
