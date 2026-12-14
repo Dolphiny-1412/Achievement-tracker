@@ -337,9 +337,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--game", help="only this game (name or alias)")
     p.add_argument("--limit", type=int, default=None, help="maximum achievement rows to process in this run")
 
-    p = sub.add_parser("sync-game-icons", help="extract/cache local icons for all registered games (.exe, Steam cache, PSN, trophy fallback)")
+    p = sub.add_parser("sync-game-icons", help="extract/cache local icons for all registered games (.exe, Steam cache, PSN)")
     p.add_argument("--game", help="only this game (name or alias)")
-    p.add_argument("--offline", action="store_true", help="skip remote HTTPS downloads (use only local .exe, Steam cache, and cached trophy icons)")
+    p.add_argument("--offline", action="store_true", help="skip remote HTTPS downloads (use only local .exe and Steam cache)")
+    p.add_argument("--force", action="store_true", help="re-fetch icons even if already cached")
 
     p = sub.add_parser("build-portable", help="build a self-contained portable Windows folder for a USB drive")
     p.add_argument("output_dir", type=Path, help="destination folder (e.g. dist\\AchievementTracker-Portable or E:\\AchievementTracker)")
@@ -1465,6 +1466,7 @@ def _cmd_sync_game_icons(args, db_path: Path, _factory) -> int:
             cache_dir=_icons_dir_for_db(db_path),
             game_id=gid,
             download_remote=not args.offline,
+            force=bool(args.force),
         )
     finally:
         conn.close()

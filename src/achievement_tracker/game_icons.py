@@ -321,6 +321,7 @@ def sync_game_icons(
     steam_root: Path | None = None,
     game_id: int | None = None,
     download_remote: bool = True,
+    force: bool = False,
     exe_extractor=extract_exe_icon_png,
 ) -> GameIconSummary:
     """Populate ``games.icon_path`` for games missing a cached local icon."""
@@ -350,7 +351,12 @@ def sync_game_icons(
         existing_rel = str(g["icon_path"]) if g["icon_path"] else None
         # Real game icons live under "games/". Any non-"games/" path (e.g. legacy "psn/" or
         # "steam/" achievement/trophy fallback icons) must be replaced with real game art or cleared.
-        if existing_rel and existing_rel.startswith("games/") and is_safe_cached_relpath(existing_rel):
+        if (
+            not force
+            and existing_rel
+            and existing_rel.startswith("games/")
+            and is_safe_cached_relpath(existing_rel)
+        ):
             if (cache_dir / existing_rel).is_file():
                 already_set += 1
                 continue
