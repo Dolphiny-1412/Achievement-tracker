@@ -47,6 +47,15 @@ from .discovery import (
     suggest_running_games,
 )
 from .game_icons import sync_game_icons
+from .hints import (
+    HintError,
+    UnknownAchievementError,
+    available_hint_tiers_by_achievement,
+    get_achievement_hints,
+    import_hint_pack,
+    set_achievement_hint,
+    set_achievement_spoiler_meta,
+)
 from .icons import MIME_BY_EXT, cache_icons_for_database, is_safe_cached_relpath
 from .paths import is_portable
 from .plugins import BUILTIN_MANIFESTS, load_enabled_plugins, set_plugin_enabled
@@ -63,6 +72,12 @@ from .registry import (
     set_external_id,
 )
 from .rules import compute_rule_progress, load_default_rules
+from .shadps4 import (
+    ShadPS4Error,
+    default_shadps4_roots,
+    discover_shadps4_trophy_xmls,
+    sync_shadps4_trophy_xml,
+)
 from .steam_local import LocalSteamError, read_local_steam_achievements
 from .timeutil import Clock, from_iso, to_iso, utc_now
 from .unlocks import (
@@ -106,12 +121,16 @@ ACTION_ROUTES = frozenset(
         "/api/actions/backup",
         "/api/actions/scan-library",
         "/api/actions/import-steam-local",
+        "/api/actions/import-shadps4",
         "/api/actions/sync-icons",
         "/api/actions/sync-game-icons",
         "/api/actions/toggle-plugin",
         "/api/actions/merge-games",
+        "/api/actions/set-hint",
+        "/api/actions/import-hints",
     }
 )
+MAX_HINT_IMPORT_BODY_BYTES = 256 * 1024
 _PLUGIN_SECRETS = {
     "steam": "steam_api_key",
     "psn": "psn_npsso",
@@ -434,6 +453,7 @@ def build_achievements(
         """
         SELECT a.id, a.game_id, g.name AS game_name, a.key, a.title, a.description,
                a.source, a.platform, a.grade, a.icon_path, a.icon_locked_path,
+               a.is_hidden, a.missable, a.hint_tags,
                u.unlocked_at, u.verification_level, u.origin
         """
         + base_from
@@ -445,8 +465,11 @@ def build_achievements(
         cat_sql += " LIMIT ? OFFSET ?"
         query_params.extend([limit, offset])
 
+    rows = conn.execute(cat_sql, query_params).fetchall()
+    hint_tiers = available_hint_tiers_by_achievement(conn, [int(r["id"]) for r in rows])
+
     catalog = []
-    for r in conn.execute(cat_sql, query_params):
+    for r in rows:
         aid = int(r["id"])
         is_unlocked = r["unlocked_at"] is not None
         chosen_icon = (
@@ -454,6 +477,16 @@ def build_achievements(
             if is_unlocked
             else (_local_icon_route(r["icon_locked_path"]) or _local_icon_route(r["icon_path"]))
         )
+        try:
+            tags = json.loads(r["hint_tags"]) if r["hint_tags"] else []
+        except json.JSONDecodeError:
+            tags = []
+        tiers_avail = list(hint_tiers.get(aid, []))
+        if r["source"] == "tracker_auto":
+            for bt in (1, 2):
+                if bt not in tiers_avail:
+                    tiers_avail.append(bt)
+            tiers_avail.sort()
         catalog.append(
             {
                 "achievement_id": aid,
@@ -466,6 +499,10 @@ def build_achievements(
                 "platform": r["platform"],
                 "grade": r["grade"],
                 "icon": chosen_icon,
+                "is_hidden": bool(r["is_hidden"]),
+                "missable": bool(r["missable"]),
+                "hint_tags": tags if isinstance(tags, list) else [],
+                "hint_tiers_available": tiers_avail,
                 "unlocked": is_unlocked,
                 "unlocked_at": r["unlocked_at"],
                 "verification_level": r["verification_level"],
@@ -617,6 +654,63 @@ def build_v1_game_achievements(
     }
 
 
+def build_v1_events(
+    conn: sqlite3.Connection,
+    *,
+    since: str | None = None,
+    limit: int = 50,
+    clock: Clock = utc_now,
+) -> dict[str, Any]:
+    """Read-only live unlock event feed for real-time toasts & external launchers."""
+    params: list[Any] = []
+    where = ""
+    if since and since.strip():
+        clean_since = to_iso(from_iso(since.strip()))
+        where = " WHERE u.recorded_at > ?"
+        params.append(clean_since)
+    params.append(limit)
+    rows = conn.execute(
+        f"""
+        SELECT a.id, a.game_id, g.name AS game_name, a.key, a.title, a.description,
+               a.source, a.platform, a.grade, a.icon_path,
+               u.unlocked_at, u.recorded_at, u.verification_level, u.origin
+        FROM achievement_unlocks u
+        JOIN achievements a ON a.id = u.achievement_id
+        LEFT JOIN games g ON g.id = a.game_id
+        {where}
+        ORDER BY u.recorded_at ASC, a.id ASC
+        LIMIT ?
+        """,
+        params,
+    ).fetchall()
+    events = [
+        {
+            "achievement_id": int(r["id"]),
+            "game_id": int(r["game_id"]) if r["game_id"] is not None else None,
+            "game_name": r["game_name"],
+            "key": r["key"],
+            "title": r["title"],
+            "description": r["description"],
+            "source": r["source"],
+            "platform": r["platform"],
+            "grade": r["grade"],
+            "icon": _local_icon_route(r["icon_path"]),
+            "unlocked_at": r["unlocked_at"],
+            "recorded_at": r["recorded_at"],
+            "verification_level": r["verification_level"],
+            "origin": r["origin"],
+        }
+        for r in rows
+    ]
+    cursor = events[-1]["recorded_at"] if events else (since.strip() if since and since.strip() else to_iso(clock()))
+    return {
+        "api_version": 1,
+        "generated_at": to_iso(clock()),
+        "cursor": cursor,
+        "events": events,
+    }
+
+
 def build_running_suggestions(
     conn: sqlite3.Connection,
     provider: ProcessProvider,
@@ -748,6 +842,40 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 else:
                     self._send_json(HTTPStatus.OK, payload)
                 return
+        if route == "/api/v1/events":
+            self._api_read(
+                lambda conn, q: build_v1_events(
+                    conn,
+                    since=(q.get("since") or [None])[-1],
+                    limit=_int_param(q, "limit", 50, 1, 200),
+                    clock=self.server.clock,
+                ),
+                parts.query,
+            )
+            return
+        if route.startswith("/api/achievements/") and route.endswith("/hints"):
+            middle = route[len("/api/achievements/") : -len("/hints")]
+            if middle.isdigit():
+                aid = int(middle)
+                q = parse_qs(parts.query, keep_blank_values=True)
+                try:
+                    max_tier = _int_param(q, "max_tier", 1, 0, 3)
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                    return
+                conn = _read_connection(self.server.db_path)
+                try:
+                    view = get_achievement_hints(conn, aid, max_tier=max_tier)
+                except UnknownAchievementError as exc:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
+                    return
+                except HintError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                    return
+                finally:
+                    conn.close()
+                self._send_json(HTTPStatus.OK, view.to_dict())
+                return
         if route == "/api/csrf":
             self._send_json(HTTPStatus.OK, {"csrf_token": self.server.csrf_token})
             return
@@ -876,7 +1004,12 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 HTTPStatus.UNSUPPORTED_MEDIA_TYPE, {"error": "Content-Type must be application/json"}
             )
             return
-        body = self._read_json_body()
+        max_bytes = (
+            MAX_HINT_IMPORT_BODY_BYTES
+            if route == "/api/actions/import-hints"
+            else MAX_ACTION_BODY_BYTES
+        )
+        body = self._read_json_body(max_bytes=max_bytes)
         if body is None:
             return
         self._dispatch_action(route, body)
@@ -1149,9 +1282,97 @@ class DashboardHandler(BaseHTTPRequestHandler):
                         },
                     )
                     return
+                if route == "/api/actions/import-shadps4":
+                    raw_dir = _body_opt_str(body, "directory")
+                    roots = [Path(raw_dir)] if raw_dir else default_shadps4_roots()
+                    xmls = discover_shadps4_trophy_xmls(roots)
+                    results = []
+                    for xml_path in xmls:
+                        res = sync_shadps4_trophy_xml(
+                            conn,
+                            xml_path,
+                            cache_root=self.server.db_path.parent / "cache" / "icons",
+                            clock=self.server.clock,
+                        )
+                        results.append(
+                            {
+                                "game_id": res.game_id,
+                                "game_name": res.game_name,
+                                "title_id": res.title_id,
+                                "definitions_seen": res.summary.definitions_seen,
+                                "newly_unlocked": res.summary.newly_unlocked,
+                                "icons_cached": res.icons_cached,
+                            }
+                        )
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "catalogs_found": len(xmls),
+                            "games": results,
+                            "total_newly_unlocked": sum(r["newly_unlocked"] for r in results),
+                        },
+                    )
+                    return
+                if route == "/api/actions/set-hint":
+                    aid = _body_int(body, "achievement_id")
+                    tier = body.get("tier")
+                    text = _body_opt_str(body, "hint_text")
+                    missable = body.get("missable")
+                    is_hidden = body.get("is_hidden")
+                    tags = body.get("tags")
+                    if missable is not None and not isinstance(missable, bool):
+                        raise ValueError("missable must be a boolean")
+                    if is_hidden is not None and not isinstance(is_hidden, bool):
+                        raise ValueError("is_hidden must be a boolean")
+                    if tags is not None and not isinstance(tags, list):
+                        raise ValueError("tags must be a list of strings")
+                    if missable is not None or is_hidden is not None or tags is not None:
+                        set_achievement_spoiler_meta(
+                            conn,
+                            aid,
+                            is_hidden=is_hidden,
+                            missable=missable,
+                            hint_tags=tags,
+                        )
+                    entry = None
+                    if tier is not None or text is not None:
+                        if isinstance(tier, bool) or not isinstance(tier, int):
+                            raise ValueError("tier must be 1, 2, or 3")
+                        if not text:
+                            raise ValueError("hint_text must be a non-empty string")
+                        entry = set_achievement_hint(
+                            conn, aid, tier=tier, hint_text=text, source="user", clock=self.server.clock
+                        )
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "achievement_id": aid,
+                            "saved_tier": entry.tier if entry else None,
+                        },
+                    )
+                    return
+                if route == "/api/actions/import-hints":
+                    pack = body.get("pack") if isinstance(body.get("pack"), dict) else body
+                    summary = import_hint_pack(conn, pack, clock=self.server.clock)
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "game_id": summary.game_id,
+                            "game_name": summary.game_name,
+                            "achievements_matched": summary.achievements_matched,
+                            "achievements_unmatched": summary.achievements_unmatched,
+                            "hints_written": summary.hints_written,
+                        },
+                    )
+                    return
             finally:
                 conn.close()
-        except (RegistryError, UnknownGameError, LocalSteamError, ValueError) as exc:
+        except UnknownAchievementError as exc:
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
+        except (RegistryError, UnknownGameError, LocalSteamError, ShadPS4Error, HintError, ValueError) as exc:
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
         except BackupError as exc:
             self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
@@ -1180,16 +1401,16 @@ class DashboardHandler(BaseHTTPRequestHandler):
             supplied.encode("utf-8"), self.server.csrf_token.encode("utf-8")
         )
 
-    def _read_json_body(self) -> dict[str, Any] | None:
+    def _read_json_body(self, *, max_bytes: int = MAX_ACTION_BODY_BYTES) -> dict[str, Any] | None:
         raw_len = self.headers.get("Content-Length") or "0"
         if not raw_len.isdigit():
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid Content-Length"})
             return None
         length = int(raw_len)
-        if length > MAX_ACTION_BODY_BYTES:
+        if length > max_bytes:
             self._send_json(
                 HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
-                {"error": f"request body exceeds {MAX_ACTION_BODY_BYTES} bytes"},
+                {"error": f"request body exceeds {max_bytes} bytes"},
             )
             return None
         raw = self.rfile.read(length) if length else b"{}"

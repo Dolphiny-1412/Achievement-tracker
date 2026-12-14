@@ -41,12 +41,12 @@ def _clean_steam_icon_url(raw: Any) -> str | None:
     return clean
 
 
-def _parse_schema(data: dict[str, Any]) -> dict[str, tuple[str, str | None, str | None, str | None]]:
-    """Map Steam ``apiname`` -> ``(displayName, description, icon_url, icon_locked_url)``."""
+def _parse_schema(data: dict[str, Any]) -> dict[str, tuple[str, str | None, str | None, str | None, bool]]:
+    """Map Steam ``apiname`` -> ``(displayName, description, icon_url, icon_locked_url, is_hidden)``."""
     game = data.get("game") or {}
     stats = game.get("availableGameStats") or {}
     items = stats.get("achievements") or []
-    result: dict[str, tuple[str, str | None, str | None, str | None]] = {}
+    result: dict[str, tuple[str, str | None, str | None, str | None, bool]] = {}
     if isinstance(items, list):
         for entry in items:
             if not isinstance(entry, dict):
@@ -59,7 +59,8 @@ def _parse_schema(data: dict[str, Any]) -> dict[str, tuple[str, str | None, str 
             desc = str(raw_desc).strip() if isinstance(raw_desc, str) and raw_desc.strip() else None
             icon = _clean_steam_icon_url(entry.get("icon"))
             icongray = _clean_steam_icon_url(entry.get("icongray"))
-            result[key] = (title, desc, icon, icongray)
+            is_hidden = bool(entry.get("hidden"))
+            result[key] = (title, desc, icon, icongray, is_hidden)
     return result
 
 
@@ -98,8 +99,9 @@ def fetch_steam_schema_only(
             platform="steam",
             icon_url=icon,
             icon_locked_url=icongray,
+            is_hidden=is_hidden,
         )
-        for key, (title, desc, icon, icongray) in schema_map.items()
+        for key, (title, desc, icon, icongray, is_hidden) in schema_map.items()
     ]
 
 
@@ -133,7 +135,7 @@ def fetch_steam_achievements(
     schema_resp = http.get(schema_url)
     if schema_resp.status == 403:
         raise AdapterError("Steam rejected the API key (HTTP 403)")
-    schema_map: dict[str, tuple[str, str | None, str | None, str | None]] = {}
+    schema_map: dict[str, tuple[str, str | None, str | None, str | None, bool]] = {}
     if schema_resp.status == 200:
         schema_map = _parse_schema(parse_json_body(schema_resp))
 
@@ -174,8 +176,8 @@ def fetch_steam_achievements(
         if not apiname:
             continue
         achieved = bool(item.get("achieved"))
-        schema_title, schema_desc, icon_url, icon_locked_url = schema_map.get(
-            apiname, (apiname, None, None, None)
+        schema_title, schema_desc, icon_url, icon_locked_url, is_hidden = schema_map.get(
+            apiname, (apiname, None, None, None, False)
         )
         title = str(item.get("name") or schema_title).strip() or apiname
         desc = item.get("description")
@@ -195,6 +197,7 @@ def fetch_steam_achievements(
                 platform="steam",
                 icon_url=icon_url,
                 icon_locked_url=icon_locked_url,
+                is_hidden=is_hidden,
             )
         )
     return imported

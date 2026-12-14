@@ -114,20 +114,22 @@ def _ensure_achievement(
     grade: str | None = None,
     icon_url: str | None = None,
     icon_locked_url: str | None = None,
+    is_hidden: bool = False,
 ) -> int:
     """Insert an achievement definition for ``(game_id, source, key)`` if missing.
 
     If it already exists, backfills any missing metadata (description, platform,
-    grade, icon URLs) without touching existing unlocks.
+    grade, icon URLs, hidden flag) without touching existing unlocks.
     """
     row = conn.execute(
         """
-        SELECT id, description, platform, grade, icon_url, icon_locked_url
+        SELECT id, description, platform, grade, icon_url, icon_locked_url, is_hidden
         FROM achievements
         WHERE ifnull(game_id, 0) = ifnull(?, 0) AND source = ? AND key = ?
         """,
         (game_id, source, key),
     ).fetchone()
+    hidden_int = 1 if is_hidden else 0
     if row is not None:
         aid = int(row["id"])
         new_desc = row["description"] or description
@@ -135,29 +137,45 @@ def _ensure_achievement(
         new_grade = row["grade"] or grade
         new_icon = row["icon_url"] or icon_url
         new_locked = row["icon_locked_url"] or icon_locked_url
+        new_hidden = 1 if (int(row["is_hidden"]) or hidden_int) else 0
         if (
             new_desc != row["description"]
             or new_plat != row["platform"]
             or new_grade != row["grade"]
             or new_icon != row["icon_url"]
             or new_locked != row["icon_locked_url"]
+            or new_hidden != int(row["is_hidden"])
         ):
             conn.execute(
                 """
                 UPDATE achievements
-                SET description = ?, platform = ?, grade = ?, icon_url = ?, icon_locked_url = ?
+                SET description = ?, platform = ?, grade = ?, icon_url = ?,
+                    icon_locked_url = ?, is_hidden = ?
                 WHERE id = ?
                 """,
-                (new_desc, new_plat, new_grade, new_icon, new_locked, aid),
+                (new_desc, new_plat, new_grade, new_icon, new_locked, new_hidden, aid),
             )
         return aid
     cur = conn.execute(
         """
         INSERT INTO achievements
-            (game_id, key, title, description, source, platform, grade, icon_url, icon_locked_url, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            (game_id, key, title, description, source, platform, grade,
+             icon_url, icon_locked_url, is_hidden, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
-        (game_id, key, title, description, source, platform, grade, icon_url, icon_locked_url, now_iso),
+        (
+            game_id,
+            key,
+            title,
+            description,
+            source,
+            platform,
+            grade,
+            icon_url,
+            icon_locked_url,
+            hidden_int,
+            now_iso,
+        ),
     )
     return int(cur.lastrowid)
 
@@ -362,6 +380,7 @@ def record_imported_achievements(
                 grade=item.grade,
                 icon_url=item.icon_url,
                 icon_locked_url=item.icon_locked_url,
+                is_hidden=item.is_hidden,
             )
             if not item.achieved:
                 continue

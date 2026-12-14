@@ -95,6 +95,7 @@ class ImportedAchievement:
     grade: str | None = None  # "bronze" | "silver" | "gold" | "platinum" | None
     icon_url: str | None = None
     icon_locked_url: str | None = None
+    is_hidden: bool = False
 
 
 # -- Built-in adapter manifests (disabled by default!) ------------------------

@@ -1,6 +1,6 @@
 # Project Status
 
-Last updated: 2026-12-13
+Last updated: 2026-12-14
 
 > **Note on provenance:** When this Windows session began, the repository
 > (`origin/main`, commit `e8ba636`) contained only `README.md`, `LICENSE`, and
@@ -10,8 +10,8 @@ Last updated: 2026-12-13
 
 ## Summary
 
-- **Current phase:** Milestone 5.5 (Local Icon Cache, Steam Schema Sync, PSN Trophy Adapter & Cross-Platform Game Unification) — **COMPLETE**.
-- **Next milestone:** Owner hands-on verification (dashboard icons/catalog, optional Steam/PSN live sync) and post-core picks (anti-cheat handle audit, portable USB bundle, Lethal Company BepInEx mod, GitHub push).
+- **Current phase:** Milestone 8 (Real-Time Watchers: `shadPS4` + Live Steam `.bin` + Declarative File Watcher, `/api/v1/events`, and Progressive Spoiler-Free Hint System, schema v6) — **COMPLETE**.
+- **Next milestone:** Apply owner's chosen UI direction from the 6-theme exploration prototypes (`docs/theme-prototypes/`), wire live `/api/v1/events` unlock popups and progressive hint reveal controls into the live dashboard UI, then polish & push to GitHub when approved.
 
 ## Completed
 
@@ -135,7 +135,19 @@ Environment: Windows (win32), Python 3.13.5 (`C:\Users\youss\AppData\Local\Progr
 | Sleek Gaming Hub UI overhaul (Steam/Playnite two-pane sidebar, Game Detail Hero, Achievements sort, Merge Games UI) | **VERIFIED** (automated CSP/no-`innerHTML`/no-external-URL + API tests); live browser check **NOT RUN** yet | Redesigned dashboard with dark obsidian aesthetic, searchable/filterable/sortable left Library sidebar (`/` shortcut), rich Game Detail Hero banner (80×80 icon, completion bar, playtime, per-game Plat/Gold/Silver/Bronze counts), Recent Unlocks shelf, Now Playing hero banner, Achievements sort (`default`/`grade`/`title`/`locked`), fallback source icon badges, live unlock toast, Xbox scan checkbox, and Merge Games form. |
 | Full automated test suite (`pytest`) | **VERIFIED** | `223 passed` (including CSP, zero-`innerHTML`, zero-external-URL, achievements sort, per-game trophy grades, recent unlocks, and game icon tests). |
 
+## Milestone 8: Real-Time Watchers (`shadPS4`, Live Steam `.bin`, Declarative Files) & Progressive Spoiler-Free Hints
+
+| Check | Status | Details |
+|---|---|---|
+| Schema migration `006_hints_and_hidden.sql` (v5 → v6) | **VERIFIED** | Adds `is_hidden`, `missable`, `hint_tags` to `achievements` and creates `achievement_hints` (`tier IN (1, 2, 3)`). Captures `is_hidden` from Steam Web API, local Steam `.bin`, PSN (`trophyHidden`), and `shadPS4` (`hidden="yes"`). |
+| `shadPS4` PS4 emulator trophy reader & local icon importer (`shadps4.py`, `import-shadps4`, `POST /api/actions/import-shadps4`) | **VERIFIED** (automated tests); live Bloodborne/`shadPS4` run **NOT RUN** | Strictly read-only parser for `TROP.XML` (4 MiB cap, rejects `<!DOCTYPE`/`<!ENTITY` XXE/XML bombs), maps Platinum/Gold/Silver/Bronze + `is_hidden` + timestamps, validates raster magic bytes & copies local `TROP*.PNG` and `ICON0.PNG` into `<data_dir>/cache/icons/` using safe `<bucket>/<24-hex>.<ext>` paths, and records unlocks with `source='emulator'`, `origin='emulator'`, `verification_level='connector_reported'`. |
+| Declarative read-only file watchers & `LiveWatcherManager` (`watchers.py`, wired into `cli.run_monitor`) | **VERIFIED** | General-purpose, zero-`eval` declarative rules (`json` dot-paths, `ini` section/option, `text_log` contains/bounded-regex; 2 MiB size cap) stored in `<data_dir>/watchers.json`. Stat-fingerprinted `LiveWatcherManager` monitors active Steam `.bin` files mid-session, `shadPS4` `TROP.XML` files, and declarative save/config/log files on every monitor poll cycle. |
+| Live unlock event feed (`GET /api/v1/events?since=<iso>&limit=<n>`) | **VERIFIED** | Loopback-only, Host-allowlisted read-only feed returning chronological unlock events recorded after `since` plus `cursor` for live dashboard toasts and launcher integrations. |
+| Progressive 3-tier spoiler-free hint system (`hints.py`, `GET /api/achievements/<id>/hints?max_tier=0..3`, CSRF-protected `POST /api/actions/set-hint` & `/api/actions/import-hints`, CLI `hints show/set/import/export`) | **VERIFIED** | Tier 1 (zero-spoiler nudge) → Tier 2 (specific direction) → Tier 3 (exact requirement). Verified strict non-leakage: requesting `max_tier=1` never transmits Tier 2/3 text while reporting `available_tiers`. Includes built-in automatic live-progress hints for `tracker_auto` rules and portable JSON hint pack import/export (`schema_version: 1`). |
+| Full automated test suite (`pytest`) | **VERIFIED** | `233 passed in 18.17s` (223 existing + 10 new tests in `tests/test_shadps4_and_watchers.py` and `tests/test_hints.py`). |
+
 ## Next Actions
 
-1. Review `git log` / `README.md` and push local `main` to GitHub (`origin/main`) when owner gives the go-ahead — optionally tag `v0.1.0` to trigger GitHub Actions to build `AchievementTracker-Portable-win64.zip`.
-2. Optional future work: Xbox (`scan --xbox` + OpenXBL/OAuth adapter), Epic Games Layer 3 adapter, careful live anti-cheat detection test (Fortnite first, VALORANT last), and physical USB stick test on Windows 10 desktop.
+1. Review feedback on the 6 UI theme prototypes (`docs/theme-prototypes/`), then bring the chosen visual direction + live `/api/v1/events` toast popups + progressive spoiler-free hint reveal drawer into `src/achievement_tracker/ui/`.
+2. Optional live verification: run `achievement-tracker import-shadps4 --dir "<shadPS4_path>" --watch` against a real `shadPS4` install (e.g., Bloodborne), test a live mid-session Steam `.bin` unlock, and verify physical USB stick portable mode on Windows 10.
+3. Review `git log` / `README.md` and push local `main` to GitHub (`origin/main`) only when owner gives the go-ahead.

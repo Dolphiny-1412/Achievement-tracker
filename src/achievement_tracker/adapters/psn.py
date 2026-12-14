@@ -364,6 +364,7 @@ def fetch_psn_trophies_for_title(
         icon_url = str(raw_icon).strip() if isinstance(raw_icon, str) and raw_icon.strip() else None
         achieved = bool(u.get("earned"))
         unlocked_at = _parse_psn_iso(u.get("earnedDateTime")) if achieved else None
+        is_hidden = bool(d.get("trophyHidden") or u.get("trophyHidden"))
         items.append(
             ImportedAchievement(
                 key=f"psn_{title.np_communication_id}_{tid}",
@@ -379,6 +380,7 @@ def fetch_psn_trophies_for_title(
                 platform="psn",
                 grade=grade,
                 icon_url=icon_url,
+                is_hidden=is_hidden,
             )
         )
     return items

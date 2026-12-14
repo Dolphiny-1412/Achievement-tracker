@@ -256,6 +256,12 @@ def read_local_steam_achievements(
             desc = _pick_localized_text(display.get("desc"))
             icon_url = _icon_url_from_filename(aid, display.get("icon"))
             icon_locked_url = _icon_url_from_filename(aid, display.get("icon_gray"))
+            raw_hidden = display.get("hidden")
+            is_hidden = bool(
+                raw_hidden is True
+                or (isinstance(raw_hidden, int) and raw_hidden != 0)
+                or (isinstance(raw_hidden, str) and raw_hidden.strip().lower() in ("1", "true", "yes"))
+            )
 
             achieved = False
             unlocked_at: datetime | None = None
@@ -278,6 +284,7 @@ def read_local_steam_achievements(
                     platform="steam",
                     icon_url=icon_url,
                     icon_locked_url=icon_locked_url,
+                    is_hidden=is_hidden,
                 )
             )
     return items

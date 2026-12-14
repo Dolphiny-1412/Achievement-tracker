@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import json
 import sqlite3
 import sys
 import threading
@@ -35,6 +36,15 @@ from .discovery import (
     suggest_running_games,
 )
 from .game_icons import sync_game_icons
+from .hints import (
+    HintError,
+    UnknownAchievementError,
+    export_hint_pack,
+    get_achievement_hints,
+    load_and_import_hint_pack,
+    set_achievement_hint,
+    set_achievement_spoiler_meta,
+)
 from .icons import cache_icons_for_database
 from .paths import (
     app_root,
@@ -68,9 +78,22 @@ from .registry import (
 )
 from .rules import Rule, RuleValidationError, load_default_rules, load_rules_file
 from .sessions import SessionTracker, playtime_seconds
+from .shadps4 import (
+    ShadPS4Error,
+    default_shadps4_roots,
+    discover_shadps4_trophy_xmls,
+    sync_shadps4_trophy_xml,
+)
 from .steam_local import LocalSteamError, read_local_steam_achievements
 from .timeutil import utc_now
 from .unlocks import UnlockRecord, evaluate_database, list_unlocks, record_imported_achievements
+from .watchers import (
+    LiveWatcherManager,
+    WatcherConfig,
+    WatcherConfigError,
+    load_watcher_config,
+    save_watcher_config,
+)
 
 ProviderFactory = Callable[[], ProcessProvider]
 
@@ -211,6 +234,28 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--from-json", type=Path, default=None, help="offline JSON file import (no Sony token required)")
     p.add_argument("--cache-icons", action="store_true", help="also download trophy icons into local cache")
 
+    p = sub.add_parser("import-shadps4", help="read-only import of shadPS4 PS4 trophies and local PNG icons (e.g. Bloodborne)")
+    p.add_argument("--dir", type=Path, default=None, help="shadPS4 folder or TROP.XML path (auto-checks default shadPS4 paths if omitted)")
+    p.add_argument("--game", default=None, help="optional game title override when importing a single catalog")
+    p.add_argument("--watch", action="store_true", help="remember --dir in watchers.json for live real-time trophy watching")
+
+    p = sub.add_parser("hints", help="progressive spoiler-free achievement hints (Tier 1 nudge -> Tier 2 direction -> Tier 3 exact)")
+    hsub = p.add_subparsers(dest="hints_action", required=True)
+    hs = hsub.add_parser("show", help="show spoiler-safe hints for one achievement up to --tier")
+    hs.add_argument("achievement_id", type=int)
+    hs.add_argument("--tier", type=int, default=1, choices=[0, 1, 2, 3], help="maximum hint tier to reveal (default: 1)")
+    hset = hsub.add_parser("set", help="set a Tier 1/2/3 spoiler-free hint or missable metadata")
+    hset.add_argument("achievement_id", type=int)
+    hset.add_argument("--tier", type=int, choices=[1, 2, 3], default=None)
+    hset.add_argument("--text", default=None, help="hint text for --tier")
+    hset.add_argument("--missable", action="store_true", help="mark achievement as missable")
+    hset.add_argument("--tags", default="", help="comma-separated non-spoiler tags (e.g. exploration,post_game_ok)")
+    himp = hsub.add_parser("import", help="import a portable spoiler-free JSON hint pack")
+    himp.add_argument("pack_file", type=Path)
+    hexp = hsub.add_parser("export", help="export a game's spoiler-free hints to JSON")
+    hexp.add_argument("game", help="registered game name or alias")
+    hexp.add_argument("--out", type=Path, default=None, help="write JSON pack to file instead of stdout")
+
     p = sub.add_parser("sync-icons", help="download uncached achievement/trophy icons into local cache")
     p.add_argument("--game", help="only this game (name or alias)")
     p.add_argument("--limit", type=int, default=None, help="maximum achievement rows to process in this run")
@@ -260,6 +305,10 @@ def main(argv: Sequence[str] | None = None, *, provider_factory: ProviderFactory
         PluginError,
         PortableBuildError,
         LocalSteamError,
+        ShadPS4Error,
+        WatcherConfigError,
+        HintError,
+        UnknownAchievementError,
         AdapterError,
         CredentialError,
         ValueError,
@@ -584,10 +633,23 @@ def run_monitor(
     once: bool = False,
     rules: Sequence[Rule] | None = None,
     sync_steam_on_exit: bool = True,
+    watcher_manager: LiveWatcherManager | None = None,
+    enable_watchers: bool = True,
 ) -> None:
     """Poll until ``stop`` is set. Owns its own connection (SQLite
     connections must not be shared across threads)."""
     active_rules = list(rules) if rules is not None else load_default_rules()
+    live_watchers = watcher_manager
+    if live_watchers is None and enable_watchers:
+        try:
+            wcfg = load_watcher_config(db_path.parent)
+        except WatcherConfigError as exc:
+            print(f"warning: ignoring invalid watchers.json: {exc}", file=sys.stderr, flush=True)
+            wcfg = WatcherConfig()
+        live_watchers = LiveWatcherManager(
+            config=wcfg,
+            cache_root=db_path.parent / "cache" / "icons",
+        )
     conn = open_database(db_path)
     try:
         tracker = SessionTracker(conn, provider, end_grace_seconds=grace)
@@ -609,6 +671,14 @@ def run_monitor(
             ):
                 for unlock in evaluate_database(conn, active_rules):
                     print(f"unlocked: {_format_unlock(unlock)}", flush=True)
+            if live_watchers is not None and not poll_result.error:
+                active_ids = list(tracker.active_sessions.keys())
+                for hit in live_watchers.poll(conn, active_game_ids=active_ids):
+                    print(
+                        f"live unlock [{hit.source}] {hit.game_name}: "
+                        f"{hit.newly_unlocked} new achievement(s)",
+                        flush=True,
+                    )
             if sync_steam_on_exit and not poll_result.error and poll_result.ended:
                 _sync_ended_steam_games(conn, [gid for gid, _sid in poll_result.ended])
             if once or stop.wait(interval):
@@ -1327,6 +1397,102 @@ def _cmd_serve(args, db_path: Path, factory: ProviderFactory) -> int:
     return 0
 
 
+def _cmd_import_shadps4(args, db_path: Path, _factory) -> int:
+    roots = [args.dir] if args.dir is not None else default_shadps4_roots()
+    xmls = discover_shadps4_trophy_xmls(roots)
+    if args.watch and args.dir is not None:
+        cfg = load_watcher_config(db_path.parent)
+        resolved = args.dir.resolve()
+        existing = [p for p in cfg.shadps4_dirs if p.resolve() != resolved]
+        existing.append(resolved)
+        save_watcher_config(
+            db_path.parent,
+            WatcherConfig(shadps4_dirs=tuple(existing), file_watchers=cfg.file_watchers),
+        )
+        print(f"saved shadPS4 watch folder: {resolved}")
+    if not xmls:
+        print("no shadPS4 TROP.XML files found")
+        return 0
+    conn = open_database(db_path)
+    try:
+        cache_root = db_path.parent / "cache" / "icons"
+        for xml_path in xmls:
+            override = args.game if len(xmls) == 1 else None
+            res = sync_shadps4_trophy_xml(
+                conn, xml_path, game_name_override=override, cache_root=cache_root
+            )
+            print(
+                f"shadPS4 [{res.title_id}] {res.game_name}: "
+                f"{res.summary.definitions_seen} trophies, "
+                f"{res.summary.newly_unlocked} newly unlocked, "
+                f"{res.icons_cached} local icon(s) cached"
+            )
+    finally:
+        conn.close()
+    return 0
+
+
+def _cmd_hints(args, db_path: Path, _factory) -> int:
+    conn = open_database(db_path)
+    try:
+        action = args.hints_action
+        if action == "show":
+            view = get_achievement_hints(conn, args.achievement_id, max_tier=args.tier)
+            print(
+                f"achievement #{view.achievement_id} ({view.key})  "
+                f"hidden={view.is_hidden}  missable={view.missable}  "
+                f"tags={','.join(view.hint_tags) or '-'}  "
+                f"available_tiers={list(view.available_tiers)}"
+            )
+            if not view.hints:
+                print("  (no hints revealed at this tier)")
+            for h in view.hints:
+                print(f"  [Tier {h.tier} - {h.label}] ({h.source}) {h.text}")
+            return 0
+        if action == "set":
+            tags = [t.strip() for t in args.tags.split(",") if t.strip()] if args.tags else None
+            if args.missable or tags is not None:
+                set_achievement_spoiler_meta(
+                    conn,
+                    args.achievement_id,
+                    missable=True if args.missable else None,
+                    hint_tags=tags,
+                )
+            if args.tier is not None or args.text is not None:
+                if args.tier is None or not args.text:
+                    raise HintError("give both --tier and --text to save a hint")
+                entry = set_achievement_hint(
+                    conn, args.achievement_id, tier=args.tier, hint_text=args.text
+                )
+                print(f"saved Tier {entry.tier} hint for achievement #{args.achievement_id}")
+            else:
+                print(f"updated spoiler-free metadata for achievement #{args.achievement_id}")
+            return 0
+        if action == "import":
+            res = load_and_import_hint_pack(conn, args.pack_file)
+            print(
+                f"imported hint pack for {res.game_name!r}: "
+                f"{res.achievements_matched} matched, {res.achievements_unmatched} unmatched, "
+                f"{res.hints_written} hint(s) written"
+            )
+            return 0
+        if action == "export":
+            game = find_game(conn, args.game)
+            if game is None:
+                raise RegistryError(f"no game named {args.game!r}")
+            pack = export_hint_pack(conn, game.id)
+            rendered = json.dumps(pack, indent=2) + "\n"
+            if args.out is not None:
+                args.out.write_text(rendered, encoding="utf-8")
+                print(f"exported hint pack for {game.name!r} to {args.out}")
+            else:
+                print(rendered, end="")
+            return 0
+    finally:
+        conn.close()
+    return 0
+
+
 _COMMANDS = {
     "add-game": _cmd_add_game,
     "link-game": _cmd_link_game,
@@ -1353,6 +1519,8 @@ _COMMANDS = {
     "sync-steam-schemas": _cmd_sync_steam_schemas,
     "import-ra": _cmd_import_ra,
     "import-psn": _cmd_import_psn,
+    "import-shadps4": _cmd_import_shadps4,
+    "hints": _cmd_hints,
     "sync-icons": _cmd_sync_icons,
     "sync-game-icons": _cmd_sync_game_icons,
     "build-portable": _cmd_build_portable,
