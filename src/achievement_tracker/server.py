@@ -260,7 +260,9 @@ def build_summary(conn: sqlite3.Connection, clock: Clock = utc_now) -> dict[str,
                 "achievement_id": int(r["achievement_id"]),
                 "game_id": gid,
                 "game_name": game_names_map.get(gid) if gid is not None else None,
+                "key": r.get("key"),
                 "title": r["title"],
+                "description": r.get("description"),
                 "source": r["source"],
                 "platform": r["platform"],
                 "platforms": r.get("platforms", []),
@@ -273,7 +275,12 @@ def build_summary(conn: sqlite3.Connection, clock: Clock = utc_now) -> dict[str,
                     else 0
                 ),
                 "icon": _local_icon_route(r.get("icon_path")),
+                "unlocked": True,
                 "unlocked_at": r["unlocked_at"],
+                "verification_level": r.get("verification_level"),
+                "origin": r.get("origin"),
+                "is_hidden": bool(r.get("is_hidden")),
+                "missable": bool(r.get("missable")),
             }
         )
 

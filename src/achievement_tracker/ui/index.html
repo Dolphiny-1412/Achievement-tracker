@@ -421,6 +421,63 @@
       </div>
     </main>
   </div>
+  <div id="ach-modal-backdrop" class="modal-backdrop hidden" role="presentation">
+    <div id="ach-modal" class="ach-modal" role="dialog" aria-modal="true" aria-labelledby="ach-modal-title">
+      <div class="ach-modal-header">
+        <div id="ach-modal-icon" class="ach-modal-icon-wrap"></div>
+        <div class="ach-modal-head-body">
+          <div id="ach-modal-game" class="small muted"></div>
+          <h2 id="ach-modal-title" class="ach-modal-title">Achievement</h2>
+          <div id="ach-modal-badges" class="ach-meta"></div>
+        </div>
+        <button type="button" id="ach-modal-close" class="unlock-popup-close" aria-label="Close achievement details">×</button>
+      </div>
+
+      <div class="ach-modal-section">
+        <div class="ach-modal-label">Description</div>
+        <p id="ach-modal-desc" class="ach-modal-desc"></p>
+        <button type="button" id="btn-reveal-hidden" class="btn btn-tiny hidden">Reveal Hidden Description</button>
+      </div>
+
+      <div class="ach-modal-section ach-modal-rarity-box">
+        <div class="ach-modal-rarity-head">
+          <span class="ach-modal-label">Unlock Rate</span>
+          <span id="ach-modal-rarity-pct" class="ach-modal-rarity-pct"></span>
+        </div>
+        <div class="progress-track">
+          <div id="ach-modal-rarity-fill" class="progress-fill"></div>
+        </div>
+        <div id="ach-modal-rarity-note" class="small muted"></div>
+        <div id="ach-modal-local-rate" class="small muted"></div>
+      </div>
+
+      <div id="ach-modal-meta" class="ach-modal-meta-grid"></div>
+
+      <div class="ach-modal-section">
+        <div class="ach-modal-rarity-head">
+          <span class="ach-modal-label">Spoiler-Free Hints</span>
+          <button type="button" id="btn-toggle-hint-form" class="btn btn-tiny">Add / Edit Hint</button>
+        </div>
+        <div id="ach-modal-hints-list" class="stack"></div>
+        <div id="ach-modal-hints-controls" class="ach-actions"></div>
+        <form id="form-modal-hint" class="stack modal-hint-form hidden">
+          <label>Tier
+            <select name="tier" id="modal-hint-tier" class="input">
+              <option value="1">Tier 1 — Gentle Nudge (Zero Spoilers)</option>
+              <option value="2">Tier 2 — Specific Direction</option>
+              <option value="3">Tier 3 — Exact Requirement</option>
+            </select>
+          </label>
+          <label>Hint text
+            <input name="hint_text" id="modal-hint-text" class="input" required placeholder="Write a helpful spoiler-free tip...">
+          </label>
+          <button type="submit" class="btn primary btn-tiny">Save Hint</button>
+        </form>
+      </div>
+
+      <div id="ach-modal-actions" class="ach-modal-footer"></div>
+    </div>
+  </div>
   <aside id="unlock-popup" class="unlock-popup hidden" role="status" aria-live="polite" aria-atomic="true"></aside>
 </body>
 </html>

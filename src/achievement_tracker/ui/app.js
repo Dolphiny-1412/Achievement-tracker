@@ -87,6 +87,9 @@ const state = {
   popupQueue: [],
   popupActive: false,
   popupTimer: null,
+  modalAch: null,
+  modalHintsMaxTier: 0,
+  modalHiddenRevealed: false,
 };
 
 function el(tag, text, className) {
@@ -539,10 +542,7 @@ function renderOverview() {
           body.appendChild(rMeta);
         }
         card.appendChild(body);
-        card.addEventListener("click", () => {
-          if (u.game_id !== null && u.game_id !== undefined) openGameAchievements(u.game_id);
-          else switchTab("achievements");
-        });
+        card.addEventListener("click", () => openAchievementModal(u));
         return card;
       })
     );
@@ -688,7 +688,17 @@ function renderAchievements() {
     unlockWrap.replaceChildren(
       ...items.map((u) => {
         const isUnlocked = u.unlocked !== undefined ? u.unlocked : true;
-        const card = el("div", null, `ach-card ${isUnlocked ? "unlocked" : "locked"}`);
+        const card = el("div", null, `ach-card clickable ${isUnlocked ? "unlocked" : "locked"}`);
+        card.tabIndex = 0;
+        card.setAttribute("role", "button");
+        card.setAttribute("aria-label", `Inspect achievement ${u.title || ""}`);
+        card.addEventListener("click", () => openAchievementModal(u));
+        card.addEventListener("keydown", (e) => {
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            openAchievementModal(u);
+          }
+        });
         const head = el("div", null, "ach-head");
         head.appendChild(makeAchIconNode(u.icon, u.source, isUnlocked, false));
 
@@ -749,7 +759,8 @@ function renderAchievements() {
           const btn = el("button", "Unlock (0 XP)", "btn btn-tiny");
           btn.type = "button";
           btn.title = "Temporarily mark unlocked in your hub (self-reported, awards 0 XP)";
-          btn.addEventListener("click", async () => {
+          btn.addEventListener("click", async (e) => {
+            e.stopPropagation();
             btn.disabled = true;
             try {
               await postAction("/api/actions/toggle-achievement", {
@@ -770,7 +781,8 @@ function renderAchievements() {
           const btn = el("button", "Undo", "btn btn-tiny");
           btn.type = "button";
           btn.title = "Revert this self-reported unlock back to Locked";
-          btn.addEventListener("click", async () => {
+          btn.addEventListener("click", async (e) => {
+            e.stopPropagation();
             btn.disabled = true;
             try {
               await postAction("/api/actions/toggle-achievement", {
@@ -888,6 +900,243 @@ async function fetchAchievements({ append = false } = {}) {
     state.achLoading = false;
   }
   renderAchievements();
+}
+
+function closeAchievementModal() {
+  state.modalAch = null;
+  state.modalHintsMaxTier = 0;
+  state.modalHiddenRevealed = false;
+  const backdrop = document.getElementById("ach-modal-backdrop");
+  if (backdrop) backdrop.classList.add("hidden");
+  const hintForm = document.getElementById("form-modal-hint");
+  if (hintForm) hintForm.classList.add("hidden");
+}
+
+function renderModalHints(view) {
+  const listWrap = document.getElementById("ach-modal-hints-list");
+  const ctrlWrap = document.getElementById("ach-modal-hints-controls");
+  if (!listWrap || !ctrlWrap) return;
+
+  const hints = view.hints || [];
+  const avail = view.available_tiers || [];
+  const revealed = view.revealed_max_tier || 0;
+
+  if (hints.length === 0) {
+    if (avail.length > 0) {
+      listWrap.replaceChildren(
+        el("p", `${avail.length} spoiler-free hint tier(s) available — reveal one step at a time.`, "small muted")
+      );
+    } else {
+      listWrap.replaceChildren(
+        el("p", "No hints saved for this achievement yet. Add a personal spoiler-free tip anytime.", "small muted")
+      );
+    }
+  } else {
+    listWrap.replaceChildren(
+      ...hints.map((h) => {
+        const box = el("div", null, "hint-item");
+        box.appendChild(el("div", `Tier ${h.tier} · ${h.label}`, "ach-modal-label"));
+        box.appendChild(el("div", h.text, "small"));
+        return box;
+      })
+    );
+  }
+
+  const nextTier = avail.find((t) => t > revealed);
+  ctrlWrap.replaceChildren();
+  if (nextTier !== undefined) {
+    const btn = el("button", `Reveal Tier ${nextTier} Hint`, "btn btn-tiny primary");
+    btn.type = "button";
+    btn.addEventListener("click", () => {
+      loadModalHints(view.achievement_id, nextTier);
+    });
+    ctrlWrap.appendChild(btn);
+  }
+}
+
+async function loadModalHints(achievementId, maxTier) {
+  if (!achievementId) return;
+  const listWrap = document.getElementById("ach-modal-hints-list");
+  try {
+    const view = await getJson(`/api/achievements/${achievementId}/hints?max_tier=${maxTier}`);
+    if (!state.modalAch || state.modalAch.achievement_id !== achievementId) return;
+    state.modalHintsMaxTier = view.revealed_max_tier || 0;
+    renderModalHints(view);
+  } catch (err) {
+    if (listWrap) listWrap.replaceChildren(el("p", `Could not load hints: ${err.message}`, "small muted"));
+  }
+}
+
+function renderAchievementModal() {
+  const u = state.modalAch;
+  if (!u) return;
+  const isUnlocked = u.unlocked !== undefined ? Boolean(u.unlocked) : true;
+  const isSelfReported =
+    isUnlocked && (u.verification_level === "self_reported" || u.source === "tracker_manual");
+
+  document
+    .getElementById("ach-modal-icon")
+    .replaceChildren(makeAchIconNode(u.icon, u.source, isUnlocked, false));
+  document.getElementById("ach-modal-game").textContent = u.game_name || "Global Achievement";
+  document.getElementById("ach-modal-title").textContent = u.title || "Achievement";
+
+  const badges = document.getElementById("ach-modal-badges");
+  badges.replaceChildren();
+  badges.appendChild(
+    el("span", SOURCE_LABELS[u.source] || u.source || "Tracker", `badge src-${u.source || "unknown"}`)
+  );
+  const plats =
+    Array.isArray(u.platforms) && u.platforms.length > 0
+      ? u.platforms
+      : u.platform
+        ? [u.platform]
+        : [];
+  appendPlatformTags(badges, plats, u.unlocked_platforms || []);
+  if (u.grade) {
+    badges.appendChild(el("span", u.grade.toUpperCase(), `badge grade-${u.grade}`));
+  }
+  if (isSelfReported) {
+    badges.appendChild(el("span", "0 XP · Self-Reported", "badge xp-pill zero"));
+  } else if (typeof u.xp === "number" && u.xp > 0) {
+    badges.appendChild(
+      el("span", isUnlocked ? `+${u.xp} XP` : `${u.xp} XP`, `badge xp-pill${isUnlocked ? "" : " locked"}`)
+    );
+  }
+  if (u.is_hidden) {
+    badges.appendChild(el("span", "Hidden", "badge muted"));
+  }
+  if (u.missable) {
+    badges.appendChild(el("span", "Missable", "badge rarity-very-rare"));
+  }
+
+  // Description (with spoiler mask for locked hidden achievements)
+  const descEl = document.getElementById("ach-modal-desc");
+  const revealBtn = document.getElementById("btn-reveal-hidden");
+  const maskHidden = Boolean(u.is_hidden && !isUnlocked && !state.modalHiddenRevealed);
+  if (maskHidden) {
+    descEl.textContent = "Hidden achievement description masked to prevent spoilers.";
+    revealBtn.classList.remove("hidden");
+  } else {
+    descEl.textContent = u.description || "No description provided for this achievement.";
+    revealBtn.classList.add("hidden");
+  }
+
+  // Unlock rate (global synced rate + local tracker profile rate)
+  const pctEl = document.getElementById("ach-modal-rarity-pct");
+  const fillEl = document.getElementById("ach-modal-rarity-fill");
+  const noteEl = document.getElementById("ach-modal-rarity-note");
+  const localEl = document.getElementById("ach-modal-local-rate");
+
+  const localPct = isUnlocked ? 100 : 0;
+  localEl.textContent = `On this tracker: ${localPct}% (${isUnlocked ? "1 / 1" : "0 / 1"} local profile — local-only, no telemetry)`;
+
+  if (typeof u.rarity_percent === "number") {
+    const pct = Math.max(0, Math.min(100, u.rarity_percent));
+    const tierLabel =
+      pct < 5 ? "Ultra Rare" : pct < 15 ? "Very Rare" : pct < 35 ? "Rare" : "Common";
+    pctEl.textContent = `${pct.toFixed(1)}% · ${tierLabel}`;
+    fillEl.style.width = `${Math.max(2, Math.round(pct))}%`;
+    fillEl.className = `progress-fill${pct < 15 ? " done" : ""}`;
+    noteEl.textContent = `${pct.toFixed(1)}% of players unlocked this achievement (cached global rate).`;
+  } else {
+    pctEl.textContent = `${localPct}% (Local)`;
+    fillEl.style.width = `${localPct}%`;
+    fillEl.className = `progress-fill${isUnlocked ? " done" : ""}`;
+    noteEl.textContent =
+      "No global unlock percentage synced for this achievement yet. Run \"Sync Global Rarity (%)\" in Manage & Sync if available.";
+  }
+
+  // Metadata details grid
+  const metaGrid = document.getElementById("ach-modal-meta");
+  const addCell = (label, val) => {
+    const cell = el("div", null, "ach-modal-meta-cell");
+    cell.appendChild(el("span", label, "ach-modal-label"));
+    cell.appendChild(el("span", val, "ach-modal-meta-val"));
+    metaGrid.appendChild(cell);
+  };
+  metaGrid.replaceChildren();
+  addCell("Status", isUnlocked ? "Unlocked" : "Locked");
+  addCell("Unlocked At", isUnlocked && u.unlocked_at ? fmtTime(u.unlocked_at) : "—");
+  addCell("Verification", isUnlocked ? (u.verification_level || "—") : "Not yet unlocked");
+  if (u.key) addCell("Achievement ID", u.key);
+
+  // Footer action buttons
+  const footer = document.getElementById("ach-modal-actions");
+  footer.replaceChildren();
+  if (u.game_id !== null && u.game_id !== undefined && String(u.game_id) !== state.achGameFilter) {
+    const goBtn = el("button", "View Game", "btn");
+    goBtn.type = "button";
+    goBtn.addEventListener("click", () => {
+      const gid = u.game_id;
+      closeAchievementModal();
+      openGameAchievements(gid);
+    });
+    footer.appendChild(goBtn);
+  }
+  if (!isUnlocked && u.achievement_id) {
+    const unlockBtn = el("button", "Unlock (0 XP)", "btn");
+    unlockBtn.type = "button";
+    unlockBtn.addEventListener("click", async () => {
+      unlockBtn.disabled = true;
+      try {
+        await postAction("/api/actions/toggle-achievement", {
+          achievement_id: u.achievement_id,
+          unlocked: true,
+        });
+        u.unlocked = true;
+        u.verification_level = "self_reported";
+        u.unlocked_at = new Date().toISOString();
+        u.xp = 0;
+        renderAchievementModal();
+        showToast(`Marked "${u.title}" unlocked (Self-Reported · 0 XP).`, true);
+        await refresh({ forceAchievements: true });
+      } catch (err) {
+        unlockBtn.disabled = false;
+        showToast(err.message, false);
+      }
+    });
+    footer.appendChild(unlockBtn);
+  } else if (isSelfReported && u.achievement_id && u.verification_level === "self_reported") {
+    const undoBtn = el("button", "Undo Self-Reported", "btn");
+    undoBtn.type = "button";
+    undoBtn.addEventListener("click", async () => {
+      undoBtn.disabled = true;
+      try {
+        await postAction("/api/actions/toggle-achievement", {
+          achievement_id: u.achievement_id,
+          unlocked: false,
+        });
+        u.unlocked = false;
+        u.verification_level = null;
+        u.unlocked_at = null;
+        renderAchievementModal();
+        showToast(`Reverted "${u.title}" back to Locked.`, true);
+        await refresh({ forceAchievements: true });
+      } catch (err) {
+        undoBtn.disabled = false;
+        showToast(err.message, false);
+      }
+    });
+    footer.appendChild(undoBtn);
+  }
+  const doneBtn = el("button", "Close", "btn primary");
+  doneBtn.type = "button";
+  doneBtn.addEventListener("click", closeAchievementModal);
+  footer.appendChild(doneBtn);
+}
+
+function openAchievementModal(u) {
+  state.modalAch = { ...u };
+  state.modalHintsMaxTier = 0;
+  state.modalHiddenRevealed = false;
+  const hintForm = document.getElementById("form-modal-hint");
+  if (hintForm) hintForm.classList.add("hidden");
+  renderAchievementModal();
+  const backdrop = document.getElementById("ach-modal-backdrop");
+  if (backdrop) backdrop.classList.remove("hidden");
+  if (u.achievement_id) {
+    loadModalHints(u.achievement_id, 0);
+  }
 }
 
 function switchTab(target) {
@@ -1597,6 +1846,43 @@ function wireEvents() {
       xp: 180,
       icon: null,
     });
+  });
+
+  document.getElementById("ach-modal-close").addEventListener("click", closeAchievementModal);
+  document.getElementById("ach-modal-backdrop").addEventListener("click", (e) => {
+    if (e.target === e.currentTarget) closeAchievementModal();
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && state.modalAch) {
+      closeAchievementModal();
+    }
+  });
+  document.getElementById("btn-reveal-hidden").addEventListener("click", () => {
+    state.modalHiddenRevealed = true;
+    renderAchievementModal();
+  });
+  document.getElementById("btn-toggle-hint-form").addEventListener("click", () => {
+    document.getElementById("form-modal-hint").classList.toggle("hidden");
+  });
+  document.getElementById("form-modal-hint").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (!state.modalAch || !state.modalAch.achievement_id) return;
+    const tier = Number(document.getElementById("modal-hint-tier").value);
+    const text = String(document.getElementById("modal-hint-text").value || "").trim();
+    if (!text) return;
+    try {
+      await postAction("/api/actions/set-hint", {
+        achievement_id: state.modalAch.achievement_id,
+        tier,
+        hint_text: text,
+      });
+      document.getElementById("modal-hint-text").value = "";
+      document.getElementById("form-modal-hint").classList.add("hidden");
+      showToast(`Saved Tier ${tier} hint.`, true);
+      await loadModalHints(state.modalAch.achievement_id, Math.max(state.modalHintsMaxTier, tier));
+    } catch (err) {
+      showToast(err.message, false);
+    }
   });
 
   document.getElementById("form-rename-game").addEventListener("submit", async (e) => {
