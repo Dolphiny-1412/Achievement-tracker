@@ -56,6 +56,7 @@
             <button type="button" class="chip" data-lib-filter="steam">Steam</button>
             <button type="button" class="chip" data-lib-filter="psn">PSN</button>
             <button type="button" class="chip" data-lib-filter="played">Played</button>
+            <button type="button" class="chip" data-lib-filter="apps">Apps</button>
           </div>
           <select id="game-sort" class="input compact-select" aria-label="Sort games">
             <option value="recent">Recent</option>
@@ -122,6 +123,7 @@
           <div class="card">
             <div class="label">Games in library</div>
             <div class="value" id="game-count">-</div>
+            <div class="small muted" id="app-count-note"></div>
           </div>
           <div class="card">
             <div class="label">Achievements &amp; trophies</div>
@@ -242,6 +244,7 @@
               <option value="on_hold">On Hold</option>
               <option value="dropped">Dropped</option>
             </select>
+            <button type="button" id="btn-hero-category" class="btn">Mark as App</button>
             <button type="button" id="btn-hero-evaluate" class="btn primary">Evaluate Rules</button>
             <button type="button" id="btn-hero-all" class="btn">All Games</button>
           </div>
@@ -504,6 +507,7 @@
             <div class="stack">
               <button type="button" id="btn-backup" class="btn primary">Create Live Backup</button>
               <button type="button" id="btn-evaluate-manage" class="btn">Evaluate Layer 1 Rules</button>
+              <button type="button" id="btn-classify-apps" class="btn">Auto-Classify Apps &amp; Launchers</button>
               <button type="button" id="btn-test-popup" class="btn">Preview Unlock Popup</button>
               <p id="backup-info" class="muted small"></p>
             </div>

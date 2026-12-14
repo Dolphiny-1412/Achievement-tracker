@@ -43,10 +43,139 @@ from .registry import (
 )
 from .timeutil import Clock, utc_now
 
-#: Steam AppIDs for common non-game tools/redistributables that run in the
-#: background or are not games (e.g. Steamworks Common Redistributables,
-#: Wallpaper Engine). Users can still add them manually if desired.
-SKIPPED_STEAM_APPIDS = frozenset({"228980", "431960"})
+#: Steam AppIDs for common non-game tools/redistributables/desktop companions
+#: that run in the background or are not games. Users can still add them manually
+#: or reclassify them from Apps -> Games in the UI.
+SKIPPED_STEAM_APPIDS = frozenset(
+    {
+        "228980",   # Steamworks Common Redistributables
+        "431960",   # Wallpaper Engine
+        "3301060",  # Desktop Mate
+        "250820",   # SteamVR
+        "993090",   # Lossless Scaling
+        "388080",   # Borderless Gaming
+        "1811990",  # VTube Studio
+        "365670",   # Blender
+        "431730",   # Aseprite
+        "629520",   # Soundpad
+        "1070560",  # Steam Linux Runtime
+        "1391110",  # Steam Linux Runtime - Soldier
+        "1628350",  # Steam Linux Runtime - Sniper
+    }
+)
+
+#: Known non-game desktop apps, utilities, and launchers (lowercase normalized).
+NON_GAME_APP_TITLES = frozenset(
+    {
+        "wallpaper engine",
+        "desktop mate",
+        "minecraft launcher",
+        "lossless scaling",
+        "borderless gaming",
+        "steamvr",
+        "vtube studio",
+        "crosshair x",
+        "obs studio",
+        "msi afterburner",
+        "discord",
+        "blender",
+        "aseprite",
+        "soundpad",
+        "fxsound",
+        "voicemod",
+        "lively wallpaper",
+        "live2dviewerex",
+        "translucenttb",
+        "rainmeter",
+        "wemod",
+        "cheat engine",
+        "playnite",
+        "heroic games launcher",
+        "epic games launcher",
+        "ea app",
+        "ubisoft connect",
+        "gog galaxy",
+        "riot client",
+        "battle.net",
+        "hoyoplay",
+        "xbox app",
+        "steamworks common redistributables",
+    }
+)
+NON_GAME_APP_SUFFIXES = (
+    " launcher",
+    " redistributable",
+    " redistributables",
+    " dedicated server",
+    " sdk",
+)
+NON_GAME_APP_EXES = frozenset(
+    {
+        "wallpaper32.exe",
+        "wallpaper64.exe",
+        "desktopmate.exe",
+        "minecraftlauncher.exe",
+        "gamelaunchhelper.exe",
+        "riotclientservices.exe",
+        "epicgameslauncher.exe",
+        "goggalaxy.exe",
+        "playnite.desktopapp.exe",
+        "losslessscaling.exe",
+        "borderlessgaming.exe",
+        "vtubestudio.exe",
+    }
+)
+
+
+def is_non_game_app(
+    title: str | None,
+    *,
+    exe_name: str | None = None,
+    steam_appid: str | None = None,
+) -> bool:
+    """Return True if an entry is a known non-game utility, desktop app, or launcher."""
+    if steam_appid and str(steam_appid).strip() in SKIPPED_STEAM_APPIDS:
+        return True
+    if exe_name and Path(exe_name).name.strip().lower() in NON_GAME_APP_EXES:
+        return True
+    if title:
+        low = re.sub(r"\s+", " ", title.strip().lower())
+        # Strip trailing version tokens like "v1.10.4" when checking known app names
+        base = re.sub(r"\s+v?\d+(?:\.\d+)+$", "", low).strip()
+        if low in NON_GAME_APP_TITLES or base in NON_GAME_APP_TITLES:
+            return True
+        if any(base.endswith(sfx) for sfx in NON_GAME_APP_SUFFIXES):
+            return True
+    return False
+
+
+def reclassify_known_apps(conn: sqlite3.Connection) -> list[str]:
+    """Mark any already-registered non-game apps/launchers in SQLite as ``category = 'app'``."""
+    ext_by_gid: dict[int, str] = {}
+    for row in conn.execute("SELECT game_id, external_id FROM game_external_ids WHERE lower(platform) = 'steam'"):
+        ext_by_gid[int(row["game_id"])] = str(row["external_id"])
+    exe_by_gid: dict[int, list[str]] = {}
+    for row in conn.execute("SELECT game_id, process_name, exe_path FROM game_executables WHERE excluded = 0"):
+        gid = int(row["game_id"])
+        if row["process_name"]:
+            exe_by_gid.setdefault(gid, []).append(str(row["process_name"]))
+        if row["exe_path"]:
+            exe_by_gid.setdefault(gid, []).append(Path(str(row["exe_path"])).name)
+
+    changed: list[str] = []
+    rows = conn.execute("SELECT id, name FROM games WHERE category = 'game'").fetchall()
+    with transaction(conn):
+        for r in rows:
+            gid = int(r["id"])
+            name = str(r["name"])
+            exes = exe_by_gid.get(gid, [])
+            is_app = is_non_game_app(name, steam_appid=ext_by_gid.get(gid)) or any(
+                is_non_game_app(None, exe_name=e) for e in exes
+            )
+            if is_app:
+                conn.execute("UPDATE games SET category = 'app' WHERE id = ?", (gid,))
+                changed.append(name)
+    return changed
 
 #: Directory names skipped while walking a game install tree.
 IGNORED_DIRS = frozenset(
@@ -136,6 +265,14 @@ IGNORED_EXES = frozenset(
         "createdump.exe",
         "d3dconfig.exe",
         "d3d12stateobjectcompiler.exe",
+        "wallpaper32.exe",
+        "wallpaper64.exe",
+        "desktopmate.exe",
+        "minecraftlauncher.exe",
+        "gamelaunchhelper.exe",
+        "riotclientservices.exe",
+        "epicgameslauncher.exe",
+        "goggalaxy.exe",
     }
 )
 
@@ -559,7 +696,7 @@ def scan_steam(steam_root: Path | None = None, *, pe_reader=read_pe_version_stri
             if not name or not installdir:
                 continue
             game_dir = steamapps / "common" / installdir
-            if appid in SKIPPED_STEAM_APPIDS:
+            if is_non_game_app(name, steam_appid=appid):
                 result.skipped.append(SkippedEntry(name, game_dir, "non-game Steam utility/redist"))
                 continue
             if appid and appid in seen_appids:
@@ -837,6 +974,9 @@ def scan_xbox(
                 top_folder_name=sub.name,
                 pe_reader=pe_reader,
             )
+            if is_non_game_app(title, exe_name=primary.name if primary else None):
+                result.skipped.append(SkippedEntry(title, sub, "non-game app / launcher"))
+                continue
             cand = [primary] if primary else []
             for e in exes:
                 if e not in cand:
@@ -911,6 +1051,9 @@ def scan_folder(
         title, src = resolve_title(
             primary, manifest_title=gog_title, top_folder_name=sub.name, pe_reader=pe_reader
         )
+        if is_non_game_app(title, exe_name=primary.name, steam_appid=local_appid):
+            result.skipped.append(SkippedEntry(title, sub, "non-game app / launcher"))
+            continue
         result.games.append(
             DiscoveredGame(
                 title=title,
@@ -971,6 +1114,8 @@ def suggest_running_games(
             continue
 
         title, src = resolve_title(exe, top_folder_name=top_name, pe_reader=pe_reader)
+        if is_non_game_app(title, exe_name=proc.name):
+            continue
         # Deduplicate multi-process games (e.g. two PBZ.exe binaries in one install dir).
         dedup_key = (
             title.casefold(),

@@ -379,3 +379,121 @@ def test_find_local_steam_id_reads_most_recent(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     assert find_local_steam_id(tmp_path) == "76561198000000002"
+
+
+def test_games_vs_apps_discovery_filtering_reclassify_and_exclusion(tmp_path: Path) -> None:
+    import json
+    import threading
+    from http.client import HTTPConnection
+
+    from achievement_tracker.db import open_database
+    from achievement_tracker.discovery import is_non_game_app, reclassify_known_apps
+    from achievement_tracker.plugins import ImportedAchievement
+    from achievement_tracker.registry import add_executable, add_game, load_matcher
+    from achievement_tracker.scoring import load_profile_score
+    from achievement_tracker.server import build_summary, make_server
+    from achievement_tracker.unlocks import record_imported_achievements
+
+    # 1. Pure classifier catches Desktop Mate (with version), Wallpaper Engine, Minecraft Launcher
+    assert is_non_game_app("Desktop Mate v1.10.4") is True
+    assert is_non_game_app("Wallpaper Engine") is True
+    assert is_non_game_app("Minecraft Launcher") is True
+    assert is_non_game_app("ELDEN RING") is False
+    assert is_non_game_app("Minecraft") is False
+
+    # 2. scan_folder automatically skips non-game apps/launchers while keeping real games
+    games_root = tmp_path / "Games"
+    for folder, exe in [
+        ("Desktop Mate v1.10.4", "App.exe"),
+        ("Minecraft Launcher", "Start.exe"),
+        ("Hollow Knight", "hollow_knight.exe"),
+    ]:
+        d = games_root / folder
+        d.mkdir(parents=True)
+        (d / exe).write_bytes(b"MZ")
+    scanned = scan_folder(games_root, pe_reader=lambda _p: {})
+    assert [g.title for g in scanned.games] == ["Hollow Knight"]
+    assert {s.name for s in scanned.skipped} == {"Desktop Mate", "Minecraft Launcher"}
+
+    # 3. Existing apps in SQLite get reclassified and excluded from matcher, KPIs, and XP
+    db_path = tmp_path / "tracker.db"
+    conn = open_database(db_path)
+    er_id = add_game(conn, "ELDEN RING")
+    add_executable(conn, er_id, process_name="eldenring.exe")
+    dm_id = add_game(conn, "Desktop Mate")
+    add_executable(conn, dm_id, process_name="DesktopMate.exe")
+    ml_id = add_game(conn, "Minecraft Launcher")
+    add_executable(conn, ml_id, process_name="MinecraftLauncher.exe")
+    record_imported_achievements(
+        conn,
+        game_id=dm_id,
+        items=[ImportedAchievement("DM1", "Pet Desktop", None, True, platform="steam", grade="gold")],
+        source="platform_import",
+        origin="platform_import",
+        verification_level="platform_verified",
+        adapter_id="steam",
+    )
+
+    moved = reclassify_known_apps(conn)
+    assert set(moved) == {"Desktop Mate", "Minecraft Launcher"}
+
+    # load_matcher() ignores entries marked category='app' (never triggers Now Playing!)
+    m = load_matcher(conn)
+    assert m.match(ProcessInfo(1, "eldenring.exe", None, 1.0)) == {er_id}
+    assert m.match(ProcessInfo(2, "DesktopMate.exe", None, 1.0)) == set()
+    assert m.match(ProcessInfo(3, "MinecraftLauncher.exe", None, 1.0)) == set()
+
+    # Summary & XP exclude apps from game_count, total_unlocks, and total_xp
+    summary = build_summary(conn)
+    assert summary["game_count"] == 1
+    assert summary["app_count"] == 2
+    assert summary["total_unlocks"] == 0
+    assert load_profile_score(conn).total_xp == 0
+    conn.close()
+
+    # 4. Dashboard API lets user reclassify an entry back to 'game' or to 'app'
+    srv = make_server(db_path, port=0)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    t.start()
+    try:
+        c = HTTPConnection("127.0.0.1", port, timeout=5)
+        host = f"127.0.0.1:{port}"
+        c.request("GET", "/api/csrf", headers={"Host": host})
+        csrf = json.loads(c.getresponse().read())["csrf_token"]
+
+        body = json.dumps({"game_id": dm_id, "category": "game"}).encode()
+        c.request(
+            "POST",
+            "/api/actions/set-game-category",
+            body=body,
+            headers={
+                "Host": host,
+                "Origin": f"http://{host}",
+                "Content-Type": "application/json",
+                "X-CSRF-Token": csrf,
+                "Content-Length": str(len(body)),
+            },
+        )
+        r1 = c.getresponse()
+        assert r1.status == 200 and json.loads(r1.read())["category"] == "game"
+
+        body2 = b"{}"
+        c.request(
+            "POST",
+            "/api/actions/classify-apps",
+            body=body2,
+            headers={
+                "Host": host,
+                "Origin": f"http://{host}",
+                "Content-Type": "application/json",
+                "X-CSRF-Token": csrf,
+                "Content-Length": str(len(body2)),
+            },
+        )
+        r2 = c.getresponse()
+        assert r2.status == 200 and json.loads(r2.read())["reclassified"] == ["Desktop Mate"]
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        t.join(timeout=3)

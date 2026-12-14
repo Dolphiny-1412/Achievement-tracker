@@ -46,6 +46,7 @@ from .dedup import (
 from .discovery import (
     DEFAULT_FOLDER_EXCLUDED_PROCESSES,
     _read_local_steam_appid,
+    reclassify_known_apps,
     register_discovered,
     scan_epic,
     scan_folder,
@@ -80,6 +81,7 @@ from .registry import (
     merge_games,
     rename_game,
     set_external_id,
+    set_game_category,
 )
 from .rules import compute_rule_progress, load_default_rules
 from .rpcs3 import RPCS3Error, discover_rpcs3_trophy_dirs, sync_rpcs3_trophy_dir
@@ -163,6 +165,8 @@ ACTION_ROUTES = frozenset(
         "/api/actions/toggle-pin",
         "/api/actions/add-appid-dir",
         "/api/actions/remove-appid-dir",
+        "/api/actions/set-game-category",
+        "/api/actions/classify-apps",
     }
 )
 VALID_GAME_STATUSES = frozenset({"playing", "completed", "backlog", "on_hold", "dropped"})
@@ -231,9 +235,14 @@ def build_summary(conn: sqlite3.Connection, clock: Clock = utc_now) -> dict[str,
     now = clock()
     stale_cutoff = to_iso(now - timedelta(seconds=STALE_AFTER_SECONDS))
 
+    # Separate real games from non-game apps/utilities ('app') so apps like Wallpaper Engine,
+    # Desktop Mate, or launchers never inflate game counts, playtime, or XP.
+    app_ids = {int(r[0]) for r in conn.execute("SELECT id FROM games WHERE category = 'app'")}
+
     # Deduplicate cross-platform official achievements (e.g., PSN + Steam on the same game)
     # so counts, trophy grades, and profile score never double-count the same achievement.
-    deduped = load_deduplicated_achievements(conn)
+    all_deduped = load_deduplicated_achievements(conn)
+    deduped = [item for item in all_deduped if item.get("game_id") not in app_ids]
     unlock_counts: dict[int | None, int] = {}
     def_counts: dict[int | None, int] = {}
     total_unlocks = 0
@@ -241,16 +250,20 @@ def build_summary(conn: sqlite3.Connection, clock: Clock = utc_now) -> dict[str,
     trophy_grades: dict[str, int] = {"platinum": 0, "gold": 0, "silver": 0, "bronze": 0}
     grades_by_game: dict[int, dict[str, int]] = {}
 
-    for item in deduped:
+    for item in all_deduped:
         gid = int(item["game_id"]) if item.get("game_id") is not None else None
+        is_app = gid in app_ids
         def_counts[gid] = def_counts.get(gid, 0) + 1
-        total_definitions += 1
+        if not is_app:
+            total_definitions += 1
         if item["unlocked"]:
             unlock_counts[gid] = unlock_counts.get(gid, 0) + 1
-            total_unlocks += 1
+            if not is_app:
+                total_unlocks += 1
             g_key = str(item["grade"]).lower() if item.get("grade") else ""
             if g_key in trophy_grades:
-                trophy_grades[g_key] += 1
+                if not is_app:
+                    trophy_grades[g_key] += 1
                 if gid is not None:
                     bucket = grades_by_game.setdefault(
                         gid, {"platinum": 0, "gold": 0, "silver": 0, "bronze": 0}
@@ -349,14 +362,23 @@ def build_summary(conn: sqlite3.Connection, clock: Clock = utc_now) -> dict[str,
     games = []
     playing = []
     total = 0.0
-    for g in conn.execute("SELECT id, name, icon_path, status FROM games ORDER BY name COLLATE NOCASE"):
+    game_count = 0
+    app_count = 0
+    for g in conn.execute("SELECT id, name, icon_path, status, category FROM games ORDER BY name COLLATE NOCASE"):
         gid = int(g["id"])
+        cat = str(g["category"] or "game")
+        is_app = cat == "app"
+        if is_app:
+            app_count += 1
+        else:
+            game_count += 1
         icon_route = _local_icon_route(g["icon_path"])
         rows = sessions_by_game.get(gid, [])
         playtime = sum(
             _duration(r["started_at"], r["ended_at"] or r["last_seen_at"]) for r in rows
         )
-        total += playtime
+        if not is_app:
+            total += playtime
         open_row = next((r for r in rows if r["ended_at"] is None), None)
         last_played = max(
             (r["ended_at"] or r["last_seen_at"] or r["started_at"] for r in rows), default=None
@@ -367,6 +389,7 @@ def build_summary(conn: sqlite3.Connection, clock: Clock = utc_now) -> dict[str,
             "name": g["name"],
             "icon": icon_route,
             "status": g["status"],
+            "category": cat,
             "playtime_seconds": round(playtime, 3),
             "session_count": len(rows),
             "unlock_count": unlock_counts.get(gid, 0),
@@ -377,11 +400,11 @@ def build_summary(conn: sqlite3.Connection, clock: Clock = utc_now) -> dict[str,
             ),
             "platforms": platforms_by_game.get(gid, []),
             "last_played": last_played,
-            "playing_now": bool(open_row) and not stale,
+            "playing_now": bool(open_row) and not stale and not is_app,
             "open_session_stale": stale,
         }
         games.append(entry)
-        if open_row is not None and not stale:
+        if open_row is not None and not stale and not is_app:
             playing.append(
                 {
                     "game_id": gid,
@@ -403,7 +426,8 @@ def build_summary(conn: sqlite3.Connection, clock: Clock = utc_now) -> dict[str,
             "platforms": g["platforms"],
         }
         for g in games
-        if g["achievement_total"] >= 5
+        if g["category"] != "app"
+        and g["achievement_total"] >= 5
         and 0 < g["unlock_count"] < g["achievement_total"]
         and (g["unlock_count"] / g["achievement_total"]) >= 0.25
     ]
@@ -415,6 +439,8 @@ def build_summary(conn: sqlite3.Connection, clock: Clock = utc_now) -> dict[str,
     return {
         "generated_at": to_iso(now),
         "mode": "portable" if is_portable() else "installed",
+        "game_count": game_count,
+        "app_count": app_count,
         "total_playtime_seconds": round(total, 3),
         "total_unlocks": total_unlocks,
         "total_definitions": total_definitions,
@@ -2146,6 +2172,26 @@ class DashboardHandler(BaseHTTPRequestHandler):
                         ),
                     )
                     self._send_json(HTTPStatus.OK, {"ok": True, "removed": raw_dir})
+                    return
+                if route == "/api/actions/set-game-category":
+                    gid = _body_int(body, "game_id")
+                    cat = _body_str(body, "category").lower()
+                    grow = conn.execute("SELECT name FROM games WHERE id = ?", (gid,)).fetchone()
+                    if grow is None:
+                        raise UnknownGameError(f"no game with id {gid}")
+                    with transaction(conn):
+                        set_game_category(conn, gid, cat)
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {"ok": True, "game_id": gid, "name": str(grow["name"]), "category": cat},
+                    )
+                    return
+                if route == "/api/actions/classify-apps":
+                    moved = reclassify_known_apps(conn)
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {"ok": True, "reclassified": moved, "count": len(moved)},
+                    )
                     return
             finally:
                 conn.close()

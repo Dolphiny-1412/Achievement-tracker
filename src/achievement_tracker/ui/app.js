@@ -390,6 +390,12 @@ function renderSidebarLibrary() {
 
   const needle = state.gameSearch.trim().toLowerCase();
   const filtered = summary.games.filter((g) => {
+    const isApp = (g.category || "game") === "app";
+    if (state.libFilter === "apps") {
+      if (!isApp) return false;
+    } else if (isApp) {
+      return false;
+    }
     if (needle && !g.name.toLowerCase().includes(needle)) return false;
     if (state.libStatusFilter !== "all" && (g.status || "") !== state.libStatusFilter) return false;
     if (state.libFilter === "steam") return (g.platforms || []).includes("steam");
@@ -506,7 +512,13 @@ function renderOverview() {
   document.getElementById("total-playtime").textContent = fmtDuration(
     summary.total_playtime_seconds + extra * activeCount
   );
-  document.getElementById("game-count").textContent = String(summary.games.length);
+  const gCount = summary.game_count !== undefined ? summary.game_count : summary.games.length;
+  document.getElementById("game-count").textContent = String(gCount);
+  const appNote = document.getElementById("app-count-note");
+  if (appNote) {
+    const aCount = summary.app_count || 0;
+    appNote.textContent = aCount > 0 ? `${aCount} non-game app${aCount === 1 ? "" : "s"} separated` : "";
+  }
   const totalDefs = summary.total_definitions || 0;
   document.getElementById("unlock-count").textContent =
     totalDefs > 0
@@ -700,10 +712,18 @@ function renderGameHero() {
   if (game.status && GAME_STATUS_LABELS[game.status]) {
     platNodes.unshift(el("span", GAME_STATUS_LABELS[game.status], `badge status-${game.status}`));
   }
+  if (game.category === "app") {
+    platNodes.unshift(el("span", "App / Utility", "badge muted"));
+  }
   if (game.playing_now) platNodes.unshift(el("span", "Playing Now", "pill live"));
   platWrap.replaceChildren(...platNodes);
   const statusSel = document.getElementById("game-hero-status");
   if (statusSel) statusSel.value = game.status || "";
+  const catBtn = document.getElementById("btn-hero-category");
+  if (catBtn) {
+    catBtn.textContent = game.category === "app" ? "Move to Games" : "Mark as App";
+    catBtn.dataset.nextCategory = game.category === "app" ? "game" : "app";
+  }
 
   const statsWrap = document.getElementById("game-hero-stats");
   const statItem = (label, val) => {
@@ -1430,7 +1450,7 @@ function exportTrophyCardPng() {
 
   const kpis = [
     ["TOTAL PLAYTIME", fmtDuration(s.total_playtime_seconds || 0)],
-    ["LIBRARY", `${(s.games || []).length} Games`],
+    ["LIBRARY", `${s.game_count !== undefined ? s.game_count : (s.games || []).length} Games`],
     ["ACHIEVEMENTS", `${(s.total_unlocks || 0).toLocaleString()} / ${(s.total_definitions || 0).toLocaleString()}`],
     ["TROPHIES", `P:${grades.platinum || 0}  G:${grades.gold || 0}  S:${grades.silver || 0}  B:${grades.bronze || 0}`],
   ];
@@ -1798,6 +1818,40 @@ function wireEvents() {
     applyTheme(e.target.value);
   });
   document.getElementById("btn-export-card").addEventListener("click", exportTrophyCardPng);
+  document.getElementById("btn-hero-category").addEventListener("click", async (e) => {
+    if (!/^\d+$/.test(state.achGameFilter)) return;
+    const gid = Number(state.achGameFilter);
+    const nextCat = e.currentTarget.dataset.nextCategory || "app";
+    try {
+      const res = await postAction("/api/actions/set-game-category", {
+        game_id: gid,
+        category: nextCat,
+      });
+      showToast(
+        nextCat === "app"
+          ? `Moved "${res.name}" to Apps (excluded from game counts & playtime).`
+          : `Moved "${res.name}" back to Games.`,
+        true
+      );
+      await refresh({ forceAchievements: true });
+    } catch (err) {
+      showToast(err.message, false);
+    }
+  });
+  document.getElementById("btn-classify-apps").addEventListener("click", async () => {
+    try {
+      const res = await postAction("/api/actions/classify-apps", {});
+      const msg =
+        res.count > 0
+          ? `Moved ${res.count} app(s)/launcher(s) to Apps: ${res.reclassified.join(", ")}.`
+          : "No additional non-game apps or launchers found in Games.";
+      document.getElementById("backup-info").textContent = msg;
+      showToast(msg, true);
+      await refresh();
+    } catch (err) {
+      showToast(err.message, false);
+    }
+  });
   document.getElementById("game-hero-status").addEventListener("change", async (e) => {
     if (!/^\d+$/.test(state.achGameFilter)) return;
     const gid = Number(state.achGameFilter);

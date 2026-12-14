@@ -95,6 +95,19 @@ def rename_game(conn: sqlite3.Connection, game_id: int, new_name: str) -> None:
         raise RegistryError(f"no game with id {game_id}")
 
 
+VALID_GAME_CATEGORIES = frozenset({"game", "app"})
+
+
+def set_game_category(conn: sqlite3.Connection, game_id: int, category: str) -> None:
+    """Classify a registered entry as a ``'game'`` or non-game ``'app'``."""
+    clean = category.strip().lower()
+    if clean not in VALID_GAME_CATEGORIES:
+        raise RegistryError(f"category must be one of {sorted(VALID_GAME_CATEGORIES)}")
+    cur = conn.execute("UPDATE games SET category = ? WHERE id = ?", (clean, game_id))
+    if cur.rowcount == 0:
+        raise RegistryError(f"no game with id {game_id}")
+
+
 def add_executable(
     conn: sqlite3.Connection,
     game_id: int,
@@ -568,4 +581,25 @@ class Matcher:
 
 
 def load_matcher(conn: sqlite3.Connection) -> Matcher:
-    return Matcher(list_rules(conn))
+    """Build a Matcher for active games only (entries marked ``category = 'app'`` are ignored)."""
+    rows = conn.execute(
+        """
+        SELECT ge.game_id, ge.process_name, ge.exe_path, ge.install_dir, ge.excluded
+        FROM game_executables ge
+        JOIN games g ON g.id = ge.game_id
+        WHERE g.category = 'game'
+        ORDER BY ge.id
+        """
+    ).fetchall()
+    return Matcher(
+        [
+            ExecutableRule(
+                game_id=int(r["game_id"]),
+                process_name=r["process_name"],
+                exe_path=r["exe_path"],
+                excluded=bool(r["excluded"]),
+                install_dir=r["install_dir"],
+            )
+            for r in rows
+        ]
+    )
