@@ -1651,6 +1651,7 @@ def _cmd_import_rpcs3(args, db_path: Path, _factory) -> int:
             WatcherConfig(
                 shadps4_dirs=cfg.shadps4_dirs,
                 rpcs3_dirs=tuple(existing),
+                appid_dirs=cfg.appid_dirs,
                 file_watchers=cfg.file_watchers,
             ),
         )
@@ -1686,6 +1687,9 @@ def _cmd_watch_file(args, db_path: Path, _factory) -> int:
         print(f"RPCS3 watch dirs   : {len(cfg.rpcs3_dirs)}")
         for p in cfg.rpcs3_dirs:
             print(f"  rpcs3    {p}")
+        print(f"AppID watch dirs   : {len(cfg.appid_dirs)}")
+        for p in cfg.appid_dirs:
+            print(f"  appid    {p}")
         print(f"file watchers      : {len(cfg.file_watchers)}")
         for fw in cfg.file_watchers:
             print(f"  {fw.id:<18} [{fw.format}]  game={fw.game!r}  file={fw.file_path}")
@@ -1700,6 +1704,7 @@ def _cmd_watch_file(args, db_path: Path, _factory) -> int:
             WatcherConfig(
                 shadps4_dirs=cfg.shadps4_dirs,
                 rpcs3_dirs=cfg.rpcs3_dirs,
+                appid_dirs=cfg.appid_dirs,
                 file_watchers=remaining,
             ),
         )
@@ -1724,6 +1729,7 @@ def _cmd_watch_file(args, db_path: Path, _factory) -> int:
             WatcherConfig(
                 shadps4_dirs=cfg.shadps4_dirs,
                 rpcs3_dirs=cfg.rpcs3_dirs,
+                appid_dirs=cfg.appid_dirs,
                 file_watchers=updated,
             ),
         )

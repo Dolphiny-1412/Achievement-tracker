@@ -8,10 +8,26 @@ const EVENTS_POLL_MS = 3000;
 const POPUP_DURATION_MS = 6000;
 const TICK_MS = 1000;
 const MAX_LOCAL_TICK_SECONDS = 15;
-const STRIP_DAYS = 14;
+const STRIP_DAYS = 91;
 const ACH_PAGE_SIZE = 60;
 const GAMES_PAGE_SIZE = 80;
 const FOLDER_STORAGE_KEY = "achievement_tracker_extra_folder";
+const THEME_STORAGE_KEY = "achievement_tracker_theme";
+const VALID_THEMES = new Set([
+  "dark-modern",
+  "modern-minimalist",
+  "collectors-edition",
+  "retro-archive",
+  "cozy-workspace",
+  "subtle-futurism",
+]);
+const GAME_STATUS_LABELS = {
+  playing: "Playing",
+  completed: "Completed",
+  backlog: "Backlog",
+  on_hold: "On Hold",
+  dropped: "Dropped",
+};
 
 const SOURCE_LABELS = {
   tracker_auto: "Tracker Auto",
@@ -76,6 +92,7 @@ const state = {
   gameSearch: "",
   gameSort: "recent",
   libFilter: "all",
+  libStatusFilter: "all",
   gamesShown: GAMES_PAGE_SIZE,
   achGameFilter: "all",
   achPlatformFilter: "all",
@@ -328,6 +345,22 @@ function renderGradePills(container, grades) {
   container.replaceChildren(...nodes);
 }
 
+function applyTheme(name) {
+  const clean = VALID_THEMES.has(name) ? name : "dark-modern";
+  if (clean === "dark-modern") {
+    document.documentElement.removeAttribute("data-theme");
+  } else {
+    document.documentElement.dataset.theme = clean;
+  }
+  const sel = document.getElementById("theme-select");
+  if (sel && sel.value !== clean) sel.value = clean;
+  try {
+    localStorage.setItem(THEME_STORAGE_KEY, clean);
+  } catch {
+    // Ignore storage restrictions
+  }
+}
+
 function renderStrip(sessions) {
   const totals = perDaySeconds(sessions);
   const today = new Date();
@@ -339,17 +372,14 @@ function renderStrip(sessions) {
   const max = Math.max(3600, ...days.map((d) => d.seconds));
   const strip = document.getElementById("strip");
   const nodes = days.map((d) => {
-    const col = el("div", null, "day");
-    const bar = el("div", null, "bar");
-    bar.style.height = `${Math.round((d.seconds / max) * 100)}%`;
-    col.title = `${d.date.toLocaleDateString()}: ${fmtDuration(d.seconds)}`;
-    const barWrap = el("div", null, "bar-wrap");
-    barWrap.appendChild(bar);
-    col.appendChild(barWrap);
-    col.appendChild(
-      el("div", d.date.toLocaleDateString(undefined, { weekday: "short" }).slice(0, 2), "day-label")
-    );
-    return col;
+    let lv = 0;
+    if (d.seconds > 0) {
+      const ratio = d.seconds / max;
+      lv = ratio >= 0.75 ? 4 : ratio >= 0.45 ? 3 : ratio >= 0.18 ? 2 : 1;
+    }
+    const cell = el("span", null, `hm-cell lv-${lv}`);
+    cell.title = `${d.date.toLocaleDateString()}: ${d.seconds > 0 ? fmtDuration(d.seconds) : "No playtime"}`;
+    return cell;
   });
   strip.replaceChildren(...nodes);
 }
@@ -361,6 +391,7 @@ function renderSidebarLibrary() {
   const needle = state.gameSearch.trim().toLowerCase();
   const filtered = summary.games.filter((g) => {
     if (needle && !g.name.toLowerCase().includes(needle)) return false;
+    if (state.libStatusFilter !== "all" && (g.status || "") !== state.libStatusFilter) return false;
     if (state.libFilter === "steam") return (g.platforms || []).includes("steam");
     if (state.libFilter === "psn") return (g.platforms || []).includes("psn");
     if (state.libFilter === "played") return (g.playtime_seconds || 0) > 0 || (g.unlock_count || 0) > 0;
@@ -421,6 +452,9 @@ function renderSidebarLibrary() {
           sub.appendChild(el("span", fmtDuration(g.playtime_seconds)));
         } else {
           sub.appendChild(el("span", (g.platforms || []).map((p) => PLATFORM_LABELS[p] || p).join(" · ") || "PC"));
+        }
+        if (g.status && GAME_STATUS_LABELS[g.status]) {
+          sub.appendChild(el("span", GAME_STATUS_LABELS[g.status], `badge status-${g.status}`));
         }
         body.appendChild(sub);
         btn.appendChild(body);
@@ -516,35 +550,103 @@ function renderOverview() {
     );
   }
 
+  const makeShelfCard = (u, extraTag) => {
+    const isUnlocked = u.unlocked !== undefined ? Boolean(u.unlocked) : true;
+    const card = el("button", null, "recent-card");
+    card.type = "button";
+    card.appendChild(makeAchIconNode(u.icon, u.source, isUnlocked, true));
+    const body = el("div", null, "recent-body");
+    body.appendChild(el("div", u.title, "recent-title"));
+    const subParts = [u.game_name || "Global"];
+    if (u.grade) subParts.push(u.grade.toUpperCase());
+    if (extraTag) subParts.push(extraTag);
+    body.appendChild(el("div", subParts.join(" · "), "small muted"));
+    const rPlats =
+      Array.isArray(u.platforms) && u.platforms.length > 0
+        ? u.platforms
+        : u.platform
+          ? [u.platform]
+          : [];
+    if (rPlats.length > 0) {
+      const rMeta = el("div", null, "ach-meta");
+      appendPlatformTags(rMeta, rPlats, u.unlocked_platforms || []);
+      body.appendChild(rMeta);
+    }
+    card.appendChild(body);
+    card.addEventListener("click", () => openAchievementModal(u));
+    return card;
+  };
+
+  // Pinned Trophy Showcase
+  const pinned = summary.pinned_showcase || [];
+  const showcaseSec = document.getElementById("showcase-section");
+  showcaseSec.classList.toggle("hidden", pinned.length === 0);
+  if (pinned.length > 0) {
+    document.getElementById("pinned-showcase").replaceChildren(
+      ...pinned.map((u) =>
+        makeShelfCard(
+          u,
+          typeof u.rarity_percent === "number" ? `${u.rarity_percent.toFixed(1)}%` : null
+        )
+      )
+    );
+  }
+
+  // Closest to 100% Mastery shelf
+  const mastery = summary.closest_to_mastery || [];
+  const masterySec = document.getElementById("mastery-section");
+  masterySec.classList.toggle("hidden", mastery.length === 0);
+  if (mastery.length > 0) {
+    document.getElementById("closest-mastery").replaceChildren(
+      ...mastery.map((m) => {
+        const card = el("button", null, "mastery-card");
+        card.type = "button";
+        const head = el("div", null, "mastery-head");
+        head.appendChild(makeGameIconNode(m.icon, m.name, false));
+        const info = el("div", null, "ach-body");
+        info.appendChild(el("div", m.name, "recent-title"));
+        info.appendChild(
+          el("div", `${m.remaining} left for +250 XP Mastery`, "small muted")
+        );
+        head.appendChild(info);
+        card.appendChild(head);
+        const metaRow = el("div", null, "mastery-meta");
+        metaRow.appendChild(el("span", `${m.unlock_count} / ${m.achievement_total} unlocked`));
+        metaRow.appendChild(el("span", `${m.completion_percent}%`, "muted"));
+        card.appendChild(metaRow);
+        const track = el("div", null, "progress-track");
+        const fill = el("div", null, "progress-fill");
+        fill.style.width = `${Math.min(100, Math.round(m.completion_percent))}%`;
+        track.appendChild(fill);
+        card.appendChild(track);
+        card.addEventListener("click", () => openGameAchievements(m.id));
+        return card;
+      })
+    );
+  }
+
+  // Rarest Unlocks shelf
+  const rarest = summary.rarest_unlocks || [];
+  const rarestSec = document.getElementById("rarest-section");
+  rarestSec.classList.toggle("hidden", rarest.length === 0);
+  if (rarest.length > 0) {
+    document.getElementById("rarest-unlocks").replaceChildren(
+      ...rarest.map((u) =>
+        makeShelfCard(
+          u,
+          typeof u.rarity_percent === "number" ? `${u.rarity_percent.toFixed(1)}% rare` : null
+        )
+      )
+    );
+  }
+
   // Recent unlocks showcase
   const recent = summary.recent_unlocks || [];
   const recentSec = document.getElementById("recent-unlocks-section");
   recentSec.classList.toggle("hidden", recent.length === 0);
   if (recent.length > 0) {
     document.getElementById("recent-unlocks").replaceChildren(
-      ...recent.map((u) => {
-        const card = el("button", null, "recent-card");
-        card.type = "button";
-        card.appendChild(makeAchIconNode(u.icon, u.source, true, true));
-        const body = el("div", null, "recent-body");
-        body.appendChild(el("div", u.title, "recent-title"));
-        const sub = `${u.game_name || "Global"}${u.grade ? " · " + u.grade.toUpperCase() : ""}`;
-        body.appendChild(el("div", sub, "small muted"));
-        const rPlats =
-          Array.isArray(u.platforms) && u.platforms.length > 0
-            ? u.platforms
-            : u.platform
-              ? [u.platform]
-              : [];
-        if (rPlats.length > 0) {
-          const rMeta = el("div", null, "ach-meta");
-          appendPlatformTags(rMeta, rPlats, u.unlocked_platforms || []);
-          body.appendChild(rMeta);
-        }
-        card.appendChild(body);
-        card.addEventListener("click", () => openAchievementModal(u));
-        return card;
-      })
+      ...recent.map((u) => makeShelfCard(u, null))
     );
   }
 
@@ -595,8 +697,13 @@ function renderGameHero() {
   const platNodes = (game.platforms || []).map((p) =>
     el("span", PLATFORM_LABELS[p] || p.toUpperCase(), `badge plat-${p}`)
   );
+  if (game.status && GAME_STATUS_LABELS[game.status]) {
+    platNodes.unshift(el("span", GAME_STATUS_LABELS[game.status], `badge status-${game.status}`));
+  }
   if (game.playing_now) platNodes.unshift(el("span", "Playing Now", "pill live"));
   platWrap.replaceChildren(...platNodes);
+  const statusSel = document.getElementById("game-hero-status");
+  if (statusSel) statusSel.value = game.status || "";
 
   const statsWrap = document.getElementById("game-hero-stats");
   const statItem = (label, val) => {
@@ -663,6 +770,7 @@ function syncGameSelects() {
   populate("merge-source-select", false, false, true);
   populate("merge-target-select", false, false, true);
   populate("watch-file-game", false, false, true);
+  populate("hint-export-game", false, false, true);
 
   const achSel = document.getElementById("ach-game-filter");
   if (achSel && state.achGameFilter) {
@@ -1119,6 +1227,33 @@ function renderAchievementModal() {
     });
     footer.appendChild(undoBtn);
   }
+  if (u.achievement_id) {
+    const pinBtn = el("button", u.pinned ? "Unpin Showcase" : "Pin to Showcase", "btn");
+    pinBtn.type = "button";
+    pinBtn.addEventListener("click", async () => {
+      pinBtn.disabled = true;
+      const nextPinned = !Boolean(u.pinned);
+      try {
+        await postAction("/api/actions/toggle-pin", {
+          achievement_id: u.achievement_id,
+          pinned: nextPinned,
+        });
+        u.pinned = nextPinned;
+        renderAchievementModal();
+        showToast(
+          nextPinned
+            ? `Pinned "${u.title}" to your Trophy Showcase.`
+            : `Removed "${u.title}" from your Trophy Showcase.`,
+          true
+        );
+        await refresh({ forceAchievements: true });
+      } catch (err) {
+        pinBtn.disabled = false;
+        showToast(err.message, false);
+      }
+    });
+    footer.appendChild(pinBtn);
+  }
   const doneBtn = el("button", "Close", "btn primary");
   doneBtn.type = "button";
   doneBtn.addEventListener("click", closeAchievementModal);
@@ -1216,10 +1351,198 @@ async function loadPluginsStatus() {
   );
 }
 
+function exportTrophyCardPng() {
+  const s = state.summary;
+  if (!s) {
+    showToast("Wait for dashboard data to load first.", false);
+    return;
+  }
+  const ps = s.profile_score || { level: 1, rank: "Explorer", total_xp: 0, completed_games: 0, level_progress: 0 };
+  const grades = s.trophy_grades || { platinum: 0, gold: 0, silver: 0, bronze: 0 };
+  const cs = getComputedStyle(document.documentElement);
+  const bg = cs.getPropertyValue("--bg").trim() || "#090c12";
+  const panel = cs.getPropertyValue("--panel").trim() || "#131a26";
+  const line = cs.getPropertyValue("--line-bright").trim() || "#30405b";
+  const text = cs.getPropertyValue("--text").trim() || "#eaf0f8";
+  const muted = cs.getPropertyValue("--muted").trim() || "#8a97ad";
+  const accent = cs.getPropertyValue("--accent").trim() || "#4fa3ff";
+  const good = cs.getPropertyValue("--good").trim() || "#3ee28a";
+
+  const canvas = document.createElement("canvas");
+  canvas.width = 960;
+  canvas.height = 500;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
+
+  const roundRect = (x, y, w, h, r) => {
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.arcTo(x + w, y, x + w, y + h, r);
+    ctx.arcTo(x + w, y + h, x, y + h, r);
+    ctx.arcTo(x, y + h, x, y, r);
+    ctx.arcTo(x, y, x + w, y, r);
+    ctx.closePath();
+  };
+
+  ctx.fillStyle = bg;
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+  roundRect(24, 24, 912, 452, 20);
+  ctx.fillStyle = panel;
+  ctx.fill();
+  ctx.strokeStyle = line;
+  ctx.lineWidth = 2;
+  ctx.stroke();
+
+  ctx.fillStyle = accent;
+  ctx.font = "700 15px Segoe UI, system-ui, sans-serif";
+  ctx.fillText("UNIVERSAL PORTABLE ACHIEVEMENT TRACKER · LOCAL PROFILE", 56, 66);
+
+  roundRect(56, 86, 112, 82, 14);
+  ctx.fillStyle = bg;
+  ctx.fill();
+  ctx.strokeStyle = accent;
+  ctx.lineWidth = 2;
+  ctx.stroke();
+  ctx.fillStyle = text;
+  ctx.font = "800 32px Segoe UI, system-ui, sans-serif";
+  ctx.textAlign = "center";
+  ctx.fillText(`Lv.${ps.level}`, 112, 138);
+  ctx.textAlign = "left";
+
+  ctx.fillStyle = text;
+  ctx.font = "800 30px Segoe UI, system-ui, sans-serif";
+  ctx.fillText(String(ps.rank || "Explorer"), 190, 118);
+  ctx.fillStyle = good;
+  ctx.font = "700 18px Segoe UI, system-ui, sans-serif";
+  ctx.fillText(
+    `${(ps.total_xp || 0).toLocaleString()} XP  ·  ${ps.completed_games || 0} Mastered Games`,
+    190,
+    146
+  );
+  roundRect(190, 158, 710, 10, 5);
+  ctx.fillStyle = bg;
+  ctx.fill();
+  const barW = Math.max(12, Math.round(710 * Math.max(0, Math.min(1, ps.level_progress || 0))));
+  roundRect(190, 158, barW, 10, 5);
+  ctx.fillStyle = accent;
+  ctx.fill();
+
+  const kpis = [
+    ["TOTAL PLAYTIME", fmtDuration(s.total_playtime_seconds || 0)],
+    ["LIBRARY", `${(s.games || []).length} Games`],
+    ["ACHIEVEMENTS", `${(s.total_unlocks || 0).toLocaleString()} / ${(s.total_definitions || 0).toLocaleString()}`],
+    ["TROPHIES", `P:${grades.platinum || 0}  G:${grades.gold || 0}  S:${grades.silver || 0}  B:${grades.bronze || 0}`],
+  ];
+  kpis.forEach(([lbl, val], idx) => {
+    const x = 56 + idx * 214;
+    roundRect(x, 196, 200, 82, 12);
+    ctx.fillStyle = bg;
+    ctx.fill();
+    ctx.strokeStyle = line;
+    ctx.lineWidth = 1;
+    ctx.stroke();
+    ctx.fillStyle = muted;
+    ctx.font = "700 12px Segoe UI, system-ui, sans-serif";
+    ctx.fillText(lbl, x + 14, 222);
+    ctx.fillStyle = text;
+    ctx.font = "700 20px Segoe UI, system-ui, sans-serif";
+    ctx.fillText(val, x + 14, 256);
+  });
+
+  const highlights = (s.pinned_showcase && s.pinned_showcase.length > 0 ? s.pinned_showcase : s.rarest_unlocks || []).slice(0, 4);
+  const sectionTitle =
+    s.pinned_showcase && s.pinned_showcase.length > 0 ? "PINNED TROPHY SHOWCASE" : "RAREST VERIFIED UNLOCKS";
+  ctx.fillStyle = muted;
+  ctx.font = "700 13px Segoe UI, system-ui, sans-serif";
+  ctx.fillText(sectionTitle, 56, 316);
+
+  if (highlights.length === 0) {
+    ctx.fillStyle = muted;
+    ctx.font = "500 16px Segoe UI, system-ui, sans-serif";
+    ctx.fillText("Pin your favorite trophies or sync achievements to showcase them here.", 56, 356);
+  } else {
+    highlights.forEach((h, idx) => {
+      const col = idx % 2;
+      const rowIdx = Math.floor(idx / 2);
+      const x = 56 + col * 432;
+      const y = 330 + rowIdx * 62;
+      roundRect(x, y, 416, 52, 10);
+      ctx.fillStyle = bg;
+      ctx.fill();
+      ctx.strokeStyle = line;
+      ctx.stroke();
+      ctx.fillStyle = text;
+      ctx.font = "700 15px Segoe UI, system-ui, sans-serif";
+      const title = String(h.title || "").slice(0, 36);
+      ctx.fillText(title, x + 14, y + 23);
+      ctx.fillStyle = muted;
+      ctx.font = "500 12px Segoe UI, system-ui, sans-serif";
+      const sub = [
+        String(h.game_name || "Global").slice(0, 26),
+        typeof h.rarity_percent === "number" ? `${h.rarity_percent.toFixed(1)}% rare` : (h.grade ? h.grade.toUpperCase() : ""),
+        h.xp > 0 ? `+${h.xp} XP` : "",
+      ]
+        .filter(Boolean)
+        .join(" · ");
+      ctx.fillText(sub, x + 14, y + 41);
+    });
+  }
+
+  ctx.fillStyle = muted;
+  ctx.font = "500 12px Segoe UI, system-ui, sans-serif";
+  ctx.fillText(`Generated locally on ${new Date().toLocaleDateString()} · No account required`, 56, 464);
+
+  canvas.toBlob((blob) => {
+    if (!blob) return;
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "achievement-tracker-trophy-card.png";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    showToast("Downloaded offline Trophy Card PNG.", true);
+  }, "image/png");
+}
+
 async function loadWatchers() {
   const wrap = document.getElementById("watcher-list");
   const emuWrap = document.getElementById("emu-watch-dirs");
+  const appidWrap = document.getElementById("appid-dir-list");
   const data = await getJson("/api/watchers");
+  if (appidWrap) {
+    const adirs = data.appid_dirs || [];
+    if (adirs.length === 0) {
+      appidWrap.replaceChildren(el("p", "No AppID folders watched yet.", "muted small"));
+    } else {
+      appidWrap.replaceChildren(
+        ...adirs.map((d) => {
+          const r = el("div", null, "plugin-row");
+          const left = el("div", null, "ach-body");
+          left.appendChild(el("span", "AppID Folder", "badge src-game_connector"));
+          left.appendChild(el("div", d, "muted watcher-path"));
+          r.appendChild(left);
+          const rmBtn = el("button", "Remove", "btn small-btn");
+          rmBtn.type = "button";
+          rmBtn.addEventListener("click", async () => {
+            rmBtn.disabled = true;
+            try {
+              await postAction("/api/actions/remove-appid-dir", { directory: d });
+              showToast("Removed watched AppID folder.", true);
+              await loadWatchers();
+            } catch (err) {
+              rmBtn.disabled = false;
+              showToast(err.message, false);
+            }
+          });
+          r.appendChild(rmBtn);
+          return r;
+        })
+      );
+    }
+  }
   if (emuWrap) {
     const emuNodes = [];
     for (const d of data.shadps4_dirs || []) {
@@ -1466,6 +1789,91 @@ function wireEvents() {
     state.gamesShown = GAMES_PAGE_SIZE;
     renderSidebarLibrary();
   });
+  document.getElementById("lib-status-filter").addEventListener("change", (e) => {
+    state.libStatusFilter = e.target.value;
+    state.gamesShown = GAMES_PAGE_SIZE;
+    renderSidebarLibrary();
+  });
+  document.getElementById("theme-select").addEventListener("change", (e) => {
+    applyTheme(e.target.value);
+  });
+  document.getElementById("btn-export-card").addEventListener("click", exportTrophyCardPng);
+  document.getElementById("game-hero-status").addEventListener("change", async (e) => {
+    if (!/^\d+$/.test(state.achGameFilter)) return;
+    const gid = Number(state.achGameFilter);
+    const val = e.target.value || null;
+    try {
+      await postAction("/api/actions/set-game-status", { game_id: gid, status: val });
+      showToast(val ? `Status set to ${GAME_STATUS_LABELS[val] || val}.` : "Cleared game status.", true);
+      await refresh();
+    } catch (err) {
+      showToast(err.message, false);
+    }
+  });
+  document.getElementById("form-appid-dir").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const info = document.getElementById("appid-dir-info");
+    const dir = String(document.getElementById("appid-dir-path").value || "").trim();
+    info.textContent = "Scanning AppID subfolders and syncing matching games...";
+    try {
+      const res = await postAction("/api/actions/add-appid-dir", { directory: dir, sync: true });
+      document.getElementById("appid-dir-path").value = "";
+      const msg = res.exists
+        ? `Watching AppID folder: synced ${res.games_synced} matching game(s), ${res.total_newly_unlocked} newly unlocked.`
+        : "Saved AppID folder (waiting for directory to appear).";
+      info.textContent = msg;
+      showToast(msg, true);
+      await loadWatchers();
+      await refresh({ forceAchievements: true });
+    } catch (err) {
+      info.textContent = err.message;
+      showToast(err.message, false);
+    }
+  });
+  document.getElementById("btn-export-hints").addEventListener("click", async () => {
+    const gid = Number(document.getElementById("hint-export-game").value);
+    const info = document.getElementById("hint-pack-info");
+    if (!gid) return;
+    try {
+      const pack = await getJson(`/api/hints/export?game_id=${gid}`);
+      const blob = new Blob([JSON.stringify(pack, null, 2) + "\n"], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `hints-game-${gid}.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      info.textContent = `Exported hint pack for ${pack.game || "game"} (${(pack.achievements || []).length} entries).`;
+      showToast("Downloaded hint pack JSON.", true);
+    } catch (err) {
+      info.textContent = err.message;
+      showToast(err.message, false);
+    }
+  });
+  document.getElementById("btn-import-hints").addEventListener("click", async () => {
+    const fileInput = document.getElementById("hint-import-file");
+    const info = document.getElementById("hint-pack-info");
+    const file = fileInput.files && fileInput.files[0];
+    if (!file) {
+      showToast("Choose a .json hint pack file first.", false);
+      return;
+    }
+    try {
+      const raw = await file.text();
+      const pack = JSON.parse(raw);
+      const res = await postAction("/api/actions/import-hints", { pack });
+      const msg = `Imported hints for ${res.game_name}: ${res.hints_written} hint(s) written (${res.achievements_matched} matched, ${res.achievements_unmatched} unmatched).`;
+      info.textContent = msg;
+      fileInput.value = "";
+      showToast(msg, true);
+    } catch (err) {
+      info.textContent = err.message;
+      showToast(err.message, false);
+    }
+  });
+
   document.getElementById("btn-games-more").addEventListener("click", () => {
     state.gamesShown += GAMES_PAGE_SIZE;
     renderSidebarLibrary();
@@ -1902,6 +2310,11 @@ function wireEvents() {
   });
 }
 
+try {
+  applyTheme(localStorage.getItem(THEME_STORAGE_KEY) || "dark-modern");
+} catch {
+  applyTheme("dark-modern");
+}
 wireEvents();
 ensureCsrfToken().catch(() => {});
 const initialGame = new URLSearchParams(window.location.search).get("game");

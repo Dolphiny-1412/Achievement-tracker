@@ -29,7 +29,7 @@ from datetime import timedelta
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 from urllib.parse import parse_qs, urlsplit
 
 from . import __version__
@@ -60,6 +60,7 @@ from .hints import (
     HintError,
     UnknownAchievementError,
     available_hint_tiers_by_achievement,
+    export_hint_pack,
     get_achievement_hints,
     import_hint_pack,
     set_achievement_hint,
@@ -107,6 +108,7 @@ from .watchers import (
     WatcherConfigError,
     load_watcher_config,
     save_watcher_config,
+    sync_appid_directory,
     sync_file_watch_spec,
 )
 
@@ -157,8 +159,14 @@ ACTION_ROUTES = frozenset(
         "/api/actions/remove-watch-file",
         "/api/actions/sync-watch-file",
         "/api/actions/toggle-achievement",
+        "/api/actions/set-game-status",
+        "/api/actions/toggle-pin",
+        "/api/actions/add-appid-dir",
+        "/api/actions/remove-appid-dir",
     }
 )
+VALID_GAME_STATUSES = frozenset({"playing", "completed", "backlog", "on_hold", "dropped"})
+MAX_PINNED_SHOWCASE = 6
 MAX_HINT_IMPORT_BODY_BYTES = 256 * 1024
 _PLUGIN_SECRETS = {
     "steam": "steam_api_key",
@@ -249,40 +257,73 @@ def build_summary(conn: sqlite3.Connection, clock: Clock = utc_now) -> dict[str,
                     )
                     bucket[g_key] += 1
 
+    def _serialize_shelf_item(r: Mapping[str, Any]) -> dict[str, Any]:
+        gid = int(r["game_id"]) if r.get("game_id") is not None else None
+        is_un = bool(r["unlocked"])
+        icon = (
+            _local_icon_route(r.get("icon_path"))
+            if is_un
+            else (_local_icon_route(r.get("icon_locked_path")) or _local_icon_route(r.get("icon_path")))
+        )
+        return {
+            "achievement_id": int(r["achievement_id"]),
+            "game_id": gid,
+            "game_name": game_names_map.get(gid) if gid is not None else None,
+            "key": r.get("key"),
+            "title": r["title"],
+            "description": r.get("description"),
+            "source": r["source"],
+            "platform": r["platform"],
+            "platforms": r.get("platforms", []),
+            "unlocked_platforms": r.get("unlocked_platforms", []),
+            "grade": r["grade"],
+            "rarity_percent": r.get("rarity_percent"),
+            "xp": (
+                xp_for_achievement(r["grade"], r.get("rarity_percent"))
+                if (not is_un or is_xp_eligible(str(r["source"]), r.get("verification_level")))
+                else 0
+            ),
+            "icon": icon,
+            "unlocked": is_un,
+            "unlocked_at": r.get("unlocked_at"),
+            "verification_level": r.get("verification_level"),
+            "origin": r.get("origin"),
+            "is_hidden": bool(r.get("is_hidden")),
+            "missable": bool(r.get("missable")),
+            "pinned": bool(r.get("pinned")),
+        }
+
     recent_unlocks = []
     game_names_map = {int(r["id"]): str(r["name"]) for r in conn.execute("SELECT id, name FROM games")}
     unlocked_recent = [x for x in deduped if x["unlocked"] and x.get("unlocked_at")]
     unlocked_recent.sort(key=lambda x: (str(x["unlocked_at"]), int(x["achievement_id"])), reverse=True)
     for r in unlocked_recent[:8]:
-        gid = int(r["game_id"]) if r.get("game_id") is not None else None
-        recent_unlocks.append(
-            {
-                "achievement_id": int(r["achievement_id"]),
-                "game_id": gid,
-                "game_name": game_names_map.get(gid) if gid is not None else None,
-                "key": r.get("key"),
-                "title": r["title"],
-                "description": r.get("description"),
-                "source": r["source"],
-                "platform": r["platform"],
-                "platforms": r.get("platforms", []),
-                "unlocked_platforms": r.get("unlocked_platforms", []),
-                "grade": r["grade"],
-                "rarity_percent": r.get("rarity_percent"),
-                "xp": (
-                    xp_for_achievement(r["grade"], r.get("rarity_percent"))
-                    if is_xp_eligible(str(r["source"]), r.get("verification_level"))
-                    else 0
-                ),
-                "icon": _local_icon_route(r.get("icon_path")),
-                "unlocked": True,
-                "unlocked_at": r["unlocked_at"],
-                "verification_level": r.get("verification_level"),
-                "origin": r.get("origin"),
-                "is_hidden": bool(r.get("is_hidden")),
-                "missable": bool(r.get("missable")),
-            }
+        recent_unlocks.append(_serialize_shelf_item(r))
+
+    pinned_raw = [x for x in deduped if x.get("pinned")]
+    pinned_raw.sort(
+        key=lambda x: (str(x.get("pinned_at") or ""), int(x["achievement_id"])),
+        reverse=True,
+    )
+    pinned_showcase = [_serialize_shelf_item(r) for r in pinned_raw[:MAX_PINNED_SHOWCASE]]
+
+    grade_rank_shelf = {"platinum": 0, "gold": 1, "silver": 2, "bronze": 3}
+    rarest_raw = [
+        x
+        for x in deduped
+        if x["unlocked"]
+        and is_xp_eligible(str(x["source"]), x.get("verification_level"))
+        and (x.get("rarity_percent") is not None or str(x.get("grade") or "").lower() in grade_rank_shelf)
+    ]
+    rarest_raw.sort(
+        key=lambda x: (
+            0 if x.get("rarity_percent") is not None else 1,
+            float(x["rarity_percent"]) if x.get("rarity_percent") is not None else 101.0,
+            grade_rank_shelf.get(str(x.get("grade") or "").lower(), 4),
+            int(x["achievement_id"]),
         )
+    )
+    rarest_unlocks = [_serialize_shelf_item(r) for r in rarest_raw[:6]]
 
     platforms_by_game_sets: dict[int, set[str]] = {}
     for row in conn.execute(
@@ -308,7 +349,7 @@ def build_summary(conn: sqlite3.Connection, clock: Clock = utc_now) -> dict[str,
     games = []
     playing = []
     total = 0.0
-    for g in conn.execute("SELECT id, name, icon_path FROM games ORDER BY name COLLATE NOCASE"):
+    for g in conn.execute("SELECT id, name, icon_path, status FROM games ORDER BY name COLLATE NOCASE"):
         gid = int(g["id"])
         icon_route = _local_icon_route(g["icon_path"])
         rows = sessions_by_game.get(gid, [])
@@ -325,6 +366,7 @@ def build_summary(conn: sqlite3.Connection, clock: Clock = utc_now) -> dict[str,
             "id": gid,
             "name": g["name"],
             "icon": icon_route,
+            "status": g["status"],
             "playtime_seconds": round(playtime, 3),
             "session_count": len(rows),
             "unlock_count": unlock_counts.get(gid, 0),
@@ -349,6 +391,27 @@ def build_summary(conn: sqlite3.Connection, clock: Clock = utc_now) -> dict[str,
                     "last_seen_at": open_row["last_seen_at"],
                 }
             )
+    closest_to_mastery = [
+        {
+            "id": g["id"],
+            "name": g["name"],
+            "icon": g["icon"],
+            "unlock_count": g["unlock_count"],
+            "achievement_total": g["achievement_total"],
+            "remaining": g["achievement_total"] - g["unlock_count"],
+            "completion_percent": round((g["unlock_count"] / g["achievement_total"]) * 100.0, 1),
+            "platforms": g["platforms"],
+        }
+        for g in games
+        if g["achievement_total"] >= 5
+        and 0 < g["unlock_count"] < g["achievement_total"]
+        and (g["unlock_count"] / g["achievement_total"]) >= 0.25
+    ]
+    closest_to_mastery.sort(
+        key=lambda x: (-x["completion_percent"], x["remaining"], str(x["name"]).casefold())
+    )
+    closest_to_mastery = closest_to_mastery[:6]
+
     return {
         "generated_at": to_iso(now),
         "mode": "portable" if is_portable() else "installed",
@@ -357,6 +420,9 @@ def build_summary(conn: sqlite3.Connection, clock: Clock = utc_now) -> dict[str,
         "total_definitions": total_definitions,
         "trophy_grades": trophy_grades,
         "profile_score": profile_score.to_dict(),
+        "pinned_showcase": pinned_showcase,
+        "rarest_unlocks": rarest_unlocks,
+        "closest_to_mastery": closest_to_mastery,
         "recent_unlocks": recent_unlocks,
         "games": games,
         "playing_now": playing,
@@ -458,7 +524,7 @@ def build_achievements(
         """
         SELECT a.id AS achievement_id, a.game_id, g.name AS game_name, a.key, a.title, a.description,
                a.source, a.platform, a.grade, a.rarity_percent, a.icon_path, a.icon_locked_path,
-               a.is_hidden, a.missable, a.hint_tags,
+               a.is_hidden, a.missable, a.hint_tags, a.pinned, a.pinned_at,
                u.unlocked_at, u.verification_level, u.origin
         """
         + base_from
@@ -500,6 +566,8 @@ def build_achievements(
                 "missable": bool(r["missable"]),
                 "hint_tags": tags if isinstance(tags, list) else [],
                 "hint_tiers_available": tiers_avail,
+                "pinned": bool(r["pinned"]),
+                "pinned_at": r["pinned_at"],
                 "unlocked": is_unlocked,
                 "unlocked_at": r["unlocked_at"],
                 "verification_level": r["verification_level"],
@@ -674,6 +742,7 @@ def build_achievements(
                 "missable": bool(r["missable"]),
                 "hint_tags": r["hint_tags"],
                 "hint_tiers_available": r["hint_tiers_available"],
+                "pinned": bool(r.get("pinned")),
                 "unlocked": is_unlocked,
                 "unlocked_at": r["unlocked_at"],
                 "verification_level": r["verification_level"],
@@ -1176,8 +1245,18 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     "file_watchers": fw_items,
                     "shadps4_dirs": [str(p) for p in cfg.shadps4_dirs],
                     "rpcs3_dirs": [str(p) for p in cfg.rpcs3_dirs],
+                    "appid_dirs": [str(p) for p in cfg.appid_dirs],
                 },
             )
+            return
+        if route == "/api/hints/export":
+            def _handle_export_hints(conn: sqlite3.Connection, q: dict[str, list[str]]) -> dict[str, Any]:
+                gid = _optional_int_param(q, "game_id")
+                if gid is None or gid <= 0:
+                    raise ValueError("game_id must be a positive integer")
+                return export_hint_pack(conn, gid)
+
+            self._api_read(_handle_export_hints, parts.query)
             return
         if route == "/api/running-suggestions":
             self._api_read(
@@ -1654,6 +1733,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                                 WatcherConfig(
                                     shadps4_dirs=tuple(existing_dirs),
                                     rpcs3_dirs=cfg.rpcs3_dirs,
+                                    appid_dirs=cfg.appid_dirs,
                                     file_watchers=cfg.file_watchers,
                                 ),
                             )
@@ -1705,6 +1785,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                                 WatcherConfig(
                                     shadps4_dirs=cfg.shadps4_dirs,
                                     rpcs3_dirs=tuple(existing_dirs),
+                                    appid_dirs=cfg.appid_dirs,
                                     file_watchers=cfg.file_watchers,
                                 ),
                             )
@@ -1859,6 +1940,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                         WatcherConfig(
                             shadps4_dirs=cfg.shadps4_dirs,
                             rpcs3_dirs=cfg.rpcs3_dirs,
+                            appid_dirs=cfg.appid_dirs,
                             file_watchers=updated,
                         ),
                     )
@@ -1903,6 +1985,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                         WatcherConfig(
                             shadps4_dirs=cfg.shadps4_dirs,
                             rpcs3_dirs=cfg.rpcs3_dirs,
+                            appid_dirs=cfg.appid_dirs,
                             file_watchers=remaining,
                         ),
                     )
@@ -1943,6 +2026,126 @@ class DashboardHandler(BaseHTTPRequestHandler):
                             "exists": True,
                         },
                     )
+                    return
+                if route == "/api/actions/set-game-status":
+                    gid = _body_int(body, "game_id")
+                    raw_status = body.get("status")
+                    clean_status: str | None
+                    if raw_status is None or (isinstance(raw_status, str) and not raw_status.strip()):
+                        clean_status = None
+                    elif isinstance(raw_status, str) and raw_status.strip().lower() in VALID_GAME_STATUSES:
+                        clean_status = raw_status.strip().lower()
+                    else:
+                        raise ValueError(
+                            f"status must be null or one of {sorted(VALID_GAME_STATUSES)}"
+                        )
+                    grow = conn.execute("SELECT name FROM games WHERE id = ?", (gid,)).fetchone()
+                    if grow is None:
+                        raise UnknownGameError(f"no game with id {gid}")
+                    with transaction(conn):
+                        conn.execute("UPDATE games SET status = ? WHERE id = ?", (clean_status, gid))
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {"ok": True, "game_id": gid, "name": str(grow["name"]), "status": clean_status},
+                    )
+                    return
+                if route == "/api/actions/toggle-pin":
+                    aid = _body_int(body, "achievement_id")
+                    if not isinstance(body.get("pinned"), bool):
+                        raise ValueError("pinned must be a boolean")
+                    want_pin = bool(body["pinned"])
+                    arow = conn.execute(
+                        "SELECT id, title, pinned FROM achievements WHERE id = ?", (aid,)
+                    ).fetchone()
+                    if arow is None:
+                        raise UnknownAchievementError(f"no achievement with id {aid}")
+                    if want_pin and not bool(arow["pinned"]):
+                        cur_count = int(
+                            conn.execute("SELECT COUNT(*) FROM achievements WHERE pinned = 1").fetchone()[0]
+                        )
+                        if cur_count >= MAX_PINNED_SHOWCASE:
+                            raise ValueError(
+                                f"showcase is full (maximum {MAX_PINNED_SHOWCASE} pinned trophies — unpin one first)"
+                            )
+                    now_iso = to_iso(self.server.clock()) if want_pin else None
+                    with transaction(conn):
+                        conn.execute(
+                            "UPDATE achievements SET pinned = ?, pinned_at = ? WHERE id = ?",
+                            (1 if want_pin else 0, now_iso, aid),
+                        )
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {"ok": True, "achievement_id": aid, "title": str(arow["title"]), "pinned": want_pin},
+                    )
+                    return
+                if route == "/api/actions/add-appid-dir":
+                    raw_dir = _body_str(body, "directory")
+                    resolved_dir = Path(raw_dir).expanduser().resolve()
+                    do_sync = bool(body.get("sync", True))
+                    data_dir = self.server.db_path.parent
+                    cfg = load_watcher_config(data_dir)
+                    existing = list(cfg.appid_dirs)
+                    if all(str(p).casefold() != str(resolved_dir).casefold() for p in existing):
+                        existing.append(resolved_dir)
+                        save_watcher_config(
+                            data_dir,
+                            WatcherConfig(
+                                shadps4_dirs=cfg.shadps4_dirs,
+                                rpcs3_dirs=cfg.rpcs3_dirs,
+                                appid_dirs=tuple(existing),
+                                file_watchers=cfg.file_watchers,
+                            ),
+                        )
+                    synced_games = []
+                    if do_sync and resolved_dir.is_dir():
+                        for gid, gname, appid, ssum in sync_appid_directory(
+                            conn, resolved_dir, clock=self.server.clock
+                        ):
+                            synced_games.append(
+                                {
+                                    "game_id": gid,
+                                    "game_name": gname,
+                                    "app_id": appid,
+                                    "definitions_seen": ssum.definitions_seen,
+                                    "newly_unlocked": ssum.newly_unlocked,
+                                    "already_unlocked": ssum.already_unlocked,
+                                }
+                            )
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "directory": str(resolved_dir),
+                            "exists": resolved_dir.is_dir(),
+                            "games_synced": len(synced_games),
+                            "total_newly_unlocked": sum(g["newly_unlocked"] for g in synced_games),
+                            "games": synced_games,
+                        },
+                    )
+                    return
+                if route == "/api/actions/remove-appid-dir":
+                    raw_dir = _body_str(body, "directory")
+                    target_norm = str(Path(raw_dir).expanduser().resolve()).casefold()
+                    data_dir = self.server.db_path.parent
+                    cfg = load_watcher_config(data_dir)
+                    remaining = tuple(
+                        p
+                        for p in cfg.appid_dirs
+                        if str(p.expanduser().resolve()).casefold() != target_norm
+                        and str(p).casefold() != raw_dir.strip().casefold()
+                    )
+                    if len(remaining) == len(cfg.appid_dirs):
+                        raise WatcherConfigError(f"no watched AppID directory matching {raw_dir!r}")
+                    save_watcher_config(
+                        data_dir,
+                        WatcherConfig(
+                            shadps4_dirs=cfg.shadps4_dirs,
+                            rpcs3_dirs=cfg.rpcs3_dirs,
+                            appid_dirs=remaining,
+                            file_watchers=cfg.file_watchers,
+                        ),
+                    )
+                    self._send_json(HTTPStatus.OK, {"ok": True, "removed": raw_dir})
                     return
             finally:
                 conn.close()

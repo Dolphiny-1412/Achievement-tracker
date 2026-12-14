@@ -926,3 +926,133 @@ def test_temporary_self_reported_toggle_awards_zero_xp_and_upgrades_when_verifie
         srv.server_close()
         t.join(timeout=3)
 
+
+def test_showcase_status_mastery_appid_dir_and_hint_export(tmp_path: Path) -> None:
+    from achievement_tracker.plugins import ImportedAchievement
+    from achievement_tracker.registry import set_external_id
+    from achievement_tracker.unlocks import record_imported_achievements
+
+    db_path = tmp_path / "tracker.db"
+    conn = open_database(db_path)
+    gid = add_game(conn, "Drunken Goddess Reflux")
+    set_external_id(conn, gid, "steam", "4150720")
+    record_imported_achievements(
+        conn,
+        game_id=gid,
+        items=[
+            ImportedAchievement(f"A{i}", f"Trophy {i}", f"Desc {i}", i < 4, platform="steam", rarity_percent=float(i + 1))
+            for i in range(5)
+        ]
+        + [
+            ImportedAchievement(f"B{i}", f"Extra {i}", None, False, platform="steam", rarity_percent=40.0)
+            for i in range(3)
+        ],
+        source="platform_import",
+        origin="platform_import",
+        verification_level="platform_verified",
+        adapter_id="steam",
+    )
+    aids = [int(r[0]) for r in conn.execute("SELECT id FROM achievements ORDER BY id")]
+    conn.close()
+
+    # Create a generic AppID parent folder with 4150720/achievements.json unlocking B0
+    appid_root = tmp_path / "local_ach_root"
+    sub = appid_root / "4150720"
+    sub.mkdir(parents=True)
+    (sub / "achievements.json").write_text(
+        json.dumps({"B0": {"earned": True, "earned_time": 1734300000}}),
+        encoding="utf-8",
+    )
+
+    srv = make_server(db_path, port=0)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    t.start()
+    try:
+        c = HTTPConnection("127.0.0.1", port, timeout=5)
+        host = f"127.0.0.1:{port}"
+        c.request("GET", "/api/csrf", headers={"Host": host})
+        csrf = json.loads(c.getresponse().read())["csrf_token"]
+
+        def _post(path: str, payload: dict) -> tuple[int, dict]:
+            b = json.dumps(payload).encode()
+            c.request(
+                "POST",
+                path,
+                body=b,
+                headers={
+                    "Host": host,
+                    "Origin": f"http://{host}",
+                    "Content-Type": "application/json",
+                    "X-CSRF-Token": csrf,
+                    "Content-Length": str(len(b)),
+                },
+            )
+            resp = c.getresponse()
+            return resp.status, json.loads(resp.read())
+
+        # 1. Set game status tag & reject invalid status
+        st, s_data = _post("/api/actions/set-game-status", {"game_id": gid, "status": "playing"})
+        assert st == 200 and s_data["status"] == "playing"
+        st_bad, _ = _post("/api/actions/set-game-status", {"game_id": gid, "status": "bogus"})
+        assert st_bad == 400
+
+        # 2. Pin 6 trophies, verify 7th is refused, unpin 1
+        for aid in aids[:6]:
+            st_p, p_data = _post("/api/actions/toggle-pin", {"achievement_id": aid, "pinned": True})
+            assert st_p == 200 and p_data["pinned"] is True
+        st_7, _ = _post("/api/actions/toggle-pin", {"achievement_id": aids[6], "pinned": True})
+        assert st_7 == 400
+        st_u, u_data = _post("/api/actions/toggle-pin", {"achievement_id": aids[5], "pinned": False})
+        assert st_u == 200 and u_data["pinned"] is False
+
+        # 3. Bulk AppID folder watcher syncs 4150720/achievements.json automatically
+        st_d, d_data = _post("/api/actions/add-appid-dir", {"directory": str(appid_root), "sync": True})
+        assert st_d == 200 and d_data["games_synced"] == 1 and d_data["total_newly_unlocked"] == 1
+
+        # 4. Summary exposes status, pinned_showcase (5), rarest_unlocks, closest_to_mastery (5/8 = 62.5%)
+        c.request("GET", "/api/summary", headers={"Host": host})
+        summary = json.loads(c.getresponse().read())
+        assert summary["games"][0]["status"] == "playing"
+        assert len(summary["pinned_showcase"]) == 5
+        assert summary["rarest_unlocks"][0]["rarity_percent"] == 1.0
+        assert len(summary["closest_to_mastery"]) == 1
+        assert summary["closest_to_mastery"][0]["unlock_count"] == 5
+        assert summary["closest_to_mastery"][0]["remaining"] == 3
+
+        # 5. Hint export endpoint returns valid schema_version=1 hint pack
+        c.request("GET", f"/api/hints/export?game_id={gid}", headers={"Host": host})
+        r_exp = c.getresponse()
+        assert r_exp.status == 200
+        pack = json.loads(r_exp.read())
+        assert pack["schema_version"] == 1 and pack["game"] == "Drunken Goddess Reflux"
+
+        # 6. LiveWatcherManager hot-reloads appid_dirs and picks up a new unlock in 4150720/achievements.json
+        conn2 = open_database(db_path)
+        try:
+            mgr = LiveWatcherManager(config_dir=tmp_path, include_default_shadps4=False)
+            assert mgr.poll(conn2) == []  # B0 already unlocked
+            (sub / "achievements.json").write_text(
+                json.dumps(
+                    {
+                        "B0": {"earned": True, "earned_time": 1734300000},
+                        "B1": {"earned": True, "earned_time": 1734300500},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            hits = mgr.poll(conn2)
+            assert len(hits) == 1 and hits[0].newly_unlocked == 1
+        finally:
+            conn2.close()
+
+        # 7. Remove watched AppID directory cleanly
+        st_rm, _ = _post("/api/actions/remove-appid-dir", {"directory": str(appid_root)})
+        assert st_rm == 200
+        c.request("GET", "/api/watchers", headers={"Host": host})
+        assert json.loads(c.getresponse().read())["appid_dirs"] == []
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        t.join(timeout=3)
+

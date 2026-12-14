@@ -84,6 +84,7 @@ class FileWatchSpec:
 class WatcherConfig:
     shadps4_dirs: tuple[Path, ...] = ()
     rpcs3_dirs: tuple[Path, ...] = ()
+    appid_dirs: tuple[Path, ...] = ()
     file_watchers: tuple[FileWatchSpec, ...] = ()
 
 
@@ -189,6 +190,11 @@ def parse_watcher_config(data: Any) -> WatcherConfig:
         raise WatcherConfigError("rpcs3_dirs must be a list of directory paths")
     rpcs3_dirs = tuple(Path(x.strip()) for x in raw_rpcs3)
 
+    raw_appid = data.get("appid_dirs", [])
+    if not isinstance(raw_appid, list) or not all(isinstance(x, str) and x.strip() for x in raw_appid):
+        raise WatcherConfigError("appid_dirs must be a list of directory paths")
+    appid_dirs = tuple(Path(x.strip()) for x in raw_appid)
+
     raw_fw = data.get("file_watchers", [])
     if not isinstance(raw_fw, list):
         raise WatcherConfigError("file_watchers must be a list")
@@ -232,7 +238,12 @@ def parse_watcher_config(data: Any) -> WatcherConfig:
             )
         )
 
-    return WatcherConfig(shadps4_dirs=shad_dirs, rpcs3_dirs=rpcs3_dirs, file_watchers=tuple(specs))
+    return WatcherConfig(
+        shadps4_dirs=shad_dirs,
+        rpcs3_dirs=rpcs3_dirs,
+        appid_dirs=appid_dirs,
+        file_watchers=tuple(specs),
+    )
 
 
 def watchers_config_path(data_dir: Path) -> Path:
@@ -257,6 +268,7 @@ def save_watcher_config(data_dir: Path, config: WatcherConfig) -> Path:
         "schema_version": WATCHER_SCHEMA_VERSION,
         "shadps4_dirs": [str(p) for p in config.shadps4_dirs],
         "rpcs3_dirs": [str(p) for p in config.rpcs3_dirs],
+        "appid_dirs": [str(p) for p in config.appid_dirs],
         "file_watchers": [
             {
                 "id": spec.id,
@@ -570,6 +582,81 @@ def _copy_cached_catalog_icons(conn: sqlite3.Connection, game_id: int) -> None:
             )
 
 
+_APPID_CANDIDATE_FILES: tuple[tuple[str, str], ...] = (
+    ("achievements.json", "json_map"),
+    ("achievements.ini", "ini_map"),
+    ("stats/achievements.json", "json_map"),
+    ("stats/achievements.ini", "ini_map"),
+)
+
+
+def discover_appid_achievement_files(roots: Sequence[Path]) -> list[tuple[str, Path, str]]:
+    """Find ``<root>/<numeric_appid>/achievements.(json|ini)`` files inside user-selected folders."""
+    found: list[tuple[str, Path, str]] = []
+    seen: set[str] = set()
+    for root in roots:
+        try:
+            if not root.is_dir():
+                continue
+            children = sorted(root.iterdir(), key=lambda p: p.name)
+        except OSError:
+            continue
+        for child in children:
+            if not child.name.isdigit():
+                continue
+            try:
+                if not child.is_dir():
+                    continue
+            except OSError:
+                continue
+            appid = child.name
+            for rel, fmt in _APPID_CANDIDATE_FILES:
+                cand = child / rel
+                try:
+                    if not cand.is_file():
+                        continue
+                    key = str(cand.resolve()).casefold()
+                except OSError:
+                    continue
+                if key not in seen:
+                    seen.add(key)
+                    found.append((appid, cand, fmt))
+                break
+    return found
+
+
+def sync_appid_directory(
+    conn: sqlite3.Connection,
+    root: Path,
+    *,
+    clock: Clock = utc_now,
+) -> list[tuple[int, str, str, ImportRecordSummary]]:
+    """Match numeric AppID subfolders under ``root`` to registered Steam-linked games and sync."""
+    appid_to_game: dict[str, tuple[int, str]] = {}
+    for row in conn.execute(
+        """
+        SELECT e.external_id, g.id, g.name
+        FROM game_external_ids e
+        JOIN games g ON g.id = e.game_id
+        WHERE lower(e.platform) = 'steam'
+        """
+    ):
+        appid_to_game[str(row["external_id"]).strip()] = (int(row["id"]), str(row["name"]))
+
+    results: list[tuple[int, str, str, ImportRecordSummary]] = []
+    for appid, fpath, fmt in discover_appid_achievement_files([root]):
+        match = appid_to_game.get(appid)
+        if match is None:
+            continue
+        _gid, gname = match
+        spec = FileWatchSpec(id=f"appid_{appid}", game=gname, file_path=fpath, format=fmt)
+        synced = sync_file_watch_spec(conn, spec, clock=clock)
+        if synced is not None:
+            gid, name, summary = synced
+            results.append((gid, name, appid, summary))
+    return results
+
+
 def sync_file_watch_spec(
     conn: sqlite3.Connection,
     spec: FileWatchSpec,
@@ -796,6 +883,7 @@ class LiveWatcherManager:
         hits.extend(self._poll_active_steam(conn, active_game_ids, clock=clock))
         hits.extend(self._poll_shadps4(conn, clock=clock))
         hits.extend(self._poll_rpcs3(conn, clock=clock))
+        hits.extend(self._poll_appid_dirs(conn, clock=clock))
         hits.extend(self._poll_file_watchers(conn, clock=clock))
         return hits
 
@@ -923,6 +1011,49 @@ class LiveWatcherManager:
                         newly_unlocked=res.summary.newly_unlocked,
                     )
                 )
+        return hits
+
+    def _poll_appid_dirs(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        clock: Clock,
+    ) -> list[LiveWatchHit]:
+        if not self._config.appid_dirs:
+            return []
+        appid_to_game: dict[str, str] = {}
+        for row in conn.execute(
+            """
+            SELECT e.external_id, g.name
+            FROM game_external_ids e
+            JOIN games g ON g.id = e.game_id
+            WHERE lower(e.platform) = 'steam'
+            """
+        ):
+            appid_to_game[str(row["external_id"]).strip()] = str(row["name"])
+        if not appid_to_game:
+            return []
+        hits: list[LiveWatchHit] = []
+        for appid, fpath, fmt in discover_appid_achievement_files(self._config.appid_dirs):
+            gname = appid_to_game.get(appid)
+            if not gname:
+                continue
+            key = f"appid:{appid}:{str(fpath.resolve()).casefold()}"
+            if not self._has_changed(key, fpath):
+                continue
+            spec = FileWatchSpec(id=f"appid_{appid}", game=gname, file_path=fpath, format=fmt)
+            synced = sync_file_watch_spec(conn, spec, clock=clock)
+            if synced is not None:
+                gid, name, summary = synced
+                if summary.newly_unlocked > 0:
+                    hits.append(
+                        LiveWatchHit(
+                            source="file_watcher",
+                            game_id=gid,
+                            game_name=name,
+                            newly_unlocked=summary.newly_unlocked,
+                        )
+                    )
         return hits
 
     def _poll_file_watchers(
