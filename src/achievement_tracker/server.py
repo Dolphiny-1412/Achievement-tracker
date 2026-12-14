@@ -33,6 +33,7 @@ from typing import Any, Callable, Mapping
 from urllib.parse import parse_qs, urlsplit
 
 from . import __version__
+from .adapters.psn import sync_psn_catalog_for_game
 from .adapters.steam import auto_enrich_game_catalogs, sync_steam_rarity_for_database
 from .backup import BackupError, backup_database
 from .credentials import KNOWN_SECRETS, resolve_secret
@@ -1710,6 +1711,46 @@ class DashboardHandler(BaseHTTPRequestHandler):
                             "schemas_synced": enrich.schemas_synced,
                             "definitions_imported": enrich.definitions_imported,
                             "unmatched": enrich.unmatched,
+                            "icons_downloaded": icons_dl,
+                        },
+                    )
+                    return
+
+                if route == "/api/actions/fetch-psn-catalog":
+                    raw_gid = _body_int(body, "game_id")
+                    np_comm_id = _body_str(body, "np_communication_id")
+                    svc_opt = _body_opt_str(body, "np_service_name")
+                    cache_icons = bool(body.get("cache_icons", True))
+                    grow = conn.execute("SELECT id FROM games WHERE id = ?", (raw_gid,)).fetchone()
+                    if grow is None:
+                        raise UnknownGameError(f"no game with id {raw_gid}")
+                    npsso = resolve_secret("psn_npsso") or ""
+                    np_id, svc, defs_seen = sync_psn_catalog_for_game(
+                        conn,
+                        game_id=raw_gid,
+                        np_communication_id=np_comm_id,
+                        npsso=npsso,
+                        data_dir=self.server.db_path.parent,
+                        np_service_name=svc_opt,
+                        clock=self.server.clock,
+                    )
+                    icons_dl = 0
+                    if cache_icons and defs_seen > 0:
+                        ic = cache_icons_for_database(
+                            conn,
+                            cache_dir=self.server.db_path.parent / "cache" / "icons",
+                            game_id=raw_gid,
+                            platform="psn",
+                            limit=None,
+                        )
+                        icons_dl = ic.downloaded
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "np_communication_id": np_id,
+                            "np_service_name": svc,
+                            "definitions_imported": defs_seen,
                             "icons_downloaded": icons_dl,
                         },
                     )

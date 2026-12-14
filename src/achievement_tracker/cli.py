@@ -19,7 +19,7 @@ from typing import Callable, Sequence
 
 from . import __version__
 from .adapters import AdapterError, PrivacyBlockedError
-from .adapters.psn import import_psn_json_file, sync_psn_account
+from .adapters.psn import import_psn_json_file, sync_psn_account, sync_psn_catalog_for_game
 from .adapters.retroachievements import fetch_retroachievements
 from .adapters.steam import (
     auto_enrich_game_catalogs,
@@ -278,6 +278,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("import-psn", help="read-only import of PlayStation trophies (NPSSO plugin or offline --from-json)")
     p.add_argument("--filter", default="", help="only sync PSN titles matching this text")
+    p.add_argument("--game", default=None, help="attach a global PSN trophy catalog (--np-id) to this game")
+    p.add_argument("--np-id", default=None, help="PSN npCommunicationId (e.g. NPWR15587_00) to fetch catalog without owning on console")
+    p.add_argument("--service", default=None, help="optional PSN service (trophy2 for PS5, trophy for PS4/PS3/Vita)")
     p.add_argument("--from-json", type=Path, default=None, help="offline JSON file import (no Sony token required)")
     p.add_argument("--cache-icons", action="store_true", help="also download trophy icons into local cache")
 
@@ -1340,6 +1343,38 @@ def _cmd_import_ra(args, db_path: Path, _factory) -> int:
 def _cmd_import_psn(args, db_path: Path, _factory) -> int:
     conn = open_database(db_path)
     try:
+        if args.np_id:
+            if not args.game:
+                raise RegistryError("--np-id requires --game <name>")
+            target = find_game(conn, args.game)
+            if target is None:
+                raise RegistryError(f"no game named {args.game!r}")
+            npsso = resolve_secret("psn_npsso") or ""
+            np_id, svc, defs_seen = sync_psn_catalog_for_game(
+                conn,
+                game_id=target.id,
+                np_communication_id=args.np_id,
+                npsso=npsso,
+                data_dir=db_path.parent,
+                np_service_name=args.service,
+            )
+            icon_summary = (
+                cache_icons_for_database(
+                    conn,
+                    cache_dir=_icons_dir_for_db(db_path),
+                    game_id=target.id,
+                    platform="psn",
+                )
+                if args.cache_icons
+                else None
+            )
+            print(f"PSN catalog linked: {target.name} -> psn:{np_id} ({svc}), {defs_seen} trophies imported")
+            if icon_summary is not None:
+                print(
+                    f"icons cached: {icon_summary.downloaded} downloaded, "
+                    f"{icon_summary.already_cached} already cached, {icon_summary.failed} failed"
+                )
+            return 0
         if args.from_json is not None:
             summary = import_psn_json_file(conn, args.from_json)
         else:
@@ -1347,7 +1382,7 @@ def _cmd_import_psn(args, db_path: Path, _factory) -> int:
             summary = sync_psn_account(
                 conn,
                 npsso=npsso,
-                data_dir=default_data_dir(),
+                data_dir=db_path.parent,
                 title_filter=args.filter,
             )
         icon_summary = (

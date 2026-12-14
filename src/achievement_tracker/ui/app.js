@@ -2086,6 +2086,34 @@ function wireEvents() {
     applyTheme(e.target.value);
   });
   document.getElementById("btn-export-card").addEventListener("click", exportTrophyCardPng);
+  document.getElementById("btn-hero-sync-psn").addEventListener("click", async (e) => {
+    if (!/^\d+$/.test(state.achGameFilter)) return;
+    const gid = Number(state.achGameFilter);
+    const npId = window.prompt(
+      "Paste this game's PSN Trophy ID (npCommunicationId, e.g. NPWR15587_00) to fetch official PSN Platinum/Gold/Silver/Bronze trophies & icons:"
+    );
+    if (!npId || !npId.trim()) return;
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    btn.textContent = "Fetching PSN...";
+    try {
+      const res = await postAction("/api/actions/fetch-psn-catalog", {
+        game_id: gid,
+        np_communication_id: npId.trim(),
+        cache_icons: true,
+      });
+      showToast(
+        `Loaded ${res.definitions_imported} PSN trophies (${res.np_communication_id}, ${res.icons_downloaded} icons cached).`,
+        res.definitions_imported > 0
+      );
+      await refresh({ forceAchievements: true });
+    } catch (err) {
+      showToast(err.message, false);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "Fetch PSN Trophies";
+    }
+  });
   document.getElementById("btn-hero-sync-steam").addEventListener("click", async (e) => {
     if (!/^\d+$/.test(state.achGameFilter)) return;
     const gid = Number(state.achGameFilter);

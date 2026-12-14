@@ -513,3 +513,88 @@ def test_icon_download_survives_timeout_and_wraps_urllib_timeout(
     assert summary.failed == 1
     assert "timed out" in (summary.sample_error or "")
     assert progress_ticks[-1] == (2, 2, 1, 0, 1)
+
+
+def test_sync_psn_catalog_for_game_fetches_global_trophies_and_falls_back_service(
+    conn: sqlite3.Connection, tmp_path: Path, clock
+) -> None:
+    from achievement_tracker.adapters.psn import sync_psn_catalog_for_game
+    from achievement_tracker.dedup import load_deduplicated_achievements
+    from achievement_tracker.plugins import ImportedAchievement
+    from achievement_tracker.unlocks import record_imported_achievements
+
+    gid = add_game(conn, "Sekiro: Shadows Die Twice", clock=clock)
+    # Existing PC Steam unlocked achievement
+    record_imported_achievements(
+        conn,
+        game_id=gid,
+        items=[ImportedAchievement("S_1", "Man Without Equal", "Defeated all bosses.", True, platform="steam")],
+        source="platform_import",
+        origin="platform_import",
+        verification_level="platform_verified",
+        adapter_id="steam",
+        clock=clock,
+    )
+
+    set_plugin_enabled(tmp_path, "psn", True)
+    transport = FakePsnTransport(
+        {
+            "/oauth/authorize": PsnHttpResponse(
+                302,
+                {"location": "com.scee.psxandroid.scecompcall://redirect?code=v3.TESTCODE"},
+                b"",
+            ),
+            "/oauth/token": PsnHttpResponse(
+                200, {}, json.dumps({"access_token": "bearer-test-token"}).encode("utf-8")
+            ),
+            # Simulate PS4 game: trophy2 returns 404, auto-fallback to trophy returns 200!
+            "npServiceName=trophy2": PsnHttpResponse(404, {}, b'{"error":{"message":"Not found"}}'),
+            "npServiceName=trophy": PsnHttpResponse(
+                200,
+                {},
+                json.dumps(
+                    {
+                        "trophies": [
+                            {
+                                "trophyId": 0,
+                                "trophyName": "Sekiro",
+                                "trophyDetail": "All trophies have been unlocked.",
+                                "trophyType": "platinum",
+                                "trophyIconUrl": "https://image.api.playstation.com/sekiro_plat.png",
+                            },
+                            {
+                                "trophyId": 1,
+                                "trophyName": "Man Without Equal",
+                                "trophyDetail": "Defeated all bosses.",
+                                "trophyType": "gold",
+                                "trophyIconUrl": "https://image.api.playstation.com/sekiro_gold.png",
+                            },
+                        ]
+                    }
+                ).encode("utf-8"),
+            ),
+        }
+    )
+
+    np_id, svc, defs_seen = sync_psn_catalog_for_game(
+        conn,
+        game_id=gid,
+        np_communication_id="NPWR-15587_00",
+        npsso="n" * 64,
+        data_dir=tmp_path,
+        transport=transport,
+        clock=clock,
+    )
+    assert np_id == "NPWR15587_00"
+    assert svc == "trophy"
+    assert defs_seen == 2
+    assert find_game_by_external_id(conn, "psn", "NPWR15587_00").id == gid
+
+    # Deduplicated view makes PSN primary (gold grade) while preserving PC Steam unlock!
+    ded = {d["title"]: d for d in load_deduplicated_achievements(conn, game_id=gid)}
+    assert ded["Man Without Equal"]["platform"] == "psn"
+    assert ded["Man Without Equal"]["platforms"] == ["psn", "steam"]
+    assert ded["Man Without Equal"]["grade"] == "gold"
+    assert ded["Man Without Equal"]["unlocked"] is True
+    assert ded["Sekiro"]["grade"] == "platinum"
+    assert ded["Sekiro"]["unlocked"] is False

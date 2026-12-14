@@ -24,7 +24,9 @@ Cross-progression & console-only games:
 
 from __future__ import annotations
 
+import gzip
 import json
+import re
 import sqlite3
 import urllib.error
 import urllib.request
@@ -132,6 +134,8 @@ class UrllibPsnTransport:
             return PsnHttpResponse(int(exc.code), hdrs, data)
         except urllib.error.URLError as exc:
             raise AdapterError(f"PSN network request failed: {exc.reason}") from exc
+        except (TimeoutError, OSError) as exc:
+            raise AdapterError(f"PSN network request failed: {exc}") from exc
 
 
 @dataclass(frozen=True)
@@ -174,8 +178,14 @@ def _clean_grade(raw: Any) -> str | None:
 
 
 def _json_obj(resp: PsnHttpResponse) -> dict[str, Any]:
+    raw = resp.body
+    if raw[:2] == b"\x1f\x8b":
+        try:
+            raw = gzip.decompress(raw)
+        except OSError as exc:
+            raise AdapterError(f"PSN returned invalid gzip payload (HTTP {resp.status})") from exc
     try:
-        data = json.loads(resp.body.decode("utf-8", errors="replace"))
+        data = json.loads(raw.decode("utf-8", errors="replace"))
     except json.JSONDecodeError as exc:
         raise AdapterError(f"PSN returned non-JSON response (HTTP {resp.status})") from exc
     if not isinstance(data, dict):
@@ -394,6 +404,140 @@ def fetch_psn_trophies_for_title(
             )
         )
     return items
+
+
+_NP_ID_RE = re.compile(r"^[A-Z0-9_]{6,32}$")
+
+
+def normalize_np_communication_id(raw: str) -> str:
+    """Normalize a PSN ``npCommunicationId`` (e.g. ``NPWR-15587_00`` -> ``NPWR15587_00``)."""
+    clean = raw.strip().upper().replace("-", "")
+    if clean and "_" not in clean and clean.startswith("NPWR") and len(clean) == 9:
+        clean = f"{clean}_00"
+    if not _NP_ID_RE.match(clean):
+        raise ValueError(f"invalid PSN npCommunicationId: {raw!r} (expected e.g. NPWR15587_00)")
+    return clean
+
+
+def fetch_psn_trophy_catalog_only(
+    access_token: str,
+    np_communication_id: str,
+    *,
+    np_service_name: str | None = None,
+    psn_platform: str | None = None,
+    transport: PsnTransport | None = None,
+) -> tuple[str, list[ImportedAchievement]]:
+    """Fetch official global PSN trophy definitions & icons for ANY game (no console ownership needed).
+
+    Tries ``trophy2`` (PS5) first and automatically falls back to ``trophy`` (PS4/PS3/Vita)
+    when ``np_service_name`` is omitted.
+    """
+    np_id = normalize_np_communication_id(np_communication_id)
+    http = transport or UrllibPsnTransport()
+    hdrs = {"Authorization": f"Bearer {access_token}", "Accept-Language": "en-US"}
+    services = [np_service_name.strip()] if np_service_name and np_service_name.strip() else ["trophy2", "trophy"]
+
+    last_status = 0
+    resolved_svc = services[0]
+    def_data: dict[str, Any] | None = None
+    for svc in services:
+        url = (
+            f"{_TROPHY_BASE}/npCommunicationIds/{np_id}"
+            f"/trophyGroups/all/trophies?{urlencode({'npServiceName': svc})}"
+        )
+        resp = http.request("GET", url, headers=hdrs)
+        last_status = resp.status
+        if resp.status == 200:
+            resolved_svc = svc
+            def_data = _json_obj(resp)
+            break
+        if resp.status in (401, 403):
+            raise AdapterError(f"PSN rejected access token (HTTP {resp.status})")
+    if def_data is None:
+        raise AdapterError(f"PSN trophy catalog not found for {np_id} (HTTP {last_status})")
+
+    plat_label = (psn_platform or ("PS5" if resolved_svc == "trophy2" else "PS4")).strip()
+    items: list[ImportedAchievement] = []
+    for entry in def_data.get("trophies") or []:
+        if not isinstance(entry, dict) or entry.get("trophyId") is None:
+            continue
+        tid = str(entry["trophyId"])
+        name = str(entry.get("trophyName") or f"Trophy #{tid}").strip()
+        raw_desc = entry.get("trophyDetail")
+        desc = str(raw_desc).strip() if isinstance(raw_desc, str) and raw_desc.strip() else None
+        grade = _clean_grade(entry.get("trophyType"))
+        raw_icon = entry.get("trophyIconUrl")
+        icon_url = str(raw_icon).strip() if isinstance(raw_icon, str) and raw_icon.strip() else None
+        is_hidden = bool(entry.get("trophyHidden"))
+        items.append(
+            ImportedAchievement(
+                key=f"psn_{np_id}_{tid}",
+                title=name,
+                description=desc,
+                achieved=False,
+                unlocked_at=None,
+                payload={
+                    "psn_np_communication_id": np_id,
+                    "psn_trophy_id": tid,
+                    "psn_platform": plat_label,
+                },
+                platform="psn",
+                grade=grade,
+                icon_url=icon_url,
+                is_hidden=is_hidden,
+            )
+        )
+    return resolved_svc, items
+
+
+def sync_psn_catalog_for_game(
+    conn: sqlite3.Connection,
+    *,
+    game_id: int,
+    np_communication_id: str,
+    npsso: str,
+    data_dir: Path,
+    np_service_name: str | None = None,
+    psn_platform: str | None = None,
+    transport: PsnTransport | None = None,
+    clock: Clock = utc_now,
+) -> tuple[str, str, int]:
+    """Attach a global PSN trophy catalog to an existing game (returns ``(np_id, svc, defs_seen)``)."""
+    require_plugin_enabled(
+        BUILTIN_MANIFESTS["psn"],
+        data_dir=data_dir,
+        required_permission="network:psn",
+    )
+    np_id = normalize_np_communication_id(np_communication_id)
+    token = exchange_npsso_for_access_token(npsso, transport=transport)
+    resolved_svc, items = fetch_psn_trophy_catalog_only(
+        token,
+        np_id,
+        np_service_name=np_service_name,
+        psn_platform=psn_platform,
+        transport=transport,
+    )
+    plat_label = (psn_platform or ("PS5" if resolved_svc == "trophy2" else "PS4")).strip()
+    with transaction(conn):
+        set_external_id(
+            conn,
+            game_id,
+            "psn",
+            np_id,
+            extra={"psn_platform": plat_label, "np_service_name": resolved_svc},
+            clock=clock,
+        )
+        res = record_imported_achievements(
+            conn,
+            game_id=game_id,
+            items=items,
+            source="platform_import",
+            origin="platform_import",
+            verification_level="platform_verified",
+            adapter_id="psn",
+            clock=clock,
+        )
+    return np_id, resolved_svc, res.definitions_seen
 
 
 # -- Database sync (unifies cross-progression + console-only games) -----------
