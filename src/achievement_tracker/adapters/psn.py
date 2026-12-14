@@ -675,6 +675,96 @@ def sync_psn_rarity_for_database(
     return len(games_updated), rows_updated
 
 
+def sync_psn_hidden_and_descriptions(
+    conn: sqlite3.Connection,
+    *,
+    npsso: str,
+    data_dir: Path,
+    game_id: int | None = None,
+    transport: PsnTransport | None = None,
+    max_workers: int = 6,
+) -> tuple[int, int]:
+    """Backfill official Sony ``trophyHidden`` flags and missing descriptions for PSN games."""
+    from ..registry import list_external_ids
+
+    require_plugin_enabled(
+        BUILTIN_MANIFESTS["psn"],
+        data_dir=data_dir,
+        required_permission="network:psn",
+    )
+    http = transport or UrllibPsnTransport()
+    token = exchange_npsso_for_access_token(npsso, transport=http)
+    links = [e for e in list_external_ids(conn, game_id=game_id) if e.platform == "psn"]
+    if not links:
+        return 0, 0
+
+    def _fetch_one(link):
+        svc = None
+        if isinstance(link.extra, dict) and link.extra.get("np_service_name"):
+            svc = str(link.extra["np_service_name"])
+        try:
+            _resolved_svc, items = fetch_psn_trophy_catalog_only(
+                token, link.external_id, np_service_name=svc, transport=http
+            )
+            return link.game_id, items
+        except (AdapterError, ValueError):
+            if svc is not None:
+                try:
+                    _resolved_svc, items = fetch_psn_trophy_catalog_only(
+                        token, link.external_id, np_service_name=None, transport=http
+                    )
+                    return link.game_id, items
+                except (AdapterError, ValueError):
+                    return link.game_id, []
+            return link.game_id, []
+
+    use_pool = transport is None and len(links) > 1 and max_workers > 1
+    if use_pool:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(max_workers, len(links))) as pool:
+            results = list(pool.map(_fetch_one, links))
+    else:
+        results = [_fetch_one(link) for link in links]
+
+    games_updated: set[int] = set()
+    rows_updated = 0
+    with transaction(conn):
+        for gid, items in results:
+            if not items:
+                continue
+            changed_here = 0
+            for it in items:
+                cur = conn.execute(
+                    """
+                    UPDATE achievements
+                    SET is_hidden = CASE WHEN ? = 1 THEN 1 ELSE is_hidden END,
+                        description = CASE
+                            WHEN (description IS NULL OR trim(description) = '') AND ? IS NOT NULL THEN ?
+                            ELSE description
+                        END
+                    WHERE game_id = ? AND source = 'platform_import'
+                      AND lower(coalesce(platform, '')) = 'psn' AND key = ?
+                      AND (
+                            (? = 1 AND is_hidden = 0)
+                         OR ((description IS NULL OR trim(description) = '') AND ? IS NOT NULL)
+                      )
+                    """,
+                    (
+                        int(it.is_hidden),
+                        it.description,
+                        it.description,
+                        gid,
+                        it.key,
+                        int(it.is_hidden),
+                        it.description,
+                    ),
+                )
+                changed_here += cur.rowcount
+            if changed_here > 0:
+                games_updated.add(gid)
+                rows_updated += changed_here
+    return len(games_updated), rows_updated
+
+
 # -- Database sync (unifies cross-progression + console-only games) -----------
 
 

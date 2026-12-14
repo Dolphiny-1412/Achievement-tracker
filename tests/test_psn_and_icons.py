@@ -675,3 +675,64 @@ def test_sync_psn_rarity_for_database_backfills_trophy_earned_rate(
         for r in conn.execute("SELECT key, rarity_percent FROM achievements WHERE game_id = ?", (gid,))
     }
     assert rates == {"psn_NPWR40000_00_0": 4.6, "psn_NPWR40000_00_1": 82.3}
+
+
+def test_sync_psn_hidden_and_descriptions_backfills_trophy_hidden(
+    conn: sqlite3.Connection, tmp_path: Path, clock
+) -> None:
+    from achievement_tracker.adapters.psn import sync_psn_hidden_and_descriptions
+    from achievement_tracker.plugins import ImportedAchievement
+    from achievement_tracker.registry import set_external_id
+    from achievement_tracker.unlocks import record_imported_achievements
+
+    gid = add_game(conn, "Astro Bot", clock=clock)
+    set_external_id(conn, gid, "psn", "NPWR40000_00", extra={"np_service_name": "trophy2"}, clock=clock)
+    record_imported_achievements(
+        conn,
+        game_id=gid,
+        items=[
+            ImportedAchievement("psn_NPWR40000_00_1", "Secret Boss", None, False, platform="psn", grade="gold", is_hidden=False),
+        ],
+        source="platform_import",
+        origin="platform_import",
+        verification_level="platform_verified",
+        adapter_id="psn",
+        clock=clock,
+    )
+
+    set_plugin_enabled(tmp_path, "psn", True)
+    transport = FakePsnTransport(
+        {
+            "/oauth/authorize": PsnHttpResponse(
+                302, {"location": "com.scee.psxandroid.scecompcall://redirect?code=v3.TESTCODE"}, b""
+            ),
+            "/oauth/token": PsnHttpResponse(
+                200, {}, json.dumps({"access_token": "bearer-test-token"}).encode("utf-8")
+            ),
+            "/npCommunicationIds/NPWR40000_00/trophyGroups/all/trophies": PsnHttpResponse(
+                200,
+                {},
+                json.dumps(
+                    {
+                        "trophies": [
+                            {
+                                "trophyId": 1,
+                                "trophyName": "Secret Boss",
+                                "trophyDetail": "Defeat the hidden boss in the final galaxy.",
+                                "trophyType": "gold",
+                                "trophyHidden": True,
+                            }
+                        ]
+                    }
+                ).encode("utf-8"),
+            ),
+        }
+    )
+
+    g_upd, r_upd = sync_psn_hidden_and_descriptions(
+        conn, npsso="n" * 64, data_dir=tmp_path, transport=transport
+    )
+    assert (g_upd, r_upd) == (1, 1)
+    row = conn.execute("SELECT is_hidden, description FROM achievements WHERE game_id = ?", (gid,)).fetchone()
+    assert int(row["is_hidden"]) == 1
+    assert row["description"] == "Defeat the hidden boss in the final galaxy."

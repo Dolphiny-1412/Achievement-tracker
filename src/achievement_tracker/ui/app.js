@@ -116,6 +116,8 @@ const state = {
   achStatusFilter: "all",
   achSortFilter: "default",
   achSearch: "",
+  revealedHiddenIds: new Set(),
+  showAllHidden: false,
   eventsCursor: null,
   popupQueue: [],
   popupActive: false,
@@ -1079,6 +1081,26 @@ function syncGameSelects() {
   }
 }
 
+function isHiddenMasked(u) {
+  if (!u || !u.is_hidden) return false;
+  const isUnlocked = u.unlocked !== undefined ? Boolean(u.unlocked) : true;
+  if (isUnlocked) return false; // Always automatically revealed once unlocked!
+  if (state.showAllHidden) return false;
+  return !state.revealedHiddenIds.has(u.achievement_id);
+}
+
+function hiddenPlaceholderTitle(u) {
+  const plats = Array.isArray(u.platforms) ? u.platforms : (u.platform ? [u.platform] : []);
+  return plats.includes("psn") || u.grade ? "Hidden Trophy" : "Hidden Achievement";
+}
+
+function makeHiddenIconNode() {
+  const box = el("span", "?", "ach-icon-masked");
+  box.setAttribute("aria-hidden", "true");
+  box.title = "Hidden achievement — artwork masked to prevent spoilers";
+  return box;
+}
+
 function renderAchievements() {
   const data = state.achievements;
   if (!data) return;
@@ -1097,10 +1119,16 @@ function renderAchievements() {
     unlockWrap.replaceChildren(
       ...items.map((u) => {
         const isUnlocked = u.unlocked !== undefined ? u.unlocked : true;
-        const card = el("div", null, `ach-card clickable ${isUnlocked ? "unlocked" : "locked"}`);
+        const masked = isHiddenMasked(u);
+        const displayTitle = masked ? hiddenPlaceholderTitle(u) : u.title;
+        const card = el(
+          "div",
+          null,
+          `ach-card clickable ${isUnlocked ? "unlocked" : "locked"}${masked ? " spoiler-masked" : ""}`
+        );
         card.tabIndex = 0;
         card.setAttribute("role", "button");
-        card.setAttribute("aria-label", `Inspect achievement ${u.title || ""}`);
+        card.setAttribute("aria-label", `Inspect achievement ${displayTitle || ""}`);
         card.addEventListener("click", () => openAchievementModal(u));
         card.addEventListener("keydown", (e) => {
           if (e.key === "Enter" || e.key === " ") {
@@ -1109,10 +1137,10 @@ function renderAchievements() {
           }
         });
         const head = el("div", null, "ach-head");
-        head.appendChild(makeAchIconNode(u.icon, u.source, isUnlocked, false));
+        head.appendChild(masked ? makeHiddenIconNode() : makeAchIconNode(u.icon, u.source, isUnlocked, false));
 
         const body = el("div", null, "ach-body");
-        body.appendChild(el("div", u.title, "ach-title"));
+        body.appendChild(el("div", displayTitle, "ach-title"));
         const meta = el("div", null, "ach-meta");
         if (!/^\d+$/.test(state.achGameFilter)) {
           meta.appendChild(el("span", u.game_name || "Global", "badge"));
@@ -1133,6 +1161,9 @@ function renderAchievements() {
             gBadge.title = "Grade derived from global rarity (<10% Gold · <35% Silver · ≥35% Bronze)";
           }
           meta.appendChild(gBadge);
+        }
+        if (u.is_hidden) {
+          meta.appendChild(el("span", "Hidden", "badge hidden-badge"));
         }
         if (typeof u.rarity_percent === "number") {
           const pct = u.rarity_percent;
@@ -1163,12 +1194,39 @@ function renderAchievements() {
           meta.appendChild(el("span", "Locked", "badge muted"));
         }
         body.appendChild(meta);
-        if (u.description) body.appendChild(el("div", u.description, "small muted"));
+        if (masked) {
+          body.appendChild(
+            el(
+              "div",
+              "Hidden to avoid spoilers — click Reveal Spoiler to view, or unlock it in-game.",
+              "small muted ach-spoiler-note"
+            )
+          );
+        } else if (u.description) {
+          body.appendChild(el("div", u.description, "small muted"));
+        }
         if (isUnlocked && u.unlocked_at) {
           body.appendChild(el("div", `Unlocked ${fmtTime(u.unlocked_at)}`, "small muted"));
         }
         if (!isUnlocked && u.achievement_id) {
           const act = el("div", null, "ach-actions");
+          if (u.is_hidden && !state.showAllHidden) {
+            const revBtn = el("button", masked ? "Reveal Spoiler" : "Hide Spoiler", "btn btn-tiny");
+            revBtn.type = "button";
+            revBtn.title = masked
+              ? "Reveal this hidden achievement's title, description, and icon"
+              : "Hide this achievement's spoilers again";
+            revBtn.addEventListener("click", (e) => {
+              e.stopPropagation();
+              if (state.revealedHiddenIds.has(u.achievement_id)) {
+                state.revealedHiddenIds.delete(u.achievement_id);
+              } else {
+                state.revealedHiddenIds.add(u.achievement_id);
+              }
+              renderAchievements();
+            });
+            act.appendChild(revBtn);
+          }
           const btn = el("button", "Unlock (0 XP)", "btn btn-tiny");
           btn.type = "button";
           btn.title = "Temporarily mark unlocked in your hub (self-reported, awards 0 XP)";
@@ -1358,12 +1416,15 @@ function renderAchievementModal() {
   const isUnlocked = u.unlocked !== undefined ? Boolean(u.unlocked) : true;
   const isSelfReported =
     isUnlocked && (u.verification_level === "self_reported" || u.source === "tracker_manual");
+  const maskHidden = Boolean(isHiddenMasked(u) && !state.modalHiddenRevealed);
 
   document
     .getElementById("ach-modal-icon")
-    .replaceChildren(makeAchIconNode(u.icon, u.source, isUnlocked, false));
+    .replaceChildren(maskHidden ? makeHiddenIconNode() : makeAchIconNode(u.icon, u.source, isUnlocked, false));
   document.getElementById("ach-modal-game").textContent = u.game_name || "Global Achievement";
-  document.getElementById("ach-modal-title").textContent = u.title || "Achievement";
+  document.getElementById("ach-modal-title").textContent = maskHidden
+    ? hiddenPlaceholderTitle(u)
+    : u.title || "Achievement";
 
   const badges = document.getElementById("ach-modal-badges");
   badges.replaceChildren();
@@ -1401,9 +1462,8 @@ function renderAchievementModal() {
   // Description (with spoiler mask for locked hidden achievements)
   const descEl = document.getElementById("ach-modal-desc");
   const revealBtn = document.getElementById("btn-reveal-hidden");
-  const maskHidden = Boolean(u.is_hidden && !isUnlocked && !state.modalHiddenRevealed);
   if (maskHidden) {
-    descEl.textContent = "Hidden achievement description masked to prevent spoilers.";
+    descEl.textContent = "Hidden achievement details masked to prevent spoilers. Click Reveal Spoiler to view, or unlock it in-game.";
     revealBtn.classList.remove("hidden");
   } else {
     descEl.textContent = u.description || "No description provided for this achievement.";
@@ -1447,7 +1507,7 @@ function renderAchievementModal() {
   addCell("Status", isUnlocked ? "Unlocked" : "Locked");
   addCell("Unlocked At", isUnlocked && u.unlocked_at ? fmtTime(u.unlocked_at) : "—");
   addCell("Verification", isUnlocked ? (u.verification_level || "—") : "Not yet unlocked");
-  if (u.key) addCell("Achievement ID", u.key);
+  if (u.key && !maskHidden) addCell("Achievement ID", u.key);
 
   // Footer action buttons
   const footer = document.getElementById("ach-modal-actions");
@@ -2414,10 +2474,29 @@ function wireEvents() {
     const btn = e.currentTarget;
     const info = document.getElementById("sync-info");
     btn.disabled = true;
-    info.textContent = "Fetching global Steam unlock percentages...";
+    info.textContent = "Fetching global Steam & PSN unlock percentages...";
     try {
       const res = await postAction("/api/actions/sync-rarity", {});
       const msg = `Global rarity synced: ${res.games_updated} game(s), ${res.achievements_updated} achievement(s) updated.`;
+      info.textContent = msg;
+      showToast(msg, true);
+      await refresh({ forceAchievements: true });
+    } catch (err) {
+      info.textContent = err.message;
+      showToast(err.message, false);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  document.getElementById("btn-sync-metadata").addEventListener("click", async (e) => {
+    const btn = e.currentTarget;
+    const info = document.getElementById("sync-info");
+    btn.disabled = true;
+    info.textContent = "Syncing Steam & PSN hidden flags and descriptions...";
+    try {
+      const res = await postAction("/api/actions/sync-metadata", {});
+      const msg = `Hidden flags & descriptions synced: ${res.games_updated} game(s), ${res.achievements_updated} achievement(s) updated.`;
       info.textContent = msg;
       showToast(msg, true);
       await refresh({ forceAchievements: true });
@@ -2688,9 +2767,21 @@ function wireEvents() {
       else if (state.popupActive) dismissUnlockPopup();
     }
   });
+  document.getElementById("btn-toggle-hidden-spoilers").addEventListener("click", (e) => {
+    state.showAllHidden = !state.showAllHidden;
+    const btn = e.currentTarget;
+    btn.classList.toggle("active", state.showAllHidden);
+    btn.setAttribute("aria-pressed", String(state.showAllHidden));
+    btn.textContent = state.showAllHidden ? "Hide Hidden Spoilers" : "Show Hidden Spoilers";
+    renderAchievements();
+  });
   document.getElementById("btn-reveal-hidden").addEventListener("click", () => {
     state.modalHiddenRevealed = true;
+    if (state.modalAch && state.modalAch.achievement_id) {
+      state.revealedHiddenIds.add(state.modalAch.achievement_id);
+    }
     renderAchievementModal();
+    renderAchievements();
   });
   document.getElementById("btn-toggle-hint-form").addEventListener("click", () => {
     document.getElementById("form-modal-hint").classList.toggle("hidden");

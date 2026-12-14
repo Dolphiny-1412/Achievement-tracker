@@ -623,3 +623,87 @@ def test_auto_enrich_reads_existing_install_dir_steam_appid_and_skips_apps(tmp_p
         conn.close()
 
 
+def test_sync_steam_descriptions_and_hidden_populates_hidden_desc_and_flag(tmp_path: Path) -> None:
+    from achievement_tracker.adapters.steam import (
+        fetch_steam_schema_only,
+        sync_steam_descriptions_and_hidden,
+    )
+    from achievement_tracker.db import open_database
+    from achievement_tracker.plugins import ImportedAchievement
+    from achievement_tracker.registry import set_external_id
+    from achievement_tracker.unlocks import record_imported_achievements
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    set_plugin_enabled(data_dir, "steam", True)
+
+    fake = FakeFetcher(
+        {
+            "GetSchemaForGame": HttpResponse(
+                status=200,
+                body=json.dumps(
+                    {
+                        "game": {
+                            "availableGameStats": {
+                                "achievements": [
+                                    {"name": "SECRET_BOSS", "displayName": "Alt+F4", "hidden": 1},
+                                ]
+                            }
+                        }
+                    }
+                ).encode("utf-8"),
+            ),
+            "GetGameAchievements": HttpResponse(
+                status=200,
+                body=json.dumps(
+                    {
+                        "response": {
+                            "achievements": [
+                                {
+                                    "internal_name": "SECRET_BOSS",
+                                    "localized_name": "Alt+F4",
+                                    "localized_desc": "Defeat DOWNLOAD WINDOW.",
+                                    "hidden": True,
+                                    "player_percent_unlocked": "55.2",
+                                }
+                            ]
+                        }
+                    }
+                ).encode("utf-8"),
+            ),
+        }
+    )
+
+    # 1. fetch_steam_schema_only automatically supplements missing hidden description from GetGameAchievements/v1
+    fetched = fetch_steam_schema_only(api_key="a" * 32, app_id="1150690", data_dir=data_dir, fetcher=fake)
+    assert len(fetched) == 1
+    assert fetched[0].description == "Defeat DOWNLOAD WINDOW."
+    assert fetched[0].is_hidden is True
+    assert fetched[0].rarity_percent == 55.2
+
+    # 2. sync_steam_descriptions_and_hidden backfills existing DB rows that lack description or is_hidden
+    conn = open_database(data_dir / "tracker.db")
+    try:
+        gid = add_game(conn, "OMORI")
+        set_external_id(conn, gid, "steam", "1150690")
+        record_imported_achievements(
+            conn,
+            game_id=gid,
+            items=[ImportedAchievement("SECRET_BOSS", "Alt+F4", None, False, platform="steam", is_hidden=False)],
+            source="platform_import",
+            origin="platform_import",
+            verification_level="platform_verified",
+            adapter_id="steam",
+        )
+        g_upd, r_upd = sync_steam_descriptions_and_hidden(conn, data_dir=data_dir, fetcher=fake)
+        assert (g_upd, r_upd) == (1, 1)
+        row = conn.execute(
+            "SELECT description, is_hidden, rarity_percent FROM achievements WHERE game_id = ?", (gid,)
+        ).fetchone()
+        assert row["description"] == "Defeat DOWNLOAD WINDOW."
+        assert int(row["is_hidden"]) == 1
+        assert row["rarity_percent"] == 55.2
+    finally:
+        conn.close()
+
+

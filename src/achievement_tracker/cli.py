@@ -24,6 +24,7 @@ from .adapters.psn import (
     refresh_psn_game_icon_urls,
     sync_psn_account,
     sync_psn_catalog_for_game,
+    sync_psn_hidden_and_descriptions,
     sync_psn_rarity_for_database,
 )
 from .adapters.retroachievements import fetch_retroachievements
@@ -32,6 +33,7 @@ from .adapters.steam import (
     fetch_steam_achievements,
     fetch_steam_schema_only,
     search_steam_app_by_title,
+    sync_steam_descriptions_and_hidden,
     sync_steam_rarity_for_database,
 )
 from .backup import BackupError, backup_database, restore_database, write_export_json
@@ -271,10 +273,16 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser(
         "sync-rarity",
-        help="fetch official global Steam unlock percentages (0-100%) for rarity sorting (keyless; requires enabled steam plugin)",
+        help="fetch official global Steam & PSN unlock percentages (0-100%) for rarity sorting",
     )
     p.add_argument("--game", help="only this game (name or alias)")
-    p.add_argument("--limit", type=int, default=None, help="maximum Steam-linked games to update")
+    p.add_argument("--limit", type=int, default=None, help="maximum linked games per platform to update")
+
+    p = sub.add_parser(
+        "sync-metadata",
+        help="backfill official Steam & PSN hidden-achievement flags and hidden achievement descriptions",
+    )
+    p.add_argument("--game", help="only this game (name or alias)")
 
     p = sub.add_parser("import-ra", help="read-only import of RetroAchievements (requires enabled retroachievements plugin)")
     p.add_argument("--game", required=True, help="registered game name or alias")
@@ -2132,6 +2140,50 @@ def _cmd_sync_rarity(args, db_path: Path, _factory) -> int:
     return 0
 
 
+def _cmd_sync_metadata(args, db_path: Path, _factory) -> int:
+    conn = open_database(db_path)
+    try:
+        gid = None
+        if args.game:
+            target = find_game(conn, args.game)
+            if target is None:
+                raise RegistryError(f"no game named {args.game!r}")
+            gid = target.id
+        games_upd = 0
+        rows_upd = 0
+        ran_any = False
+        last_disabled: PluginDisabledError | None = None
+        try:
+            sg, sr = sync_steam_descriptions_and_hidden(
+                conn,
+                data_dir=db_path.parent,
+                api_key=resolve_secret("steam_api_key"),
+                game_id=gid,
+            )
+            games_upd += sg
+            rows_upd += sr
+            ran_any = True
+        except PluginDisabledError as exc:
+            last_disabled = exc
+        npsso = resolve_secret("psn_npsso") or ""
+        if npsso:
+            try:
+                pg, pr = sync_psn_hidden_and_descriptions(
+                    conn, npsso=npsso, data_dir=db_path.parent, game_id=gid
+                )
+                games_upd += pg
+                rows_upd += pr
+                ran_any = True
+            except PluginDisabledError as exc:
+                last_disabled = exc
+        if not ran_any and last_disabled is not None:
+            raise last_disabled
+    finally:
+        conn.close()
+    print(f"synced hidden flags & descriptions: {games_upd} game(s), {rows_upd} achievement(s) updated")
+    return 0
+
+
 _COMMANDS = {
     "add-game": _cmd_add_game,
     "link-game": _cmd_link_game,
@@ -2159,6 +2211,7 @@ _COMMANDS = {
     "sync-steam-schemas": _cmd_sync_steam_schemas,
     "match-steam-catalog": _cmd_match_steam_catalog,
     "sync-rarity": _cmd_sync_rarity,
+    "sync-metadata": _cmd_sync_metadata,
     "import-ra": _cmd_import_ra,
     "import-psn": _cmd_import_psn,
     "import-shadps4": _cmd_import_shadps4,

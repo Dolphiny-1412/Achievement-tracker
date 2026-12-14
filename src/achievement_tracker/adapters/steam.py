@@ -11,6 +11,7 @@ a Steam profile with *My Profile* and *Game details* set to Public.
 
 from __future__ import annotations
 
+import concurrent.futures
 import difflib
 import re
 import unicodedata
@@ -28,6 +29,7 @@ STEAM_STORE_HOST = "store.steampowered.com"
 _SCHEMA_URL = f"https://{STEAM_HOST}/ISteamUserStats/GetSchemaForGame/v2/"
 _PLAYER_URL = f"https://{STEAM_HOST}/ISteamUserStats/GetPlayerAchievements/v1/"
 _GLOBAL_PCT_URL = f"https://{STEAM_HOST}/ISteamUserStats/GetGlobalAchievementPercentagesForApp/v2/"
+_GAME_ACHIEVEMENTS_V1_URL = f"https://{STEAM_HOST}/IPlayerService/GetGameAchievements/v1/"
 _STORE_SEARCH_URL = f"https://{STEAM_STORE_HOST}/api/storesearch/"
 _VERSION_SUFFIX_RE = re.compile(r"[\s._-]+v?\d+(?:\.\d+)+.*$", re.IGNORECASE)
 _EDITION_NOISE_RE = re.compile(
@@ -495,6 +497,141 @@ def sync_steam_rarity_for_database(
     return games_updated, rows_updated
 
 
+def fetch_steam_game_achievements_v1(
+    app_id: int | str,
+    *,
+    data_dir: Path,
+    api_key: str | None = None,
+    fetcher: HttpFetcher | None = None,
+) -> dict[str, tuple[str, str | None, bool, float | None]]:
+    """Fetch official Steam achievement titles, hidden descriptions, hidden flags, and rarity %.
+
+    Unlike ``GetSchemaForGame/v2``, Valve's ``IPlayerService/GetGameAchievements/v1``
+    returns ``localized_desc`` even for ``hidden: true`` achievements.
+    Returns ``{internal_name: (localized_name, localized_desc, is_hidden, rarity_percent)}``.
+    """
+    require_plugin_enabled(
+        BUILTIN_MANIFESTS["steam"],
+        data_dir=data_dir,
+        required_permission="network:steam",
+    )
+    aid = _validate_id(app_id, "app_id")
+    http = fetcher or UrllibFetcher(frozenset({STEAM_HOST}))
+    q: dict[str, str] = {"appid": aid, "language": "english"}
+    if api_key and api_key.strip():
+        q["key"] = api_key.strip()
+    url = f"{_GAME_ACHIEVEMENTS_V1_URL}?{urlencode(q)}"
+    resp = http.get(url)
+    if resp.status != 200:
+        return {}
+    try:
+        data = parse_json_body(resp)
+    except AdapterError:
+        return {}
+    items = (data.get("response") or {}).get("achievements") or []
+    out: dict[str, tuple[str, str | None, bool, float | None]] = {}
+    if isinstance(items, list):
+        for entry in items:
+            if not isinstance(entry, dict):
+                continue
+            key = str(entry.get("internal_name") or "").strip()
+            if not key:
+                continue
+            name = str(entry.get("localized_name") or key).strip()
+            raw_desc = entry.get("localized_desc")
+            desc = str(raw_desc).strip() if isinstance(raw_desc, str) and raw_desc.strip() else None
+            is_hidden = bool(entry.get("hidden"))
+            pct: float | None = None
+            raw_pct = entry.get("player_percent_unlocked")
+            if raw_pct is not None and not isinstance(raw_pct, bool):
+                try:
+                    val = round(float(raw_pct), 2)
+                    if 0.0 <= val <= 100.0:
+                        pct = val
+                except (TypeError, ValueError):
+                    pct = None
+            out[key] = (name, desc, is_hidden, pct)
+    return out
+
+
+def sync_steam_descriptions_and_hidden(
+    conn,
+    *,
+    data_dir: Path,
+    api_key: str | None = None,
+    game_id: int | None = None,
+    fetcher: HttpFetcher | None = None,
+    max_workers: int = 8,
+) -> tuple[int, int]:
+    """Backfill hidden achievement descriptions & ``is_hidden`` flags for Steam games."""
+    from ..db import transaction
+    from ..registry import list_external_ids
+
+    require_plugin_enabled(
+        BUILTIN_MANIFESTS["steam"],
+        data_dir=data_dir,
+        required_permission="network:steam",
+    )
+    links = [
+        e
+        for e in list_external_ids(conn, game_id=game_id)
+        if e.platform == "steam"
+    ]
+    if not links:
+        return 0, 0
+
+    shared_http = fetcher or UrllibFetcher(frozenset({STEAM_HOST}))
+
+    def _fetch_one(link):
+        try:
+            meta = fetch_steam_game_achievements_v1(
+                link.external_id, data_dir=data_dir, api_key=api_key, fetcher=shared_http
+            )
+        except (AdapterError, ValueError):
+            meta = {}
+        return link.game_id, meta
+
+    use_pool = fetcher is None and len(links) > 1 and max_workers > 1
+    if use_pool:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(max_workers, len(links))) as pool:
+            results = list(pool.map(_fetch_one, links))
+    else:
+        results = [_fetch_one(link) for link in links]
+
+    games_updated: set[int] = set()
+    rows_updated = 0
+    with transaction(conn):
+        for gid, meta in results:
+            if not meta:
+                continue
+            changed_game = 0
+            for apiname, (_name, desc, is_hidden, pct) in meta.items():
+                cur = conn.execute(
+                    """
+                    UPDATE achievements
+                    SET description = CASE
+                            WHEN (description IS NULL OR trim(description) = '') AND ? IS NOT NULL THEN ?
+                            ELSE description
+                        END,
+                        is_hidden = CASE WHEN ? = 1 THEN 1 ELSE is_hidden END,
+                        rarity_percent = COALESCE(rarity_percent, ?)
+                    WHERE game_id = ? AND source = 'platform_import'
+                      AND lower(coalesce(platform, '')) = 'steam' AND key = ?
+                      AND (
+                            ((description IS NULL OR trim(description) = '') AND ? IS NOT NULL)
+                         OR (? = 1 AND is_hidden = 0)
+                         OR (rarity_percent IS NULL AND ? IS NOT NULL)
+                      )
+                    """,
+                    (desc, desc, int(is_hidden), pct, gid, apiname, desc, int(is_hidden), pct),
+                )
+                changed_game += cur.rowcount
+            if changed_game > 0:
+                games_updated.add(gid)
+                rows_updated += changed_game
+    return len(games_updated), rows_updated
+
+
 def fetch_steam_schema_only(
     *,
     api_key: str,
@@ -519,6 +656,15 @@ def fetch_steam_schema_only(
     if resp.status != 200:
         raise AdapterError(f"Steam GetSchemaForGame returned HTTP {resp.status}")
     schema_map = _parse_schema(parse_json_body(resp))
+    # Supplement missing hidden descriptions via Valve's GetGameAchievements/v1 when needed
+    v1_map: dict[str, tuple[str, str | None, bool, float | None]] = {}
+    if any(desc is None for (_t, desc, _i, _ig, _h) in schema_map.values()):
+        try:
+            v1_map = fetch_steam_game_achievements_v1(
+                aid, data_dir=data_dir, api_key=api_key, fetcher=http
+            )
+        except AdapterError:
+            v1_map = {}
     try:
         rarity_map = fetch_steam_global_rarity(aid, data_dir=data_dir, fetcher=http)
     except AdapterError:
@@ -527,15 +673,17 @@ def fetch_steam_schema_only(
         ImportedAchievement(
             key=key,
             title=title,
-            description=desc,
+            description=desc or (v1_map[key][1] if key in v1_map else None),
             achieved=False,
             unlocked_at=None,
             payload={"steam_appid": int(aid)},
             platform="steam",
             icon_url=icon,
             icon_locked_url=icongray,
-            is_hidden=is_hidden,
-            rarity_percent=rarity_map.get(key),
+            is_hidden=bool(is_hidden or (v1_map[key][2] if key in v1_map else False)),
+            rarity_percent=rarity_map.get(key)
+            if rarity_map.get(key) is not None
+            else (v1_map[key][3] if key in v1_map else None),
         )
         for key, (title, desc, icon, icongray, is_hidden) in schema_map.items()
     ]
@@ -574,6 +722,14 @@ def fetch_steam_achievements(
     schema_map: dict[str, tuple[str, str | None, str | None, str | None, bool]] = {}
     if schema_resp.status == 200:
         schema_map = _parse_schema(parse_json_body(schema_resp))
+    v1_map: dict[str, tuple[str, str | None, bool, float | None]] = {}
+    if any(desc is None for (_t, desc, _i, _ig, _h) in schema_map.values()):
+        try:
+            v1_map = fetch_steam_game_achievements_v1(
+                aid, data_dir=data_dir, api_key=api_key, fetcher=http
+            )
+        except AdapterError:
+            v1_map = {}
     try:
         rarity_map = fetch_steam_global_rarity(aid, data_dir=data_dir, fetcher=http)
     except AdapterError:
@@ -621,7 +777,13 @@ def fetch_steam_achievements(
         )
         title = str(item.get("name") or schema_title).strip() or apiname
         desc = item.get("description")
-        description = str(desc).strip() if isinstance(desc, str) and desc.strip() else schema_desc
+        v1_entry = v1_map.get(apiname)
+        description = (
+            str(desc).strip()
+            if isinstance(desc, str) and desc.strip()
+            else (schema_desc or (v1_entry[1] if v1_entry else None))
+        )
+        effective_hidden = bool(is_hidden or (v1_entry[2] if v1_entry else False))
         unlocked_at: datetime | None = None
         unlock_epoch = item.get("unlocktime")
         if achieved and isinstance(unlock_epoch, (int, float)) and unlock_epoch > 0:
@@ -637,8 +799,10 @@ def fetch_steam_achievements(
                 platform="steam",
                 icon_url=icon_url,
                 icon_locked_url=icon_locked_url,
-                is_hidden=is_hidden,
-                rarity_percent=rarity_map.get(apiname),
+                is_hidden=effective_hidden,
+                rarity_percent=rarity_map.get(apiname)
+                if rarity_map.get(apiname) is not None
+                else (v1_entry[3] if v1_entry else None),
             )
         )
     return imported

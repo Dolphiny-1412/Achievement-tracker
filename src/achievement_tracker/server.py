@@ -37,9 +37,14 @@ from .adapters import AdapterError
 from .adapters.psn import (
     refresh_psn_game_icon_urls,
     sync_psn_catalog_for_game,
+    sync_psn_hidden_and_descriptions,
     sync_psn_rarity_for_database,
 )
-from .adapters.steam import auto_enrich_game_catalogs, sync_steam_rarity_for_database
+from .adapters.steam import (
+    auto_enrich_game_catalogs,
+    sync_steam_descriptions_and_hidden,
+    sync_steam_rarity_for_database,
+)
 from .backup import BackupError, backup_database
 from .credentials import KNOWN_SECRETS, resolve_secret
 from .db import open_database, transaction
@@ -162,6 +167,7 @@ ACTION_ROUTES = frozenset(
         "/api/actions/match-steam-catalog",
         "/api/actions/fetch-psn-catalog",
         "/api/actions/sync-rarity",
+        "/api/actions/sync-metadata",
         "/api/actions/import-gog-local",
         "/api/actions/import-shadps4",
         "/api/actions/import-rpcs3",
@@ -1920,6 +1926,44 @@ class DashboardHandler(BaseHTTPRequestHandler):
                             last_disabled = exc
                     if not ran_any and last_disabled is not None:
                         raise last_disabled
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "games_updated": games_upd,
+                            "achievements_updated": rows_upd,
+                        },
+                    )
+                    return
+                if route == "/api/actions/sync-metadata":
+                    games_upd = 0
+                    rows_upd = 0
+                    ran_any = False
+                    last_disabled_m: PluginDisabledError | None = None
+                    try:
+                        sg, sr = sync_steam_descriptions_and_hidden(
+                            conn,
+                            data_dir=self.server.db_path.parent,
+                            api_key=resolve_secret("steam_api_key"),
+                        )
+                        games_upd += sg
+                        rows_upd += sr
+                        ran_any = True
+                    except PluginDisabledError as exc:
+                        last_disabled_m = exc
+                    npsso = resolve_secret("psn_npsso") or ""
+                    if npsso:
+                        try:
+                            pg, pr = sync_psn_hidden_and_descriptions(
+                                conn, npsso=npsso, data_dir=self.server.db_path.parent
+                            )
+                            games_upd += pg
+                            rows_upd += pr
+                            ran_any = True
+                        except PluginDisabledError as exc:
+                            last_disabled_m = exc
+                    if not ran_any and last_disabled_m is not None:
+                        raise last_disabled_m
                     self._send_json(
                         HTTPStatus.OK,
                         {
