@@ -4,6 +4,8 @@
 "use strict";
 
 const REFRESH_MS = 5000;
+const EVENTS_POLL_MS = 3000;
+const POPUP_DURATION_MS = 6000;
 const TICK_MS = 1000;
 const MAX_LOCAL_TICK_SECONDS = 15;
 const STRIP_DAYS = 14;
@@ -61,6 +63,10 @@ const state = {
   achStatusFilter: "all",
   achSortFilter: "default",
   achSearch: "",
+  eventsCursor: null,
+  popupQueue: [],
+  popupActive: false,
+  popupTimer: null,
 };
 
 function el(tag, text, className) {
@@ -105,6 +111,115 @@ function showToast(message, ok) {
   const toast = document.getElementById("toast");
   toast.textContent = message;
   toast.className = `toast ${ok ? "ok" : "err"}`;
+}
+
+function playUnlockChime() {
+  try {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const now = ctx.currentTime;
+    const notes = [587.33, 880.0];
+    notes.forEach((freq, idx) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = "triangle";
+      osc.frequency.setValueAtTime(freq, now + idx * 0.11);
+      gain.gain.setValueAtTime(0.001, now + idx * 0.11);
+      gain.gain.exponentialRampToValueAtTime(0.08, now + idx * 0.11 + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + idx * 0.11 + 0.32);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now + idx * 0.11);
+      osc.stop(now + idx * 0.11 + 0.34);
+    });
+    setTimeout(() => ctx.close().catch(() => {}), 700);
+  } catch {
+    // Audio playback is optional and ignored if blocked by browser autoplay policy.
+  }
+}
+
+function dismissUnlockPopup() {
+  const box = document.getElementById("unlock-popup");
+  if (!box) return;
+  if (state.popupTimer) {
+    clearTimeout(state.popupTimer);
+    state.popupTimer = null;
+  }
+  box.classList.add("hidden");
+  state.popupActive = false;
+  if (state.popupQueue.length > 0) {
+    setTimeout(drainUnlockPopupQueue, 260);
+  }
+}
+
+function drainUnlockPopupQueue() {
+  if (state.popupActive || state.popupQueue.length === 0) return;
+  const evt = state.popupQueue.shift();
+  const box = document.getElementById("unlock-popup");
+  if (!box) return;
+  state.popupActive = true;
+
+  const grade = evt.grade ? String(evt.grade).toLowerCase() : "";
+  box.className = `unlock-popup${grade ? ` grade-${grade}` : ""}`;
+  box.replaceChildren();
+  box.appendChild(makeAchIconNode(evt.icon, evt.source, true, false));
+
+  const body = el("div", null, "unlock-popup-body");
+  const eyebrowText = grade
+    ? `${grade.toUpperCase()} TROPHY UNLOCKED`
+    : "ACHIEVEMENT UNLOCKED";
+  body.appendChild(el("div", eyebrowText, "unlock-popup-eyebrow"));
+  body.appendChild(el("div", evt.title || "Achievement Unlocked", "unlock-popup-title"));
+  if (evt.description) {
+    body.appendChild(el("div", evt.description, "small muted"));
+  }
+  const meta = el("div", null, "unlock-popup-meta");
+  meta.appendChild(el("span", evt.game_name || "Global", "badge"));
+  meta.appendChild(
+    el("span", SOURCE_LABELS[evt.source] || evt.source || "Tracker", `badge src-${evt.source || "tracker_auto"}`)
+  );
+  if (grade) {
+    meta.appendChild(el("span", grade.toUpperCase(), `badge grade-${grade}`));
+  }
+  body.appendChild(meta);
+  box.appendChild(body);
+
+  const closeBtn = el("button", "×", "unlock-popup-close");
+  closeBtn.type = "button";
+  closeBtn.setAttribute("aria-label", "Dismiss unlock notification");
+  closeBtn.addEventListener("click", dismissUnlockPopup);
+  box.appendChild(closeBtn);
+
+  playUnlockChime();
+  state.popupTimer = setTimeout(dismissUnlockPopup, POPUP_DURATION_MS);
+}
+
+function enqueueUnlockPopup(evt) {
+  state.popupQueue.push(evt);
+  drainUnlockPopupQueue();
+}
+
+async function pollLiveUnlockEvents() {
+  try {
+    if (!state.eventsCursor) {
+      const init = await getJson("/api/v1/events?limit=1");
+      state.eventsCursor = init.generated_at;
+      return;
+    }
+    const q = encodeURIComponent(state.eventsCursor);
+    const data = await getJson(`/api/v1/events?since=${q}&limit=10`);
+    if (data.cursor) state.eventsCursor = data.cursor;
+    const events = data.events || [];
+    if (events.length > 0) {
+      for (const evt of events.slice(0, 5)) {
+        enqueueUnlockPopup(evt);
+      }
+      refresh({ forceAchievements: true });
+    }
+  } catch {
+    // Ignore transient poll hiccups.
+  }
 }
 
 function localDayKey(date) {
@@ -1118,6 +1233,17 @@ function wireEvents() {
     }
   });
 
+  document.getElementById("btn-test-popup").addEventListener("click", () => {
+    enqueueUnlockPopup({
+      title: "Orbital Relay Restored",
+      game_name: "Achievement Tracker Preview",
+      description: "Live in-browser unlock popups are active.",
+      source: "game_connector",
+      grade: "gold",
+      icon: null,
+    });
+  });
+
   document.getElementById("form-rename-game").addEventListener("submit", async (e) => {
     e.preventDefault();
     const fd = new FormData(e.target);
@@ -1143,7 +1269,9 @@ if (initialGame && /^\d+$/.test(initialGame)) {
   switchTab("achievements");
 }
 refresh();
+pollLiveUnlockEvents();
 setInterval(() => refresh(), REFRESH_MS);
+setInterval(() => pollLiveUnlockEvents(), EVENTS_POLL_MS);
 setInterval(() => {
   if (liveExtraSeconds() > 0) renderOverview();
 }, TICK_MS);

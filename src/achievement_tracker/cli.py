@@ -46,6 +46,13 @@ from .hints import (
     set_achievement_spoiler_meta,
 )
 from .icons import cache_icons_for_database
+from .notifications import (
+    Notifier,
+    UnlockNotification,
+    WindowsToastNotifier,
+    default_notifier,
+    dispatch_unlock_notifications,
+)
 from .paths import (
     app_root,
     default_backups_dir,
@@ -86,7 +93,7 @@ from .shadps4 import (
     sync_shadps4_trophy_xml,
 )
 from .steam_local import LocalSteamError, read_local_steam_achievements
-from .timeutil import utc_now
+from .timeutil import to_iso, utc_now
 from .unlocks import UnlockRecord, evaluate_database, list_unlocks, record_imported_achievements
 from .watchers import (
     FileWatchSpec,
@@ -172,6 +179,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--interval", type=float, default=2.0, help="seconds between polls")
     p.add_argument("--grace", type=float, default=10.0, help="seconds a game may be missing before its session ends")
     p.add_argument("--once", action="store_true", help="poll once and exit")
+    p.add_argument("--no-notify", action="store_true", help="disable Windows desktop unlock popup notifications")
     p.add_argument("--rules", type=Path, default=None, help="custom JSON rules file (default: built-in rules)")
 
     p = sub.add_parser("sessions", help="list recent sessions")
@@ -297,6 +305,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--port", type=int, default=8766)
     p.add_argument("--handshake-file", type=Path, default=None, help="optional runtime JSON file for port+token (deleted on exit)")
 
+    p = sub.add_parser("test-notify", help="show a sample Windows desktop achievement unlock popup")
+    p.add_argument("--title", default="Achievement Unlocked Preview")
+    p.add_argument("--game", default="Universal Achievement Tracker")
+    p.add_argument("--grade", choices=["bronze", "silver", "gold", "platinum"], default="gold")
+    p.add_argument("--desc", default="Desktop unlock popups are active on this PC.")
+
     p = sub.add_parser("serve", help="open the local dashboard in a browser tab")
     p.add_argument("--port", type=int, default=8765)
     p.add_argument("--no-browser", action="store_true")
@@ -305,6 +319,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--connector-port", type=int, default=8766)
     p.add_argument("--interval", type=float, default=2.0)
     p.add_argument("--grace", type=float, default=10.0)
+    p.add_argument("--no-notify", action="store_true", help="disable Windows desktop unlock popup notifications")
     p.add_argument("--rules", type=Path, default=None, help="custom JSON rules file (default: built-in rules)")
     return parser
 
@@ -656,10 +671,14 @@ def run_monitor(
     sync_steam_on_exit: bool = True,
     watcher_manager: LiveWatcherManager | None = None,
     enable_watchers: bool = True,
+    notifier: Notifier | None = None,
+    enable_notifications: bool = True,
 ) -> None:
     """Poll until ``stop`` is set. Owns its own connection (SQLite
     connections must not be shared across threads)."""
     active_rules = list(rules) if rules is not None else load_default_rules()
+    cache_root = db_path.parent / "cache" / "icons"
+    active_notifier = notifier if notifier is not None else (default_notifier() if enable_notifications else None)
     live_watchers = watcher_manager
     if live_watchers is None and enable_watchers:
         try:
@@ -669,9 +688,10 @@ def run_monitor(
             wcfg = WatcherConfig()
         live_watchers = LiveWatcherManager(
             config=wcfg,
-            cache_root=db_path.parent / "cache" / "icons",
+            cache_root=cache_root,
         )
     conn = open_database(db_path)
+    notify_cursor = to_iso(utc_now())
     try:
         tracker = SessionTracker(conn, provider, end_grace_seconds=grace)
         recovery = tracker.recover()
@@ -702,6 +722,13 @@ def run_monitor(
                     )
             if sync_steam_on_exit and not poll_result.error and poll_result.ended:
                 _sync_ended_steam_games(conn, [gid for gid, _sid in poll_result.ended])
+            if active_notifier is not None and not poll_result.error:
+                _, notify_cursor = dispatch_unlock_notifications(
+                    conn,
+                    since_iso=notify_cursor,
+                    notifier=active_notifier,
+                    cache_root=cache_root,
+                )
             if once or stop.wait(interval):
                 break
     finally:
@@ -725,10 +752,29 @@ def _cmd_monitor(args, db_path: Path, factory: ProviderFactory) -> int:
             stop=stop,
             once=args.once,
             rules=rules,
+            enable_notifications=not args.no_notify,
         )
     except KeyboardInterrupt:
         print("stopped")
     return 0
+
+
+def _cmd_test_notify(args, _db_path: Path, _factory) -> int:
+    notifier = WindowsToastNotifier(async_dispatch=False, timeout=8.0)
+    ok = notifier.notify(
+        UnlockNotification(
+            title=args.title,
+            game_name=args.game,
+            description=args.desc,
+            source="tracker_auto",
+            grade=args.grade,
+        )
+    )
+    if ok:
+        print(f"sent desktop toast notification: [{args.game}] {args.title}")
+        return 0
+    print("desktop toast notification unavailable on this platform or session", file=sys.stderr)
+    return 1
 
 
 def _cmd_sessions(args, db_path: Path, _factory) -> int:
@@ -1372,7 +1418,13 @@ def _cmd_serve(args, db_path: Path, factory: ProviderFactory) -> int:
         monitor_thread = threading.Thread(
             target=run_monitor,
             args=(db_path, provider),
-            kwargs={"interval": args.interval, "grace": args.grace, "stop": stop, "rules": rules},
+            kwargs={
+                "interval": args.interval,
+                "grace": args.grace,
+                "stop": stop,
+                "rules": rules,
+                "enable_notifications": not args.no_notify,
+            },
             name="monitor",
             daemon=True,
         )
@@ -1657,6 +1709,7 @@ _COMMANDS = {
     "sync-game-icons": _cmd_sync_game_icons,
     "build-portable": _cmd_build_portable,
     "connector": _cmd_connector,
+    "test-notify": _cmd_test_notify,
     "serve": _cmd_serve,
 }
 

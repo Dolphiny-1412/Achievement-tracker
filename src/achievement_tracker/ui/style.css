@@ -648,6 +648,59 @@ tr:last-child td { border-bottom: none; }
 .badge.src-tracker_manual { color: var(--warn); border-color: rgba(247, 201, 72, 0.5); }
 .badge.src-platform_import { color: var(--good); border-color: rgba(62, 226, 138, 0.5); }
 .badge.src-emulator { color: var(--teal); border-color: rgba(79, 209, 197, 0.5); }
+
+/* Live Achievement Unlocked Popup */
+.unlock-popup {
+  position: fixed;
+  right: 22px;
+  bottom: 22px;
+  width: 380px;
+  max-width: calc(100vw - 32px);
+  background: var(--panel);
+  border: 1px solid var(--line-bright);
+  border-left: 4px solid var(--good);
+  border-radius: 12px;
+  padding: 14px 16px;
+  display: flex;
+  align-items: center;
+  gap: 13px;
+  box-shadow: 0 16px 38px rgba(0, 0, 0, 0.55);
+  z-index: 90;
+  animation: popupSlideIn 220ms ease-out;
+}
+.unlock-popup.grade-platinum { border-left-color: var(--psn); }
+.unlock-popup.grade-gold { border-left-color: var(--warn); }
+.unlock-popup.grade-silver { border-left-color: #cbd5e1; }
+.unlock-popup.grade-bronze { border-left-color: #d98a5f; }
+.unlock-popup-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.unlock-popup-eyebrow {
+  font-size: 0.68rem;
+  font-weight: 800;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+  color: var(--good);
+}
+.unlock-popup.grade-platinum .unlock-popup-eyebrow { color: var(--psn); }
+.unlock-popup.grade-gold .unlock-popup-eyebrow { color: var(--warn); }
+.unlock-popup-title { font-weight: 700; font-size: 0.96rem; color: var(--text); }
+.unlock-popup-meta { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; margin-top: 2px; }
+.unlock-popup-close {
+  background: transparent;
+  border: 1px solid var(--line);
+  color: var(--muted);
+  border-radius: 6px;
+  width: 26px;
+  height: 26px;
+  cursor: pointer;
+  flex-shrink: 0;
+  font-size: 1rem;
+  line-height: 1;
+}
+.unlock-popup-close:hover { color: var(--text); border-color: var(--line-bright); }
+@keyframes popupSlideIn {
+  from { opacity: 0; transform: translateY(14px); }
+  to { opacity: 1; transform: translateY(0); }
+}
 .badge.grade-bronze { color: #d89b6c; border-color: rgba(216, 155, 108, 0.6); }
 .badge.grade-silver { color: #d5dfeb; border-color: rgba(213, 223, 235, 0.6); }
 .badge.grade-gold { color: var(--warn); border-color: rgba(247, 201, 72, 0.65); }
