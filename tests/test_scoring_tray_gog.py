@@ -14,10 +14,13 @@ from achievement_tracker.plugins import ImportedAchievement
 from achievement_tracker.portable import build_portable_bundle
 from achievement_tracker.registry import add_game
 from achievement_tracker.scoring import (
+    MASTERY_BONUS_XP,
     UnlockScoreInput,
     compute_profile_score,
     level_from_points,
     load_profile_score,
+    rank_for_level,
+    xp_for_achievement,
 )
 from achievement_tracker.server import make_server
 from achievement_tracker.tray import build_startup_command, build_tray_ico_bytes, write_tray_icon
@@ -79,7 +82,40 @@ def test_scoring_weights_level_curve_and_provenance_filter(tmp_path: Path, capsy
 
     assert cli.main(["--db", str(db_path), "score"]) == 0
     out = capsys.readouterr().out
-    assert "405 pts" in out and "Platinum 1" in out
+    assert "405 XP" in out and "Platinum 1" in out
+
+    # Rarity-aware XP scaling + Rank + 100% Mastery Bonus
+    assert xp_for_achievement(None, 0.8) == 120     # Ultra Rare floor
+    assert xp_for_achievement("gold", 3.2) == 270   # 90 * 3.0
+    assert xp_for_achievement(None, 10.0) == 60     # Very Rare floor
+    assert xp_for_achievement(None, 25.0) == 35     # Rare floor
+    assert xp_for_achievement(None, 80.0) == 15     # Common base
+    assert rank_for_level(1) == "Explorer"
+    assert rank_for_level(25) == "Curator"
+    assert rank_for_level(105) == "Grandmaster"
+
+    # 100% completing a >=5-achievement game grants +250 XP mastery bonus
+    conn = open_database(db_path)
+    try:
+        g2 = add_game(conn, "Hollow Garden")
+        record_imported_achievements(
+            conn,
+            game_id=g2,
+            items=[
+                ImportedAchievement(f"k{i}", f"Ach {i}", None, True, platform="steam", rarity_percent=50.0)
+                for i in range(5)
+            ],
+            source="platform_import",
+            origin="platform_import",
+            verification_level="platform_verified",
+            adapter_id="steam",
+        )
+        sc2 = load_profile_score(conn)
+        assert sc2.completed_games == 1
+        assert sc2.mastery_bonus_xp == MASTERY_BONUS_XP
+        assert sc2.total_xp == 405 + (5 * 15) + MASTERY_BONUS_XP
+    finally:
+        conn.close()
 
     srv = make_server(db_path, port=0)
     port = srv.server_address[1]
@@ -89,8 +125,15 @@ def test_scoring_weights_level_curve_and_provenance_filter(tmp_path: Path, capsy
         c = HTTPConnection("127.0.0.1", port, timeout=5)
         c.request("GET", "/api/summary", headers={"Host": f"127.0.0.1:{port}"})
         summary = json.loads(c.getresponse().read())
-        assert summary["profile_score"]["total_points"] == 405
-        assert summary["games"][0]["score"] == 405
+        assert summary["profile_score"]["total_xp"] == 405 + 75 + MASTERY_BONUS_XP
+        assert summary["profile_score"]["rank"] == rank_for_level(summary["profile_score"]["level"])
+        by_name = {g["name"]: g for g in summary["games"]}
+        assert by_name["Bloodborne"]["score"] == 405
+        assert by_name["Hollow Garden"]["score"] == 75 + MASTERY_BONUS_XP
+
+        c.request("GET", "/api/v1/events", headers={"Host": f"127.0.0.1:{port}"})
+        evts = json.loads(c.getresponse().read())["events"]
+        assert all(isinstance(e["xp"], int) and e["xp"] >= 15 for e in evts)
     finally:
         srv.shutdown()
         srv.server_close()

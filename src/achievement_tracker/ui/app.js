@@ -182,6 +182,9 @@ function drainUnlockPopupQueue() {
   if (grade) {
     meta.appendChild(el("span", grade.toUpperCase(), `badge grade-${grade}`));
   }
+  if (typeof evt.xp === "number" && evt.xp > 0) {
+    meta.appendChild(el("span", `+${evt.xp} XP`, "badge xp-pill"));
+  }
   body.appendChild(meta);
   box.appendChild(body);
 
@@ -422,6 +425,18 @@ function renderOverview() {
   } else {
     livePill.textContent = "Idle";
     livePill.className = "pill muted";
+  }
+
+  const ps = summary.profile_score;
+  if (ps) {
+    document.getElementById("xp-level").textContent = `Lv. ${ps.level}`;
+    document.getElementById("xp-rank").textContent = ps.rank || "Explorer";
+    document.getElementById("xp-total").textContent = `${(ps.total_xp || 0).toLocaleString()} XP`;
+    document.getElementById("xp-mastery").textContent = `${ps.completed_games || 0} Mastered`;
+    const pct = Math.max(0, Math.min(100, Math.round((ps.level_progress || 0) * 100)));
+    document.getElementById("xp-bar-fill").style.width = `${pct}%`;
+    document.getElementById("xp-next-note").textContent =
+      `${(ps.xp_into_level || 0).toLocaleString()} / ${(ps.xp_for_next_level || 150).toLocaleString()} XP (${pct}%) to Level ${ps.level + 1}`;
   }
 
   document.getElementById("total-playtime").textContent = fmtDuration(
@@ -674,6 +689,11 @@ function renderAchievements() {
                   ? `Rare · ${pct.toFixed(1)}%`
                   : `${pct.toFixed(1)}%`;
           meta.appendChild(el("span", label, `badge rarity-${tier}`));
+        }
+        if (typeof u.xp === "number" && u.xp > 0) {
+          meta.appendChild(
+            el("span", isUnlocked ? `+${u.xp} XP` : `${u.xp} XP`, `badge xp-pill${isUnlocked ? "" : " locked"}`)
+          );
         }
         if (isUnlocked && u.verification_level) {
           meta.appendChild(el("span", u.verification_level, "badge muted"));
@@ -1310,6 +1330,7 @@ function wireEvents() {
       description: "Live in-browser unlock popups are active.",
       source: "game_connector",
       grade: "gold",
+      xp: 180,
       icon: null,
     });
   });

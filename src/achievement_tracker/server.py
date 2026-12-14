@@ -77,7 +77,7 @@ from .registry import (
 )
 from .rules import compute_rule_progress, load_default_rules
 from .rpcs3 import RPCS3Error, discover_rpcs3_trophy_dirs, sync_rpcs3_trophy_dir
-from .scoring import load_profile_score
+from .scoring import load_profile_score, xp_for_achievement
 from .shadps4 import (
     ShadPS4Error,
     default_shadps4_roots,
@@ -246,6 +246,8 @@ def build_summary(conn: sqlite3.Connection, clock: Clock = utc_now) -> dict[str,
                 "platform": r["platform"],
                 "platforms": r.get("platforms", []),
                 "grade": r["grade"],
+                "rarity_percent": r.get("rarity_percent"),
+                "xp": xp_for_achievement(r["grade"], r.get("rarity_percent")),
                 "icon": _local_icon_route(r.get("icon_path")),
                 "unlocked_at": r["unlocked_at"],
             }
@@ -586,6 +588,7 @@ def build_achievements(
                 "unlocked_platforms": r.get("unlocked_platforms", []),
                 "grade": r["grade"],
                 "rarity_percent": r.get("rarity_percent"),
+                "xp": xp_for_achievement(r["grade"], r.get("rarity_percent")),
                 "icon": chosen_icon,
                 "is_hidden": bool(r["is_hidden"]),
                 "missable": bool(r["missable"]),
@@ -760,7 +763,7 @@ def build_v1_events(
     rows = conn.execute(
         f"""
         SELECT a.id, a.game_id, g.name AS game_name, a.key, a.title, a.description,
-               a.source, a.platform, a.grade, a.icon_path,
+               a.source, a.platform, a.grade, a.rarity_percent, a.icon_path,
                u.unlocked_at, u.recorded_at, u.verification_level, u.origin
         FROM achievement_unlocks u
         JOIN achievements a ON a.id = u.achievement_id
@@ -782,6 +785,8 @@ def build_v1_events(
             "source": r["source"],
             "platform": r["platform"],
             "grade": r["grade"],
+            "rarity_percent": r["rarity_percent"],
+            "xp": xp_for_achievement(r["grade"], r["rarity_percent"]),
             "icon": _local_icon_route(r["icon_path"]),
             "unlocked_at": r["unlocked_at"],
             "recorded_at": r["recorded_at"],

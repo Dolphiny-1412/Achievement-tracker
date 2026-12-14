@@ -1751,8 +1751,8 @@ def _cmd_score(args, db_path: Path, _factory) -> int:
     finally:
         conn.close()
     pct = sc.level_progress * 100.0
-    print(f"Trophy Level : {sc.level}  ({sc.points_into_level}/{sc.points_for_next_level} pts, {pct:.1f}% to Level {sc.level + 1})")
-    print(f"Total Score  : {sc.total_points:,} pts across {sc.total_unlocks:,} unlock(s)")
+    print(f"Player Rank  : Level {sc.level} · {sc.rank}  ({sc.points_into_level}/{sc.points_for_next_level} XP, {pct:.1f}% to Level {sc.level + 1})")
+    print(f"Total XP     : {sc.total_xp:,} XP across {sc.total_unlocks:,} unlock(s)  (unlocks: {sc.xp_from_unlocks:,} XP, mastery bonus: {sc.mastery_bonus_xp:,} XP across {sc.completed_games} completed game(s))")
     g = sc.counts_by_grade
     print(
         f"Grades       : Platinum {g['platinum']} | Gold {g['gold']} | Silver {g['silver']} | "
@@ -1761,7 +1761,7 @@ def _cmd_score(args, db_path: Path, _factory) -> int:
     if sc.points_by_source:
         print("By provenance:")
         for src, pts in sorted(sc.points_by_source.items(), key=lambda kv: (-kv[1], kv[0])):
-            print(f"  {src:<18} {pts:,} pts")
+            print(f"  {src:<18} {pts:,} XP")
     return 0
 
 
