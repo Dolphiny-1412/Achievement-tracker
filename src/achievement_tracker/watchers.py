@@ -48,8 +48,8 @@ BULK_MAP_FORMATS = frozenset({"json_map", "ini_map"})
 VALID_OPS = frozenset({"truthy", "equals", "gte", "contains", "regex"})
 VALID_GRADES = frozenset({"bronze", "silver", "gold", "platinum"})
 _ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
-_EARNED_KEYS = ("earned", "achieved", "unlocked", "completed")
-_TIME_KEYS = ("earned_time", "unlock_time", "unlocktime", "unlocked_at", "timestamp")
+_EARNED_KEYS = ("earned", "achieved", "unlocked", "completed", "state")
+_TIME_KEYS = ("earned_time", "unlock_time", "unlocktime", "unlocked_at", "timestamp", "time")
 
 
 class WatcherConfigError(ValueError):
@@ -454,13 +454,19 @@ def _eval_json_map(spec: FileWatchSpec, text: str) -> list[ImportedAchievement]:
 
 
 def _eval_ini_map(spec: FileWatchSpec, text: str) -> list[ImportedAchievement]:
-    """Parse a generic INI file where each ``[ACHIEVEMENT_KEY]`` section stores unlock flags."""
+    """Parse a generic INI file storing achievement unlock flags.
+
+    Supports both per-achievement sections (``[ACH_KEY]`` with ``Achieved`` / ``Earned`` /
+    ``Unlocked`` / ``State``) and flat list sections (``[SteamAchievements]`` / ``[Achievements]``
+    with numeric entries like ``00000 = ACH_KEY``).
+    """
     parser = configparser.ConfigParser(interpolation=None)
     try:
-        parser.read_string(text)
+        parser.read_string(text.lstrip("\ufeff"))
     except configparser.Error:
         return []
     items: list[ImportedAchievement] = []
+    seen_keys: set[str] = set()
     for section in parser.sections():
         sec_map = {k.lower(): v for k, v in parser.items(section)}
         earned_val = None
@@ -469,7 +475,23 @@ def _eval_ini_map(spec: FileWatchSpec, text: str) -> list[ImportedAchievement]:
                 earned_val = sec_map[ek]
                 break
         if earned_val is None:
-            # Skip non-achievement metadata sections (e.g. header/count sections).
+            if section.strip().lower() in ("achievements", "steamachievements", "unlocked"):
+                for k, v in sec_map.items():
+                    if k.isdigit():
+                        ach_key = v.strip()
+                        if ach_key and ach_key.casefold() not in seen_keys:
+                            seen_keys.add(ach_key.casefold())
+                            items.append(
+                                ImportedAchievement(
+                                    key=ach_key,
+                                    title=ach_key,
+                                    description=None,
+                                    achieved=True,
+                                    unlocked_at=None,
+                                    payload={"watcher_id": spec.id, "format": "ini_map"},
+                                    platform="local",
+                                )
+                            )
             continue
         achieved = _parse_bool_flag(earned_val)
         unlocked_at: datetime | None = None
@@ -480,9 +502,11 @@ def _eval_ini_map(spec: FileWatchSpec, text: str) -> list[ImportedAchievement]:
                     break
         title = (sec_map.get("title") or sec_map.get("displayname") or section).strip() or section
         desc = (sec_map.get("description") or sec_map.get("desc") or "").strip() or None
+        clean_sec = section.strip()
+        seen_keys.add(clean_sec.casefold())
         items.append(
             ImportedAchievement(
-                key=section.strip(),
+                key=clean_sec,
                 title=title,
                 description=desc,
                 achieved=achieved,
@@ -697,7 +721,7 @@ def evaluate_file_watch_spec(spec: FileWatchSpec, content: bytes) -> list[Import
     """Pure declarative evaluation of a watched file's raw bytes against ``spec``."""
     if len(content) > MAX_WATCH_FILE_BYTES:
         return []
-    text = content.decode("utf-8", errors="replace")
+    text = content.decode("utf-8-sig", errors="replace")
     if spec.format == "json_map":
         return _eval_json_map(spec, text)
     if spec.format == "ini_map":
