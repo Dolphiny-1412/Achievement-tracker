@@ -46,6 +46,7 @@ from .discovery import (
     steam_library_paths,
     suggest_running_games,
 )
+from .game_icons import sync_game_icons
 from .icons import MIME_BY_EXT, cache_icons_for_database, is_safe_cached_relpath
 from .paths import is_portable
 from .plugins import BUILTIN_MANIFESTS, load_enabled_plugins, set_plugin_enabled
@@ -106,6 +107,7 @@ ACTION_ROUTES = frozenset(
         "/api/actions/scan-library",
         "/api/actions/import-steam-local",
         "/api/actions/sync-icons",
+        "/api/actions/sync-game-icons",
         "/api/actions/toggle-plugin",
         "/api/actions/merge-games",
     }
@@ -225,8 +227,9 @@ def build_summary(conn: sqlite3.Connection, clock: Clock = utc_now) -> dict[str,
     games = []
     playing = []
     total = 0.0
-    for g in conn.execute("SELECT id, name FROM games ORDER BY name COLLATE NOCASE"):
+    for g in conn.execute("SELECT id, name, icon_path FROM games ORDER BY name COLLATE NOCASE"):
         gid = int(g["id"])
+        icon_route = _local_icon_route(g["icon_path"])
         rows = sessions_by_game.get(gid, [])
         playtime = sum(
             _duration(r["started_at"], r["ended_at"] or r["last_seen_at"]) for r in rows
@@ -240,6 +243,7 @@ def build_summary(conn: sqlite3.Connection, clock: Clock = utc_now) -> dict[str,
         entry = {
             "id": gid,
             "name": g["name"],
+            "icon": icon_route,
             "playtime_seconds": round(playtime, 3),
             "session_count": len(rows),
             "unlock_count": unlock_counts.get(gid, 0),
@@ -255,6 +259,7 @@ def build_summary(conn: sqlite3.Connection, clock: Clock = utc_now) -> dict[str,
                 {
                     "game_id": gid,
                     "name": g["name"],
+                    "icon": icon_route,
                     "started_at": open_row["started_at"],
                     "last_seen_at": open_row["last_seen_at"],
                 }
@@ -525,6 +530,7 @@ def build_v1_games(
             {
                 "id": gid,
                 "name": g["name"],
+                "icon": g.get("icon"),
                 "external_ids": ext_ids,
                 "playtime_seconds": g["playtime_seconds"],
                 "session_count": g["session_count"],
@@ -1036,6 +1042,27 @@ class DashboardHandler(BaseHTTPRequestHandler):
                             "already_cached": res.already_cached,
                             "failed": res.failed,
                             "sample_error": res.sample_error,
+                        },
+                    )
+                    return
+
+                if route == "/api/actions/sync-game-icons":
+                    offline_only = bool(body.get("offline", False))
+                    res = sync_game_icons(
+                        conn,
+                        cache_dir=self.server.db_path.parent / "cache" / "icons",
+                        download_remote=not offline_only,
+                    )
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "extracted_exe": res.extracted_exe,
+                            "from_steam_cache": res.from_steam_cache,
+                            "downloaded": res.downloaded,
+                            "from_trophy_fallback": res.from_trophy_fallback,
+                            "already_set": res.already_set,
+                            "failed": res.failed,
                         },
                     )
                     return

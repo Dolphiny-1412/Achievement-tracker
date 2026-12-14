@@ -34,6 +34,7 @@ from .discovery import (
     steam_library_paths,
     suggest_running_games,
 )
+from .game_icons import sync_game_icons
 from .icons import cache_icons_for_database
 from .paths import (
     app_root,
@@ -213,6 +214,10 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("sync-icons", help="download uncached achievement/trophy icons into local cache")
     p.add_argument("--game", help="only this game (name or alias)")
     p.add_argument("--limit", type=int, default=None, help="maximum achievement rows to process in this run")
+
+    p = sub.add_parser("sync-game-icons", help="extract/cache local icons for all registered games (.exe, Steam cache, PSN, trophy fallback)")
+    p.add_argument("--game", help="only this game (name or alias)")
+    p.add_argument("--offline", action="store_true", help="skip remote HTTPS downloads (use only local .exe, Steam cache, and cached trophy icons)")
 
     p = sub.add_parser("build-portable", help="build a self-contained portable Windows folder for a USB drive")
     p.add_argument("output_dir", type=Path, help="destination folder (e.g. dist\\AchievementTracker-Portable or E:\\AchievementTracker)")
@@ -1180,6 +1185,37 @@ def _cmd_sync_icons(args, db_path: Path, _factory) -> int:
     return 0
 
 
+def _cmd_sync_game_icons(args, db_path: Path, _factory) -> int:
+    conn = open_database(db_path)
+    try:
+        gid = None
+        if args.game:
+            game = find_game(conn, args.game)
+            if game is None:
+                raise RegistryError(f"no game named {args.game!r}")
+            gid = game.id
+        summary = sync_game_icons(
+            conn,
+            cache_dir=_icons_dir_for_db(db_path),
+            game_id=gid,
+            download_remote=not args.offline,
+        )
+    finally:
+        conn.close()
+    total_new = (
+        summary.extracted_exe
+        + summary.from_steam_cache
+        + summary.downloaded
+        + summary.from_trophy_fallback
+    )
+    print(
+        f"game icons synced ({total_new} new, {summary.already_set} already set, {summary.failed} without icon): "
+        f"exe={summary.extracted_exe}, steam_cache={summary.from_steam_cache}, "
+        f"downloaded={summary.downloaded}, trophy_fallback={summary.from_trophy_fallback}"
+    )
+    return 0
+
+
 def _cmd_build_portable(args, db_path: Path, _factory) -> int:
     if args.include_icons and not args.include_data:
         raise ValueError("--include-icons requires --include-data")
@@ -1318,6 +1354,7 @@ _COMMANDS = {
     "import-ra": _cmd_import_ra,
     "import-psn": _cmd_import_psn,
     "sync-icons": _cmd_sync_icons,
+    "sync-game-icons": _cmd_sync_game_icons,
     "build-portable": _cmd_build_portable,
     "connector": _cmd_connector,
     "serve": _cmd_serve,

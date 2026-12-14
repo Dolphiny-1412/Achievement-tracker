@@ -391,8 +391,16 @@ def _resolve_or_create_psn_game(
     conn: sqlite3.Connection, title: PsnTitle, *, clock: Clock
 ) -> tuple[int, bool]:
     """Return ``(game_id, created_new)``, linking existing PC games by name."""
+    def _save_icon_url(game_id: int) -> None:
+        if title.icon_url:
+            conn.execute(
+                "UPDATE games SET icon_url = coalesce(icon_url, ?) WHERE id = ?",
+                (title.icon_url, game_id),
+            )
+
     by_ext = find_game_by_external_id(conn, "psn", title.np_communication_id)
     if by_ext is not None:
+        _save_icon_url(by_ext.id)
         return by_ext.id, False
 
     by_name = find_game_loose(conn, title.name)
@@ -405,6 +413,7 @@ def _resolve_or_create_psn_game(
             extra={"psn_platform": title.platform, "np_service_name": title.np_service_name},
             clock=clock,
         )
+        _save_icon_url(by_name.id)
         return by_name.id, False
 
     gid = add_game(conn, title.name, clock=clock)
@@ -416,6 +425,7 @@ def _resolve_or_create_psn_game(
         extra={"psn_platform": title.platform, "np_service_name": title.np_service_name},
         clock=clock,
     )
+    _save_icon_url(gid)
     return gid, True
 
 

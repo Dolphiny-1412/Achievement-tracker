@@ -152,6 +152,19 @@ function renderStrip(sessions) {
   strip.replaceChildren(...nodes);
 }
 
+function makeGameIconNode(iconUrl, gameName) {
+  if (iconUrl) {
+    const img = document.createElement("img");
+    img.src = iconUrl;
+    img.alt = "";
+    img.loading = "lazy";
+    img.className = "game-icon";
+    return img;
+  }
+  const initial = (gameName || "?").trim().charAt(0).toUpperCase() || "?";
+  return el("span", initial, "game-icon-fallback");
+}
+
 function renderOverview() {
   const summary = state.summary;
   if (!summary) return;
@@ -202,7 +215,10 @@ function renderOverview() {
     playing.replaceChildren(
       ...summary.playing_now.map((p) => {
         const baseSec = (new Date(p.last_seen_at) - new Date(p.started_at)) / 1000;
-        return el("li", `${p.name} — ${fmtDuration(baseSec + extra)}`, "playing");
+        const li = el("li", null, "playing playing-row");
+        li.appendChild(makeGameIconNode(p.icon, p.name));
+        li.appendChild(el("span", `${p.name} — ${fmtDuration(baseSec + extra)}`));
+        return li;
       })
     );
   }
@@ -242,6 +258,7 @@ function renderOverview() {
     const pt = g.playtime_seconds + (activeGameIds.has(g.id) ? extra : 0);
 
     const nameCell = el("div", null, "game-cell");
+    nameCell.appendChild(makeGameIconNode(g.icon, g.name));
     const link = el("button", g.name, "game-link");
     link.type = "button";
     link.addEventListener("click", () => openGameAchievements(g.id));
@@ -782,6 +799,30 @@ function wireEvents() {
       info.textContent = msg;
       showToast(msg, true);
       await refresh({ forceAchievements: true });
+    } catch (err) {
+      info.textContent = err.message;
+      showToast(err.message, false);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  document.getElementById("btn-sync-game-icons").addEventListener("click", async (e) => {
+    const btn = e.currentTarget;
+    const info = document.getElementById("sync-info");
+    btn.disabled = true;
+    info.textContent = "Extracting & caching game icons...";
+    try {
+      const res = await postAction("/api/actions/sync-game-icons", { offline: false });
+      const totalNew =
+        (res.extracted_exe || 0) +
+        (res.from_steam_cache || 0) +
+        (res.downloaded || 0) +
+        (res.from_trophy_fallback || 0);
+      const msg = `Game icons synced: ${totalNew} new (${res.already_set} already set, ${res.failed} missing).`;
+      info.textContent = msg;
+      showToast(msg, true);
+      await refresh();
     } catch (err) {
       info.textContent = err.message;
       showToast(err.message, false);
