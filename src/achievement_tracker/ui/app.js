@@ -101,6 +101,7 @@ const state = {
   achHasMore: false,
   achLoading: false,
   lastUnlockCount: -1,
+  lastMasteredCount: -1,
   runningSuggestions: null,
   snapshotAtMs: 0,
   gameSearch: "",
@@ -119,6 +120,7 @@ const state = {
   popupQueue: [],
   popupActive: false,
   popupTimer: null,
+  platinumRaf: null,
   modalAch: null,
   modalHintsMaxTier: 0,
   modalHiddenRevealed: false,
@@ -168,25 +170,85 @@ function showToast(message, ok) {
   toast.className = `toast ${ok ? "ok" : "err"}`;
 }
 
-function playUnlockChime() {
+function playUnlockSound(grade) {
   try {
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
     if (!AudioCtx) return;
     const ctx = new AudioCtx();
     const now = ctx.currentTime;
-    const notes = [587.33, 880.0];
-    notes.forEach((freq, idx) => {
+    const g = String(grade || "").toLowerCase();
+
+    const tone = (freq, start, dur, vol, type = "triangle", attack = 0.015) => {
       const osc = ctx.createOscillator();
       const gain = ctx.createGain();
-      osc.type = "triangle";
-      osc.frequency.setValueAtTime(freq, now + idx * 0.11);
-      gain.gain.setValueAtTime(0.001, now + idx * 0.11);
-      gain.gain.exponentialRampToValueAtTime(0.08, now + idx * 0.11 + 0.02);
-      gain.gain.exponentialRampToValueAtTime(0.0001, now + idx * 0.11 + 0.32);
+      osc.type = type;
+      osc.frequency.setValueAtTime(freq, now + start);
+      gain.gain.setValueAtTime(0.0001, now + start);
+      gain.gain.exponentialRampToValueAtTime(vol, now + start + attack);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + start + dur);
       osc.connect(gain);
       gain.connect(ctx.destination);
-      osc.start(now + idx * 0.11);
-      osc.stop(now + idx * 0.11 + 0.34);
+      osc.start(now + start);
+      osc.stop(now + start + dur + 0.03);
+    };
+
+    if (g === "platinum") {
+      // Extravagant Platinum Grand Fanfare (~2.4s): ceremonial bass + shimmering arpeggio + royal Maj9 chord
+      tone(261.63, 0.0, 1.35, 0.09, "sine", 0.03);      // C4 warm foundation
+      tone(392.0, 0.04, 1.35, 0.07, "triangle", 0.03);  // G4 fifth
+      const cascade = [523.25, 659.25, 783.99, 987.77, 1046.5, 1318.51, 1567.98, 2093.0];
+      cascade.forEach((f, i) => {
+        tone(f, 0.06 + i * 0.075, 0.65, 0.075, "triangle", 0.012);
+        tone(f * 2, 0.06 + i * 0.075, 0.35, 0.022, "sine", 0.01);
+      });
+      // Triumphant final royal chord swell (C5 + G5 + D6 + E6 + B6 + C7)
+      const swellAt = 0.72;
+      [523.25, 783.99, 1174.66, 1318.51, 1975.53, 2093.0].forEach((f, idx) => {
+        tone(f, swellAt + idx * 0.02, 1.55, idx < 2 ? 0.07 : 0.048, idx % 2 === 0 ? "triangle" : "sine", 0.04);
+      });
+      // Crystal sparkle accents
+      [2637.02, 3135.96, 4186.01].forEach((f, i) => {
+        tone(f, 1.05 + i * 0.16, 0.45, 0.02, "sine", 0.008);
+      });
+      setTimeout(() => ctx.close().catch(() => {}), 2800);
+      return;
+    }
+
+    if (g === "gold") {
+      // Rich triumphant Gold fanfare (~1.0s): warm bass + 4-note brass/bell climb + shimmer
+      tone(392.0, 0.0, 0.65, 0.06, "sine", 0.02);
+      const goldNotes = [523.25, 659.25, 783.99, 1046.5];
+      goldNotes.forEach((f, i) => {
+        tone(f, i * 0.095, 0.55, 0.085, "triangle", 0.015);
+        tone(f * 2, i * 0.095, 0.3, 0.024, "sine", 0.01);
+      });
+      tone(1318.51, 0.32, 0.62, 0.055, "sine", 0.02);
+      setTimeout(() => ctx.close().catch(() => {}), 1300);
+      return;
+    }
+
+    if (g === "silver") {
+      // Bright crystalline Silver 3-note arpeggio (~0.65s)
+      const silverNotes = [880.0, 1108.73, 1318.51];
+      silverNotes.forEach((f, i) => {
+        tone(f, i * 0.09, 0.42, 0.072, "triangle", 0.012);
+        tone(f * 2, i * 0.09, 0.22, 0.018, "sine", 0.01);
+      });
+      setTimeout(() => ctx.close().catch(() => {}), 950);
+      return;
+    }
+
+    if (g === "bronze") {
+      // Warm earthy Bronze 2-note chime (~0.5s)
+      tone(523.25, 0.0, 0.34, 0.075, "triangle", 0.015);
+      tone(659.25, 0.11, 0.38, 0.07, "sine", 0.015);
+      setTimeout(() => ctx.close().catch(() => {}), 750);
+      return;
+    }
+
+    // Standard ungraded achievement chime (~0.4s)
+    [587.33, 880.0].forEach((f, i) => {
+      tone(f, i * 0.1, 0.3, 0.075, "triangle", 0.015);
     });
     setTimeout(() => ctx.close().catch(() => {}), 700);
   } catch {
@@ -194,28 +256,170 @@ function playUnlockChime() {
   }
 }
 
+function stopPlatinumParticles() {
+  if (state.platinumRaf) {
+    cancelAnimationFrame(state.platinumRaf);
+    state.platinumRaf = null;
+  }
+  const canvas = document.getElementById("platinum-canvas");
+  if (canvas) {
+    const ctx = canvas.getContext("2d");
+    if (ctx) ctx.clearRect(0, 0, canvas.width, canvas.height);
+  }
+}
+
+function startPlatinumParticles() {
+  stopPlatinumParticles();
+  const canvas = document.getElementById("platinum-canvas");
+  if (!canvas) return;
+  if (window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+  canvas.width = window.innerWidth;
+  canvas.height = window.innerHeight;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
+
+  const colors = ["#7ee7ff", "#e0f7ff", "#a78bfa", "#fde68a", "#ffffff", "#60a5fa"];
+  const cx = canvas.width / 2;
+  const cy = 115;
+  const particles = [];
+  for (let i = 0; i < 110; i++) {
+    const angle = Math.random() * Math.PI * 2;
+    const speed = 2.4 + Math.random() * 7.8;
+    particles.push({
+      x: cx + (Math.random() - 0.5) * 180,
+      y: cy + (Math.random() - 0.5) * 40,
+      vx: Math.cos(angle) * speed,
+      vy: Math.sin(angle) * speed - 2.2,
+      size: 3 + Math.random() * 5.5,
+      color: colors[i % colors.length],
+      rot: Math.random() * Math.PI * 2,
+      vrot: (Math.random() - 0.5) * 0.22,
+      life: 1.0,
+      decay: 0.006 + Math.random() * 0.007,
+      shape: i % 3 === 0 ? "star" : "rect",
+    });
+  }
+
+  const tick = () => {
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    let alive = 0;
+    for (const p of particles) {
+      if (p.life <= 0) continue;
+      alive++;
+      p.x += p.vx;
+      p.y += p.vy;
+      p.vy += 0.095;
+      p.vx *= 0.992;
+      p.rot += p.vrot;
+      p.life -= p.decay;
+      if (p.life <= 0) continue;
+      ctx.save();
+      ctx.globalAlpha = Math.max(0, Math.min(1, p.life));
+      ctx.translate(p.x, p.y);
+      ctx.rotate(p.rot);
+      ctx.fillStyle = p.color;
+      if (p.shape === "star") {
+        ctx.beginPath();
+        for (let k = 0; k < 5; k++) {
+          const a = (k * 2 * Math.PI) / 5 - Math.PI / 2;
+          const r1 = p.size;
+          const r2 = p.size * 0.45;
+          ctx.lineTo(Math.cos(a) * r1, Math.sin(a) * r1);
+          ctx.lineTo(Math.cos(a + Math.PI / 5) * r2, Math.sin(a + Math.PI / 5) * r2);
+        }
+        ctx.closePath();
+        ctx.fill();
+      } else {
+        ctx.fillRect(-p.size / 2, -p.size / 3, p.size, p.size * 0.65);
+      }
+      ctx.restore();
+    }
+    if (alive > 0) {
+      state.platinumRaf = requestAnimationFrame(tick);
+    } else {
+      state.platinumRaf = null;
+    }
+  };
+  state.platinumRaf = requestAnimationFrame(tick);
+}
+
 function dismissUnlockPopup() {
   const box = document.getElementById("unlock-popup");
-  if (!box) return;
+  const platStage = document.getElementById("platinum-stage");
   if (state.popupTimer) {
     clearTimeout(state.popupTimer);
     state.popupTimer = null;
   }
-  box.classList.add("hidden");
+  if (box) box.classList.add("hidden");
+  if (platStage) platStage.classList.add("hidden");
+  stopPlatinumParticles();
   state.popupActive = false;
   if (state.popupQueue.length > 0) {
     setTimeout(drainUnlockPopupQueue, 260);
   }
 }
 
+function showPlatinumCelebration(evt) {
+  const stage = document.getElementById("platinum-stage");
+  const banner = document.getElementById("platinum-banner");
+  if (!stage || !banner) return;
+  state.popupActive = true;
+
+  banner.replaceChildren();
+  const crest = el("div", null, "platinum-crest");
+  crest.appendChild(makeAchIconNode(evt.icon, evt.source || "platform_import", true, false));
+  banner.appendChild(crest);
+
+  const body = el("div", null, "platinum-body");
+  body.appendChild(el("div", "★ PLATINUM TROPHY UNLOCKED · 100% MASTERY ★", "platinum-eyebrow"));
+  body.appendChild(el("div", evt.title || "Platinum Trophy", "platinum-title"));
+  body.appendChild(
+    el(
+      "div",
+      evt.description || "You conquered every challenge. Truly legendary completion!",
+      "platinum-praise"
+    )
+  );
+  const meta = el("div", null, "unlock-popup-meta");
+  meta.appendChild(el("span", evt.game_name || "Mastered Game", "badge"));
+  meta.appendChild(el("span", "PLATINUM", "badge grade-platinum"));
+  const evtPlats =
+    Array.isArray(evt.platforms) && evt.platforms.length > 0
+      ? evt.platforms
+      : evt.platform
+        ? [evt.platform]
+        : [];
+  appendPlatformTags(meta, evtPlats, evt.platform ? [evt.platform] : evtPlats);
+  if (typeof evt.xp === "number" && evt.xp > 0) {
+    meta.appendChild(el("span", `+${evt.xp} XP`, "badge xp-pill"));
+  }
+  body.appendChild(meta);
+  banner.appendChild(body);
+
+  const closeBtn = el("button", "×", "unlock-popup-close");
+  closeBtn.type = "button";
+  closeBtn.setAttribute("aria-label", "Dismiss Platinum celebration");
+  closeBtn.addEventListener("click", dismissUnlockPopup);
+  banner.appendChild(closeBtn);
+
+  stage.classList.remove("hidden");
+  startPlatinumParticles();
+  playUnlockSound("platinum");
+  state.popupTimer = setTimeout(dismissUnlockPopup, 8500);
+}
+
 function drainUnlockPopupQueue() {
   if (state.popupActive || state.popupQueue.length === 0) return;
   const evt = state.popupQueue.shift();
+  const grade = evt.grade ? String(evt.grade).toLowerCase() : "";
+  if (grade === "platinum") {
+    showPlatinumCelebration(evt);
+    return;
+  }
   const box = document.getElementById("unlock-popup");
   if (!box) return;
   state.popupActive = true;
 
-  const grade = evt.grade ? String(evt.grade).toLowerCase() : "";
   box.className = `unlock-popup${grade ? ` grade-${grade}` : ""}`;
   box.replaceChildren();
   box.appendChild(makeAchIconNode(evt.icon, evt.source, true, false));
@@ -256,7 +460,7 @@ function drainUnlockPopupQueue() {
   closeBtn.addEventListener("click", dismissUnlockPopup);
   box.appendChild(closeBtn);
 
-  playUnlockChime();
+  playUnlockSound(grade);
   state.popupTimer = setTimeout(dismissUnlockPopup, POPUP_DURATION_MS);
 }
 
@@ -1702,6 +1906,20 @@ async function refresh({ forceAchievements = false } = {}) {
         : `${diff} new achievement(s) unlocked!`;
       showToast(msg, true);
     }
+    const prevMastered = state.lastMasteredCount;
+    const curMastered = (summary.profile_score && summary.profile_score.completed_games) || 0;
+    if (prevMastered >= 0 && curMastered > prevMastered) {
+      enqueueUnlockPopup({
+        title: "100% Game Mastery Achieved!",
+        game_name: "Completionist Milestone",
+        description: "Every achievement conquered — +250 XP Mastery Bonus awarded!",
+        source: "platform_import",
+        grade: "platinum",
+        xp: 250,
+        icon: null,
+      });
+    }
+    state.lastMasteredCount = curMastered;
     state.lastUnlockCount = curUnlocks;
     state.summary = summary;
     state.sessions = sessions;
@@ -2322,14 +2540,55 @@ function wireEvents() {
     }
   });
 
-  document.getElementById("btn-test-popup").addEventListener("click", () => {
+  document.getElementById("btn-test-bronze").addEventListener("click", () => {
+    enqueueUnlockPopup({
+      title: "First Steps in the Frontier",
+      game_name: "Starfall Outpost",
+      description: "Bronze trophy unlocked — warm bell chime.",
+      source: "platform_import",
+      platforms: ["steam", "psn"],
+      platform: "psn",
+      grade: "bronze",
+      xp: 15,
+      icon: null,
+    });
+  });
+  document.getElementById("btn-test-silver").addEventListener("click", () => {
+    enqueueUnlockPopup({
+      title: "Relic Cartographer",
+      game_name: "Starfall Outpost",
+      description: "Silver trophy unlocked — crisp 3-note arpeggio.",
+      source: "platform_import",
+      platforms: ["steam", "psn"],
+      platform: "psn",
+      grade: "silver",
+      xp: 60,
+      icon: null,
+    });
+  });
+  document.getElementById("btn-test-gold").addEventListener("click", () => {
     enqueueUnlockPopup({
       title: "Orbital Relay Restored",
-      game_name: "Achievement Tracker Preview",
-      description: "Live in-browser unlock popups are active.",
-      source: "game_connector",
+      game_name: "Starfall Outpost",
+      description: "Gold trophy unlocked — triumphant 4-note fanfare with metallic sheen.",
+      source: "platform_import",
+      platforms: ["steam", "psn"],
+      platform: "psn",
       grade: "gold",
-      xp: 180,
+      xp: 270,
+      icon: null,
+    });
+  });
+  document.getElementById("btn-test-platinum").addEventListener("click", () => {
+    enqueueUnlockPopup({
+      title: "Master of the Starfall",
+      game_name: "Starfall Outpost",
+      description: "Every single achievement conquered — 100% Game Mastery achieved!",
+      source: "platform_import",
+      platforms: ["steam", "psn"],
+      platform: "psn",
+      grade: "platinum",
+      xp: 900,
       icon: null,
     });
   });
@@ -2339,8 +2598,9 @@ function wireEvents() {
     if (e.target === e.currentTarget) closeAchievementModal();
   });
   document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && state.modalAch) {
-      closeAchievementModal();
+    if (e.key === "Escape") {
+      if (state.modalAch) closeAchievementModal();
+      else if (state.popupActive) dismissUnlockPopup();
     }
   });
   document.getElementById("btn-reveal-hidden").addEventListener("click", () => {

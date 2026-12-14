@@ -516,7 +516,13 @@
             <div class="stack">
               <button type="button" id="btn-backup" class="btn primary">Create Live Backup</button>
               <button type="button" id="btn-classify-apps" class="btn">Auto-Classify Apps &amp; Launchers</button>
-              <button type="button" id="btn-test-popup" class="btn">Preview Unlock Popup</button>
+              <div class="preview-tier-row">
+                <span class="small muted">Preview trophy fanfare:</span>
+                <button type="button" id="btn-test-bronze" class="btn btn-tiny">Bronze</button>
+                <button type="button" id="btn-test-silver" class="btn btn-tiny">Silver</button>
+                <button type="button" id="btn-test-gold" class="btn btn-tiny">Gold</button>
+                <button type="button" id="btn-test-platinum" class="btn btn-tiny primary">Platinum ★</button>
+              </div>
               <p id="backup-info" class="muted small"></p>
             </div>
           </section>
@@ -580,6 +586,10 @@
 
       <div id="ach-modal-actions" class="ach-modal-footer"></div>
     </div>
+  </div>
+  <div id="platinum-stage" class="platinum-stage hidden" role="status" aria-live="assertive" aria-atomic="true">
+    <canvas id="platinum-canvas" class="platinum-canvas" aria-hidden="true"></canvas>
+    <div id="platinum-banner" class="platinum-banner"></div>
   </div>
   <aside id="unlock-popup" class="unlock-popup hidden" role="status" aria-live="polite" aria-atomic="true"></aside>
 </body>
