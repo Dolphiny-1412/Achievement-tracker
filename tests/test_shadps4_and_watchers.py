@@ -426,3 +426,235 @@ def test_run_monitor_triggers_live_watcher_in_loop(tmp_path: Path, capsys) -> No
     )
     out = capsys.readouterr().out
     assert "live unlock [file_watcher] Hollow Garden: 1 new achievement(s)" in out
+
+
+def _build_tropusr_dat(entries: list[tuple[int, int, int]]) -> bytes:
+    """Build a spec-accurate big-endian RPCS3/PS3 TROPUSR.DAT with Table Type 6 entries."""
+    # File header: 0x30 bytes (magic=0x818F54AD, unk1=0x10000, tables_count=1, unk2=0, pad=32B)
+    header = struct.pack(">IIII", 0x818F54AD, 0x00010000, 1, 0) + (b"\x00" * 32)
+    entry_size = 0x70
+    table_offset = 0x30 + 0x20
+    # Table header: 0x20 bytes (type=6, entry_size=0x70, seq=1, count, offset, reserved)
+    table_hdr = struct.pack(">IIIIQQ", 6, entry_size, 1, len(entries), table_offset, 0)
+    body = bytearray()
+    for seq, (tid, state, unix_ts) in enumerate(entries):
+        ps3_usec = (unix_ts + 62135596800) * 1_000_000 if unix_ts > 0 else 0
+        e_hdr = struct.pack(">IIII", 6, entry_size - 0x10, seq, 0)
+        e_data = struct.pack(">IIIIQQ", tid, state, 0, 0, ps3_usec, ps3_usec)
+        pad = b"\x00" * (entry_size - len(e_hdr) - len(e_data))
+        body.extend(e_hdr + e_data + pad)
+    return header + table_hdr + bytes(body)
+
+
+def _write_rpcs3_demons_souls(base: Path, *, phalanx_unlocked: bool) -> Path:
+    tdir = base / "dev_hdd0" / "home" / "00000001" / "trophy" / "NPWR00523_00"
+    tdir.mkdir(parents=True, exist_ok=True)
+    (tdir / "TROP000.PNG").write_bytes(_TINY_PNG)
+    (tdir / "TROP001.PNG").write_bytes(_TINY_PNG)
+    (tdir / "ICON0.PNG").write_bytes(_TINY_PNG)
+    (tdir / "TROPCONF.SFM").write_text(
+        """<?xml version="1.0" encoding="utf-8"?>
+<trophyconf version="1.1">
+  <npcommid>NPWR00523_00</npcommid>
+  <title-name>Demon's Souls</title-name>
+  <trophy id="000" hidden="no" ttype="P" pid="0">
+    <name>Toughest Soul Trophy</name>
+    <detail>All Trophies Obtained</detail>
+  </trophy>
+  <trophy id="001" hidden="yes" ttype="B" pid="0">
+    <name>Phalanx's Trophy</name>
+    <detail>Slayer of Demon Phalanx</detail>
+  </trophy>
+</trophyconf>
+""",
+        encoding="utf-8",
+    )
+    dat = _build_tropusr_dat(
+        [
+            (0, 0, 0),
+            (1, 1 if phalanx_unlocked else 0, 1734150000 if phalanx_unlocked else 0),
+        ]
+    )
+    (tdir / "TROPUSR.DAT").write_bytes(dat)
+    return tdir
+
+
+def test_rpcs3_parse_sync_live_watch_cli_and_api(tmp_path: Path, capsys) -> None:
+    from achievement_tracker.rpcs3 import RPCS3Error, parse_rpcs3_trophy_dir, parse_tropusr_dat
+
+    rpcs3_root = tmp_path / "rpcs3"
+    tdir = _write_rpcs3_demons_souls(rpcs3_root, phalanx_unlocked=False)
+
+    parsed = parse_rpcs3_trophy_dir(tdir)
+    assert parsed.title == "Demon's Souls"
+    assert parsed.np_comm_id == "NPWR00523_00"
+    assert len(parsed.achievements) == 2
+    assert parsed.achievements[0].grade == "platinum"
+    assert parsed.achievements[1].is_hidden is True
+    assert parsed.achievements[1].achieved is False
+
+    # Bad magic rejected cleanly
+    bad_dat = tmp_path / "BAD.DAT"
+    bad_dat.write_bytes(b"\x00" * 64)
+    with pytest.raises(RPCS3Error, match="magic"):
+        parse_tropusr_dat(bad_dat)
+
+    # CLI import-rpcs3 --watch
+    db_path = tmp_path / "tracker.db"
+    rc = cli.main(["--db", str(db_path), "import-rpcs3", "--dir", str(rpcs3_root), "--watch"])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "Demon's Souls" in out and "2 trophies" in out and "0 newly unlocked" in out
+
+    # LiveWatcherManager catches live TROPUSR.DAT unlock
+    conn = open_database(db_path)
+    try:
+        cfg = load_watcher_config(tmp_path)
+        assert len(cfg.rpcs3_dirs) == 1
+        mgr = LiveWatcherManager(
+            config=cfg,
+            include_default_shadps4=False,
+            cache_root=tmp_path / "cache" / "icons",
+        )
+        assert mgr.poll(conn) == []
+        time.sleep(0.02)
+        _write_rpcs3_demons_souls(rpcs3_root, phalanx_unlocked=True)
+        # Bump size slightly by appending 4 trailing bytes (or mtime changed after sleep)
+        hits = mgr.poll(conn)
+        assert len(hits) == 1
+        assert hits[0].source == "rpcs3"
+        assert hits[0].game_name == "Demon's Souls"
+        assert hits[0].newly_unlocked == 1
+        unlocks = list_unlocks(conn, game_id=hits[0].game_id)
+        assert len(unlocks) == 1
+        assert unlocks[0].title == "Phalanx's Trophy"
+        assert unlocks[0].source == "emulator"
+        assert unlocks[0].unlocked_at.startswith("2024-12-14T")
+    finally:
+        conn.close()
+
+
+def test_generic_json_map_and_ini_map_watchers_with_catalog_enrichment(tmp_path: Path, capsys) -> None:
+    from achievement_tracker.plugins import ImportedAchievement
+    from achievement_tracker.unlocks import record_imported_achievements
+
+    db_path = tmp_path / "tracker.db"
+    conn = open_database(db_path)
+    try:
+        gid = add_game(conn, "Starfall Outpost")
+        # Seed a locked catalog entry (simulating e.g. imported schema definitions)
+        record_imported_achievements(
+            conn,
+            game_id=gid,
+            items=[
+                ImportedAchievement(
+                    key="ACH_ORBITAL_RELAY",
+                    title="Orbital Relay Restored",
+                    description="Reconnect Sector 7 communications.",
+                    achieved=False,
+                    platform="steam",
+                    grade="gold",
+                    is_hidden=False,
+                ),
+                ImportedAchievement(
+                    key="ACH_SECRET_VAULT",
+                    title="Secret Vault",
+                    description="Open the hidden archive.",
+                    achieved=False,
+                    platform="steam",
+                    grade="silver",
+                    is_hidden=True,
+                ),
+            ],
+            source="platform_import",
+            origin="platform_import",
+            verification_level="platform_verified",
+            adapter_id="steam",
+        )
+    finally:
+        conn.close()
+
+    # 1. User-pointed json_map file containing machine keys + earned state + timestamps
+    json_state = tmp_path / "local_achievements.json"
+    json_state.write_text(
+        json.dumps(
+            {
+                "ACH_ORBITAL_RELAY": {"earned": True, "earned_time": 1734160000},
+                "ACH_SECRET_VAULT": {"earned": False, "earned_time": 0},
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert (
+        cli.main(
+            [
+                "--db",
+                str(db_path),
+                "watch-file",
+                "add",
+                "--id",
+                "sf_json",
+                "--game",
+                "Starfall Outpost",
+                "--path",
+                str(json_state),
+                "--format",
+                "json_map",
+                "--sync",
+            ]
+        )
+        == 0
+    )
+    out = capsys.readouterr().out
+    assert "1 newly unlocked" in out
+
+    # 2. User-pointed ini_map file unlocking the second achievement
+    ini_state = tmp_path / "local_achievements.ini"
+    ini_state.write_text(
+        "[Header]\nCount = 2\n\n[ACH_SECRET_VAULT]\nAchieved = 1\nUnlockTime = 1734165000\n",
+        encoding="utf-8",
+    )
+    assert (
+        cli.main(
+            [
+                "--db",
+                str(db_path),
+                "watch-file",
+                "add",
+                "--id",
+                "sf_ini",
+                "--game",
+                "Starfall Outpost",
+                "--path",
+                str(ini_state),
+                "--format",
+                "ini_map",
+                "--sync",
+            ]
+        )
+        == 0
+    )
+    out2 = capsys.readouterr().out
+    assert "1 newly unlocked" in out2
+
+    # Verify catalog enrichment preserved pretty titles/descriptions/grades under honest game_connector source
+    conn = open_database(db_path)
+    try:
+        unlocks = list_unlocks(conn)
+        by_key = {u.key: u for u in unlocks}
+        assert by_key["ACH_ORBITAL_RELAY"].title == "Orbital Relay Restored"
+        assert by_key["ACH_ORBITAL_RELAY"].grade == "gold"
+        assert by_key["ACH_ORBITAL_RELAY"].source == "game_connector"
+        assert by_key["ACH_ORBITAL_RELAY"].verification_level == "connector_reported"
+        assert by_key["ACH_SECRET_VAULT"].title == "Secret Vault"
+        assert by_key["ACH_SECRET_VAULT"].grade == "silver"
+    finally:
+        conn.close()
+
+    # Verify list & remove commands
+    assert cli.main(["--db", str(db_path), "watch-file", "list"]) == 0
+    list_out = capsys.readouterr().out
+    assert "sf_json" in list_out and "sf_ini" in list_out
+    assert cli.main(["--db", str(db_path), "watch-file", "remove", "--id", "sf_ini"]) == 0
+    assert len(load_watcher_config(tmp_path).file_watchers) == 1
+

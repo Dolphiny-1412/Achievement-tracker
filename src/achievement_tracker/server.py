@@ -72,6 +72,7 @@ from .registry import (
     set_external_id,
 )
 from .rules import compute_rule_progress, load_default_rules
+from .rpcs3 import RPCS3Error, discover_rpcs3_trophy_dirs, sync_rpcs3_trophy_dir
 from .shadps4 import (
     ShadPS4Error,
     default_shadps4_roots,
@@ -122,6 +123,7 @@ ACTION_ROUTES = frozenset(
         "/api/actions/scan-library",
         "/api/actions/import-steam-local",
         "/api/actions/import-shadps4",
+        "/api/actions/import-rpcs3",
         "/api/actions/sync-icons",
         "/api/actions/sync-game-icons",
         "/api/actions/toggle-plugin",
@@ -1314,6 +1316,37 @@ class DashboardHandler(BaseHTTPRequestHandler):
                         },
                     )
                     return
+                if route == "/api/actions/import-rpcs3":
+                    raw_dir = _body_str(body, "directory")
+                    tdirs = discover_rpcs3_trophy_dirs([Path(raw_dir)])
+                    results = []
+                    for tdir in tdirs:
+                        res = sync_rpcs3_trophy_dir(
+                            conn,
+                            tdir,
+                            cache_root=self.server.db_path.parent / "cache" / "icons",
+                            clock=self.server.clock,
+                        )
+                        results.append(
+                            {
+                                "game_id": res.game_id,
+                                "game_name": res.game_name,
+                                "np_comm_id": res.np_comm_id,
+                                "definitions_seen": res.summary.definitions_seen,
+                                "newly_unlocked": res.summary.newly_unlocked,
+                                "icons_cached": res.icons_cached,
+                            }
+                        )
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "catalogs_found": len(tdirs),
+                            "games": results,
+                            "total_newly_unlocked": sum(r["newly_unlocked"] for r in results),
+                        },
+                    )
+                    return
                 if route == "/api/actions/set-hint":
                     aid = _body_int(body, "achievement_id")
                     tier = body.get("tier")
@@ -1372,7 +1405,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 conn.close()
         except UnknownAchievementError as exc:
             self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
-        except (RegistryError, UnknownGameError, LocalSteamError, ShadPS4Error, HintError, ValueError) as exc:
+        except (RegistryError, UnknownGameError, LocalSteamError, ShadPS4Error, RPCS3Error, HintError, ValueError) as exc:
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
         except BackupError as exc:
             self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})

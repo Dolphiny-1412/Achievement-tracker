@@ -18,11 +18,13 @@ import json
 import re
 import sqlite3
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
 from .plugins import ImportedAchievement
 from .registry import find_game, list_external_ids, list_games
+from .rpcs3 import RPCS3Error, discover_rpcs3_trophy_dirs, sync_rpcs3_trophy_dir
 from .shadps4 import (
     ShadPS4Error,
     default_shadps4_roots,
@@ -35,16 +37,19 @@ from .steam_local import (
     _find_stats_dir,
     read_local_steam_achievements,
 )
-from .timeutil import Clock, utc_now
-from .unlocks import record_imported_achievements
+from .timeutil import Clock, from_iso, utc_now
+from .unlocks import ImportRecordSummary, record_imported_achievements
 
 WATCHER_SCHEMA_VERSION = 1
 MAX_WATCH_FILE_BYTES = 2 * 1024 * 1024
 MAX_REGEX_LENGTH = 200
-VALID_FORMATS = frozenset({"json", "ini", "text_log"})
+VALID_FORMATS = frozenset({"json", "ini", "text_log", "json_map", "ini_map"})
+BULK_MAP_FORMATS = frozenset({"json_map", "ini_map"})
 VALID_OPS = frozenset({"truthy", "equals", "gte", "contains", "regex"})
 VALID_GRADES = frozenset({"bronze", "silver", "gold", "platinum"})
 _ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
+_EARNED_KEYS = ("earned", "achieved", "unlocked", "completed")
+_TIME_KEYS = ("earned_time", "unlock_time", "unlocktime", "unlocked_at", "timestamp")
 
 
 class WatcherConfigError(ValueError):
@@ -71,19 +76,20 @@ class FileWatchSpec:
     id: str
     game: str
     file_path: Path
-    format: str  # json | ini | text_log
-    rules: tuple[FileWatchRule, ...]
+    format: str  # json | ini | text_log | json_map | ini_map
+    rules: tuple[FileWatchRule, ...] = ()
 
 
 @dataclass(frozen=True)
 class WatcherConfig:
     shadps4_dirs: tuple[Path, ...] = ()
+    rpcs3_dirs: tuple[Path, ...] = ()
     file_watchers: tuple[FileWatchSpec, ...] = ()
 
 
 @dataclass(frozen=True)
 class LiveWatchHit:
-    source: str  # "steam_local" | "shadps4" | "file_watcher"
+    source: str  # "steam_local" | "shadps4" | "rpcs3" | "file_watcher"
     game_id: int
     game_name: str
     newly_unlocked: int
@@ -178,6 +184,11 @@ def parse_watcher_config(data: Any) -> WatcherConfig:
         raise WatcherConfigError("shadps4_dirs must be a list of directory paths")
     shad_dirs = tuple(Path(x.strip()) for x in raw_shad)
 
+    raw_rpcs3 = data.get("rpcs3_dirs", [])
+    if not isinstance(raw_rpcs3, list) or not all(isinstance(x, str) and x.strip() for x in raw_rpcs3):
+        raise WatcherConfigError("rpcs3_dirs must be a list of directory paths")
+    rpcs3_dirs = tuple(Path(x.strip()) for x in raw_rpcs3)
+
     raw_fw = data.get("file_watchers", [])
     if not isinstance(raw_fw, list):
         raise WatcherConfigError("file_watchers must be a list")
@@ -203,9 +214,14 @@ def parse_watcher_config(data: Any) -> WatcherConfig:
         if fmt not in VALID_FORMATS:
             raise WatcherConfigError(f"file_watcher {wid!r} has unsupported format {fmt!r}")
         raw_rules = item.get("rules")
-        if not isinstance(raw_rules, list) or not raw_rules:
-            raise WatcherConfigError(f"file_watcher {wid!r} must have at least one rule")
-        rules = tuple(_parse_watch_rule(r, fmt) for r in raw_rules)
+        if fmt in BULK_MAP_FORMATS:
+            if raw_rules is not None and not isinstance(raw_rules, list):
+                raise WatcherConfigError(f"file_watcher {wid!r} rules must be a list if provided")
+            rules: tuple[FileWatchRule, ...] = ()
+        else:
+            if not isinstance(raw_rules, list) or not raw_rules:
+                raise WatcherConfigError(f"file_watcher {wid!r} must have at least one rule")
+            rules = tuple(_parse_watch_rule(r, fmt) for r in raw_rules)
         specs.append(
             FileWatchSpec(
                 id=wid,
@@ -216,7 +232,7 @@ def parse_watcher_config(data: Any) -> WatcherConfig:
             )
         )
 
-    return WatcherConfig(shadps4_dirs=shad_dirs, file_watchers=tuple(specs))
+    return WatcherConfig(shadps4_dirs=shad_dirs, rpcs3_dirs=rpcs3_dirs, file_watchers=tuple(specs))
 
 
 def watchers_config_path(data_dir: Path) -> Path:
@@ -240,6 +256,7 @@ def save_watcher_config(data_dir: Path, config: WatcherConfig) -> Path:
     payload = {
         "schema_version": WATCHER_SCHEMA_VERSION,
         "shadps4_dirs": [str(p) for p in config.shadps4_dirs],
+        "rpcs3_dirs": [str(p) for p in config.rpcs3_dirs],
         "file_watchers": [
             {
                 "id": spec.id,
@@ -318,11 +335,240 @@ def _eval_value_op(found: bool, actual: Any, rule: FileWatchRule) -> bool:
     return False
 
 
+def _parse_bool_flag(raw: Any) -> bool:
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, (int, float)):
+        return raw != 0
+    if isinstance(raw, str):
+        return raw.strip().lower() in ("1", "true", "yes", "on")
+    return False
+
+
+def _parse_flexible_timestamp(raw: Any) -> datetime | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        val = int(raw)
+        if val <= 0:
+            return None
+        if val > 10_000_000_000:
+            val //= 1000
+        try:
+            return datetime.fromtimestamp(val, tz=timezone.utc)
+        except (OSError, OverflowError, ValueError):
+            return None
+    if isinstance(raw, str):
+        s = raw.strip()
+        if not s:
+            return None
+        if s.isdigit():
+            return _parse_flexible_timestamp(int(s))
+        try:
+            return from_iso(s)
+        except ValueError:
+            return None
+    return None
+
+
+def _eval_json_map(spec: FileWatchSpec, text: str) -> list[ImportedAchievement]:
+    """Parse a generic JSON key->state mapping or list of achievement state objects."""
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        return []
+    items: list[ImportedAchievement] = []
+
+    def _add_entry(key: str, val: Any) -> None:
+        clean_key = key.strip()
+        if not clean_key:
+            return
+        title = clean_key
+        desc: str | None = None
+        achieved = False
+        unlocked_at: datetime | None = None
+        grade: str | None = None
+        is_hidden = False
+
+        if isinstance(val, Mapping):
+            lower_map = {str(k).lower(): v for k, v in val.items()}
+            for ek in _EARNED_KEYS:
+                if ek in lower_map:
+                    achieved = _parse_bool_flag(lower_map[ek])
+                    break
+            for tk in _TIME_KEYS:
+                if tk in lower_map:
+                    unlocked_at = _parse_flexible_timestamp(lower_map[tk])
+                    if unlocked_at is not None:
+                        break
+            raw_title = lower_map.get("title") or lower_map.get("display_name") or lower_map.get("displayname")
+            if isinstance(raw_title, str) and raw_title.strip():
+                title = raw_title.strip()
+            raw_desc = lower_map.get("description") or lower_map.get("desc")
+            if isinstance(raw_desc, str) and raw_desc.strip():
+                desc = raw_desc.strip()
+            raw_grade = lower_map.get("grade")
+            if isinstance(raw_grade, str) and raw_grade.strip().lower() in VALID_GRADES:
+                grade = raw_grade.strip().lower()
+            is_hidden = _parse_bool_flag(lower_map.get("hidden") or lower_map.get("is_hidden"))
+        else:
+            achieved = _parse_bool_flag(val)
+
+        items.append(
+            ImportedAchievement(
+                key=clean_key,
+                title=title,
+                description=desc,
+                achieved=achieved,
+                unlocked_at=unlocked_at if achieved else None,
+                payload={"watcher_id": spec.id, "format": "json_map"},
+                platform="local",
+                grade=grade,
+                is_hidden=is_hidden,
+            )
+        )
+
+    if isinstance(parsed, Mapping):
+        for k, v in parsed.items():
+            _add_entry(str(k), v)
+    elif isinstance(parsed, list):
+        for entry in parsed:
+            if not isinstance(entry, Mapping):
+                continue
+            k = entry.get("key") or entry.get("name") or entry.get("id") or entry.get("apiname")
+            if isinstance(k, str) and k.strip():
+                _add_entry(k, entry)
+    return items
+
+
+def _eval_ini_map(spec: FileWatchSpec, text: str) -> list[ImportedAchievement]:
+    """Parse a generic INI file where each ``[ACHIEVEMENT_KEY]`` section stores unlock flags."""
+    parser = configparser.ConfigParser(interpolation=None)
+    try:
+        parser.read_string(text)
+    except configparser.Error:
+        return []
+    items: list[ImportedAchievement] = []
+    for section in parser.sections():
+        sec_map = {k.lower(): v for k, v in parser.items(section)}
+        earned_val = None
+        for ek in _EARNED_KEYS:
+            if ek in sec_map:
+                earned_val = sec_map[ek]
+                break
+        if earned_val is None:
+            # Skip non-achievement metadata sections (e.g. header/count sections).
+            continue
+        achieved = _parse_bool_flag(earned_val)
+        unlocked_at: datetime | None = None
+        for tk in _TIME_KEYS:
+            if tk in sec_map:
+                unlocked_at = _parse_flexible_timestamp(sec_map[tk])
+                if unlocked_at is not None:
+                    break
+        title = (sec_map.get("title") or sec_map.get("displayname") or section).strip() or section
+        desc = (sec_map.get("description") or sec_map.get("desc") or "").strip() or None
+        items.append(
+            ImportedAchievement(
+                key=section.strip(),
+                title=title,
+                description=desc,
+                achieved=achieved,
+                unlocked_at=unlocked_at if achieved else None,
+                payload={"watcher_id": spec.id, "format": "ini_map"},
+                platform="local",
+            )
+        )
+    return items
+
+
+def _enrich_from_existing_catalog(
+    conn: sqlite3.Connection, game_id: int, items: Sequence[ImportedAchievement]
+) -> list[ImportedAchievement]:
+    """Attach known titles/descriptions/grades/icons from any existing catalog for this game."""
+    if not items:
+        return []
+    by_key: dict[str, sqlite3.Row] = {}
+    for row in conn.execute(
+        """
+        SELECT key, title, description, grade, icon_url, icon_locked_url, is_hidden
+        FROM achievements
+        WHERE game_id = ?
+        ORDER BY CASE source WHEN 'platform_import' THEN 0 WHEN 'emulator' THEN 1 ELSE 2 END, id
+        """,
+        (game_id,),
+    ):
+        k = str(row["key"]).casefold()
+        if k not in by_key:
+            by_key[k] = row
+
+    enriched: list[ImportedAchievement] = []
+    for item in items:
+        ref = by_key.get(item.key.casefold())
+        if ref is None:
+            enriched.append(item)
+            continue
+        enriched.append(
+            ImportedAchievement(
+                key=item.key,
+                title=ref["title"] if item.title == item.key and ref["title"] else item.title,
+                description=item.description or ref["description"],
+                achieved=item.achieved,
+                unlocked_at=item.unlocked_at,
+                payload=item.payload,
+                platform=item.platform,
+                grade=item.grade or ref["grade"],
+                icon_url=item.icon_url or ref["icon_url"],
+                icon_locked_url=item.icon_locked_url or ref["icon_locked_url"],
+                is_hidden=bool(item.is_hidden or ref["is_hidden"]),
+            )
+        )
+    return enriched
+
+
+def sync_file_watch_spec(
+    conn: sqlite3.Connection,
+    spec: FileWatchSpec,
+    *,
+    clock: Clock = utc_now,
+) -> tuple[int, str, ImportRecordSummary] | None:
+    """Read, evaluate, catalog-enrich, and record one declarative file watcher."""
+    game = find_game(conn, spec.game)
+    if game is None:
+        return None
+    try:
+        if spec.file_path.stat().st_size > MAX_WATCH_FILE_BYTES:
+            return None
+        content = spec.file_path.read_bytes()
+    except OSError:
+        return None
+    items = evaluate_file_watch_spec(spec, content)
+    if not items:
+        return None
+    if spec.format in BULK_MAP_FORMATS:
+        items = _enrich_from_existing_catalog(conn, game.id, items)
+    summary = record_imported_achievements(
+        conn,
+        game_id=game.id,
+        items=items,
+        source="game_connector",
+        origin="connector",
+        verification_level="connector_reported",
+        adapter_id=f"watcher_{spec.id}",
+        clock=clock,
+    )
+    return game.id, game.name, summary
+
+
 def evaluate_file_watch_spec(spec: FileWatchSpec, content: bytes) -> list[ImportedAchievement]:
     """Pure declarative evaluation of a watched file's raw bytes against ``spec``."""
     if len(content) > MAX_WATCH_FILE_BYTES:
         return []
     text = content.decode("utf-8", errors="replace")
+    if spec.format == "json_map":
+        return _eval_json_map(spec, text)
+    if spec.format == "ini_map":
+        return _eval_ini_map(spec, text)
     items: list[ImportedAchievement] = []
 
     if spec.format == "json":
@@ -477,6 +723,7 @@ class LiveWatcherManager:
         hits: list[LiveWatchHit] = []
         hits.extend(self._poll_active_steam(conn, active_game_ids, clock=clock))
         hits.extend(self._poll_shadps4(conn, clock=clock))
+        hits.extend(self._poll_rpcs3(conn, clock=clock))
         hits.extend(self._poll_file_watchers(conn, clock=clock))
         return hits
 
@@ -570,6 +817,42 @@ class LiveWatcherManager:
                 )
         return hits
 
+    def _poll_rpcs3(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        clock: Clock,
+    ) -> list[LiveWatchHit]:
+        if not self._config.rpcs3_dirs:
+            return []
+        hits: list[LiveWatchHit] = []
+        for tdir in discover_rpcs3_trophy_dirs(self._config.rpcs3_dirs):
+            usr = tdir / "TROPUSR.DAT"
+            conf = tdir / "TROPCONF.SFM"
+            target = usr if usr.is_file() else conf
+            key = f"rpcs3:{str(tdir.resolve()).casefold()}"
+            if not self._has_changed(key, target):
+                continue
+            try:
+                res = sync_rpcs3_trophy_dir(
+                    conn,
+                    tdir,
+                    cache_root=self._cache_root,
+                    clock=clock,
+                )
+            except (RPCS3Error, OSError):
+                continue
+            if res.summary.newly_unlocked > 0:
+                hits.append(
+                    LiveWatchHit(
+                        source="rpcs3",
+                        game_id=res.game_id,
+                        game_name=res.game_name,
+                        newly_unlocked=res.summary.newly_unlocked,
+                    )
+                )
+        return hits
+
     def _poll_file_watchers(
         self,
         conn: sqlite3.Connection,
@@ -583,34 +866,16 @@ class LiveWatcherManager:
             key = f"fw:{spec.id}:{str(spec.file_path).casefold()}"
             if not self._has_changed(key, spec.file_path):
                 continue
-            game = find_game(conn, spec.game)
-            if game is None:
+            synced = sync_file_watch_spec(conn, spec, clock=clock)
+            if synced is None:
                 continue
-            try:
-                if spec.file_path.stat().st_size > MAX_WATCH_FILE_BYTES:
-                    continue
-                content = spec.file_path.read_bytes()
-            except OSError:
-                continue
-            items = evaluate_file_watch_spec(spec, content)
-            if not items:
-                continue
-            summary = record_imported_achievements(
-                conn,
-                game_id=game.id,
-                items=items,
-                source="game_connector",
-                origin="connector",
-                verification_level="connector_reported",
-                adapter_id=f"watcher_{spec.id}",
-                clock=clock,
-            )
+            gid, gname, summary = synced
             if summary.newly_unlocked > 0:
                 hits.append(
                     LiveWatchHit(
                         source="file_watcher",
-                        game_id=game.id,
-                        game_name=game.name,
+                        game_id=gid,
+                        game_name=gname,
                         newly_unlocked=summary.newly_unlocked,
                     )
                 )

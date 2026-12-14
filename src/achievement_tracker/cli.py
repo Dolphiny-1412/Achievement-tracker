@@ -78,6 +78,7 @@ from .registry import (
 )
 from .rules import Rule, RuleValidationError, load_default_rules, load_rules_file
 from .sessions import SessionTracker, playtime_seconds
+from .rpcs3 import RPCS3Error, discover_rpcs3_trophy_dirs, sync_rpcs3_trophy_dir
 from .shadps4 import (
     ShadPS4Error,
     default_shadps4_roots,
@@ -88,11 +89,13 @@ from .steam_local import LocalSteamError, read_local_steam_achievements
 from .timeutil import utc_now
 from .unlocks import UnlockRecord, evaluate_database, list_unlocks, record_imported_achievements
 from .watchers import (
+    FileWatchSpec,
     LiveWatcherManager,
     WatcherConfig,
     WatcherConfigError,
     load_watcher_config,
     save_watcher_config,
+    sync_file_watch_spec,
 )
 
 ProviderFactory = Callable[[], ProcessProvider]
@@ -239,6 +242,23 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--game", default=None, help="optional game title override when importing a single catalog")
     p.add_argument("--watch", action="store_true", help="remember --dir in watchers.json for live real-time trophy watching")
 
+    p = sub.add_parser("import-rpcs3", help="read-only import of RPCS3 PS3 trophies (TROPCONF.SFM + TROPUSR.DAT) and local PNG icons")
+    p.add_argument("--dir", type=Path, required=True, help="RPCS3 folder or dev_hdd0/home/.../trophy directory")
+    p.add_argument("--game", default=None, help="optional game title override when importing a single catalog")
+    p.add_argument("--watch", action="store_true", help="remember --dir in watchers.json for live real-time trophy watching")
+
+    p = sub.add_parser("watch-file", help="manage user-configured read-only local JSON/INI achievement file watchers")
+    wsub = p.add_subparsers(dest="watch_action", required=True)
+    wsub.add_parser("list", help="list all configured live watchers")
+    wa = wsub.add_parser("add", help="register a user-pointed json_map or ini_map achievement file watcher")
+    wa.add_argument("--id", required=True, help="unique watcher id (e.g. hollow_local)")
+    wa.add_argument("--game", required=True, help="registered game name or alias")
+    wa.add_argument("--path", type=Path, required=True, help="path to the local JSON or INI file to watch read-only")
+    wa.add_argument("--format", choices=["json_map", "ini_map"], required=True)
+    wa.add_argument("--sync", action="store_true", help="immediately read and record unlocks now")
+    wr = wsub.add_parser("remove", help="remove a configured file watcher by id")
+    wr.add_argument("--id", required=True)
+
     p = sub.add_parser("hints", help="progressive spoiler-free achievement hints (Tier 1 nudge -> Tier 2 direction -> Tier 3 exact)")
     hsub = p.add_subparsers(dest="hints_action", required=True)
     hs = hsub.add_parser("show", help="show spoiler-safe hints for one achievement up to --tier")
@@ -306,6 +326,7 @@ def main(argv: Sequence[str] | None = None, *, provider_factory: ProviderFactory
         PortableBuildError,
         LocalSteamError,
         ShadPS4Error,
+        RPCS3Error,
         WatcherConfigError,
         HintError,
         UnknownAchievementError,
@@ -1407,7 +1428,11 @@ def _cmd_import_shadps4(args, db_path: Path, _factory) -> int:
         existing.append(resolved)
         save_watcher_config(
             db_path.parent,
-            WatcherConfig(shadps4_dirs=tuple(existing), file_watchers=cfg.file_watchers),
+            WatcherConfig(
+                shadps4_dirs=tuple(existing),
+                rpcs3_dirs=cfg.rpcs3_dirs,
+                file_watchers=cfg.file_watchers,
+            ),
         )
         print(f"saved shadPS4 watch folder: {resolved}")
     if not xmls:
@@ -1493,6 +1518,111 @@ def _cmd_hints(args, db_path: Path, _factory) -> int:
     return 0
 
 
+def _cmd_import_rpcs3(args, db_path: Path, _factory) -> int:
+    tdirs = discover_rpcs3_trophy_dirs([args.dir])
+    if args.watch:
+        cfg = load_watcher_config(db_path.parent)
+        resolved = args.dir.resolve()
+        existing = [p for p in cfg.rpcs3_dirs if p.resolve() != resolved]
+        existing.append(resolved)
+        save_watcher_config(
+            db_path.parent,
+            WatcherConfig(
+                shadps4_dirs=cfg.shadps4_dirs,
+                rpcs3_dirs=tuple(existing),
+                file_watchers=cfg.file_watchers,
+            ),
+        )
+        print(f"saved RPCS3 watch folder: {resolved}")
+    if not tdirs:
+        print("no RPCS3 TROPCONF.SFM directories found")
+        return 0
+    conn = open_database(db_path)
+    try:
+        cache_root = db_path.parent / "cache" / "icons"
+        for tdir in tdirs:
+            override = args.game if len(tdirs) == 1 else None
+            res = sync_rpcs3_trophy_dir(
+                conn, tdir, game_name_override=override, cache_root=cache_root
+            )
+            print(
+                f"RPCS3 [{res.np_comm_id}] {res.game_name}: "
+                f"{res.summary.definitions_seen} trophies, "
+                f"{res.summary.newly_unlocked} newly unlocked, "
+                f"{res.icons_cached} local icon(s) cached"
+            )
+    finally:
+        conn.close()
+    return 0
+
+
+def _cmd_watch_file(args, db_path: Path, _factory) -> int:
+    cfg = load_watcher_config(db_path.parent)
+    if args.watch_action == "list":
+        print(f"shadPS4 watch dirs : {len(cfg.shadps4_dirs)}")
+        for p in cfg.shadps4_dirs:
+            print(f"  shadps4  {p}")
+        print(f"RPCS3 watch dirs   : {len(cfg.rpcs3_dirs)}")
+        for p in cfg.rpcs3_dirs:
+            print(f"  rpcs3    {p}")
+        print(f"file watchers      : {len(cfg.file_watchers)}")
+        for fw in cfg.file_watchers:
+            print(f"  {fw.id:<18} [{fw.format}]  game={fw.game!r}  file={fw.file_path}")
+        return 0
+
+    if args.watch_action == "remove":
+        remaining = tuple(fw for fw in cfg.file_watchers if fw.id != args.id)
+        if len(remaining) == len(cfg.file_watchers):
+            raise WatcherConfigError(f"no file watcher with id {args.id!r}")
+        save_watcher_config(
+            db_path.parent,
+            WatcherConfig(
+                shadps4_dirs=cfg.shadps4_dirs,
+                rpcs3_dirs=cfg.rpcs3_dirs,
+                file_watchers=remaining,
+            ),
+        )
+        print(f"removed file watcher {args.id!r}")
+        return 0
+
+    # add
+    conn = open_database(db_path)
+    try:
+        game = find_game(conn, args.game)
+        if game is None:
+            raise RegistryError(f"no game named {args.game!r}")
+        spec = FileWatchSpec(
+            id=args.id.strip(),
+            game=game.name,
+            file_path=args.path.resolve(),
+            format=args.format,
+        )
+        updated = tuple(fw for fw in cfg.file_watchers if fw.id != spec.id) + (spec,)
+        save_watcher_config(
+            db_path.parent,
+            WatcherConfig(
+                shadps4_dirs=cfg.shadps4_dirs,
+                rpcs3_dirs=cfg.rpcs3_dirs,
+                file_watchers=updated,
+            ),
+        )
+        print(f"saved file watcher {spec.id!r} ({spec.format}) for {game.name!r} -> {spec.file_path}")
+        if args.sync:
+            synced = sync_file_watch_spec(conn, spec)
+            if synced is None:
+                print("  sync: file missing, unreadable, or contained no entries")
+            else:
+                _gid, _gname, summary = synced
+                print(
+                    f"  sync: {summary.definitions_seen} seen, "
+                    f"{summary.newly_unlocked} newly unlocked, "
+                    f"{summary.already_unlocked} already unlocked"
+                )
+    finally:
+        conn.close()
+    return 0
+
+
 _COMMANDS = {
     "add-game": _cmd_add_game,
     "link-game": _cmd_link_game,
@@ -1520,6 +1650,8 @@ _COMMANDS = {
     "import-ra": _cmd_import_ra,
     "import-psn": _cmd_import_psn,
     "import-shadps4": _cmd_import_shadps4,
+    "import-rpcs3": _cmd_import_rpcs3,
+    "watch-file": _cmd_watch_file,
     "hints": _cmd_hints,
     "sync-icons": _cmd_sync_icons,
     "sync-game-icons": _cmd_sync_game_icons,
