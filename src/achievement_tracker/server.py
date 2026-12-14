@@ -47,6 +47,7 @@ from .discovery import (
     suggest_running_games,
 )
 from .game_icons import sync_game_icons
+from .gog_local import GogLocalError, sync_gog_local_achievements
 from .hints import (
     HintError,
     UnknownAchievementError,
@@ -73,6 +74,7 @@ from .registry import (
 )
 from .rules import compute_rule_progress, load_default_rules
 from .rpcs3 import RPCS3Error, discover_rpcs3_trophy_dirs, sync_rpcs3_trophy_dir
+from .scoring import load_profile_score
 from .shadps4 import (
     ShadPS4Error,
     default_shadps4_roots,
@@ -122,6 +124,7 @@ ACTION_ROUTES = frozenset(
         "/api/actions/backup",
         "/api/actions/scan-library",
         "/api/actions/import-steam-local",
+        "/api/actions/import-gog-local",
         "/api/actions/import-shadps4",
         "/api/actions/import-rpcs3",
         "/api/actions/sync-icons",
@@ -279,6 +282,7 @@ def build_summary(conn: sqlite3.Connection, clock: Clock = utc_now) -> dict[str,
     ):
         sessions_by_game.setdefault(int(srow["game_id"]), []).append(srow)
 
+    profile_score = load_profile_score(conn)
     games = []
     playing = []
     total = 0.0
@@ -303,6 +307,7 @@ def build_summary(conn: sqlite3.Connection, clock: Clock = utc_now) -> dict[str,
             "session_count": len(rows),
             "unlock_count": unlock_counts.get(gid, 0),
             "achievement_total": def_counts.get(gid, 0),
+            "score": profile_score.points_by_game.get(gid, 0),
             "trophy_grades": grades_by_game.get(
                 gid, {"platinum": 0, "gold": 0, "silver": 0, "bronze": 0}
             ),
@@ -329,6 +334,7 @@ def build_summary(conn: sqlite3.Connection, clock: Clock = utc_now) -> dict[str,
         "total_unlocks": total_unlocks,
         "total_definitions": total_definitions,
         "trophy_grades": trophy_grades,
+        "profile_score": profile_score.to_dict(),
         "recent_unlocks": recent_unlocks,
         "games": games,
         "playing_now": playing,
@@ -1284,6 +1290,27 @@ class DashboardHandler(BaseHTTPRequestHandler):
                         },
                     )
                     return
+                if route == "/api/actions/import-gog-local":
+                    raw_gog_db = _body_opt_str(body, "gog_db")
+                    name_filter = _body_opt_str(body, "filter") or ""
+                    gs = sync_gog_local_achievements(
+                        conn,
+                        gog_db_path=Path(raw_gog_db) if raw_gog_db else None,
+                        name_filter=name_filter,
+                        clock=self.server.clock,
+                    )
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "games_synced": gs.games_synced,
+                            "games_created": gs.games_created,
+                            "definitions_seen": gs.definitions_seen,
+                            "newly_unlocked": gs.newly_unlocked,
+                            "already_unlocked": gs.already_unlocked,
+                        },
+                    )
+                    return
                 if route == "/api/actions/import-shadps4":
                     raw_dir = _body_opt_str(body, "directory")
                     roots = [Path(raw_dir)] if raw_dir else default_shadps4_roots()
@@ -1405,7 +1432,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 conn.close()
         except UnknownAchievementError as exc:
             self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
-        except (RegistryError, UnknownGameError, LocalSteamError, ShadPS4Error, RPCS3Error, HintError, ValueError) as exc:
+        except (RegistryError, UnknownGameError, LocalSteamError, GogLocalError, ShadPS4Error, RPCS3Error, HintError, ValueError) as exc:
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
         except BackupError as exc:
             self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})

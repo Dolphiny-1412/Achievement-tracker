@@ -36,6 +36,7 @@ from .discovery import (
     suggest_running_games,
 )
 from .game_icons import sync_game_icons
+from .gog_local import GogLocalError, sync_gog_local_achievements
 from .hints import (
     HintError,
     UnknownAchievementError,
@@ -86,6 +87,7 @@ from .registry import (
 from .rules import Rule, RuleValidationError, load_default_rules, load_rules_file
 from .sessions import SessionTracker, playtime_seconds
 from .rpcs3 import RPCS3Error, discover_rpcs3_trophy_dirs, sync_rpcs3_trophy_dir
+from .scoring import load_profile_score
 from .shadps4 import (
     ShadPS4Error,
     default_shadps4_roots,
@@ -94,6 +96,13 @@ from .shadps4 import (
 )
 from .steam_local import LocalSteamError, read_local_steam_achievements
 from .timeutil import to_iso, utc_now
+from .tray import (
+    TrayError,
+    build_startup_command,
+    get_windows_startup,
+    run_windows_tray,
+    set_windows_startup,
+)
 from .unlocks import UnlockRecord, evaluate_database, list_unlocks, record_imported_achievements
 from .watchers import (
     FileWatchSpec,
@@ -194,6 +203,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("status", help="show portable/installed mode, paths, and database summary")
 
+    p = sub.add_parser("score", help="show unified profile trophy level and score breakdown by provenance")
+    p.add_argument("--source", action="append", default=[], help="optional provenance filter (repeatable, e.g. platform_import, emulator)")
+
     p = sub.add_parser("backup", help="create a safe online SQLite backup")
     p.add_argument("--out", type=Path, default=None, help="output .db path (default: <data_dir>/backups/)")
 
@@ -255,6 +267,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--game", default=None, help="optional game title override when importing a single catalog")
     p.add_argument("--watch", action="store_true", help="remember --dir in watchers.json for live real-time trophy watching")
 
+    p = sub.add_parser("import-gog-local", help="offline keyless GOG Galaxy achievement import (read-only local SQLite cache)")
+    p.add_argument("--gog-db", type=Path, default=None, help="optional path to galaxy-2.0.db (auto-detected if omitted)")
+    p.add_argument("--filter", default="", help="only sync GOG games whose title contains this text")
+
     p = sub.add_parser("watch-file", help="manage user-configured read-only local JSON/INI achievement file watchers")
     wsub = p.add_subparsers(dest="watch_action", required=True)
     wsub.add_parser("list", help="list all configured live watchers")
@@ -311,6 +327,20 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--grade", choices=["bronze", "silver", "gold", "platinum"], default="gold")
     p.add_argument("--desc", default="Desktop unlock popups are active on this PC.")
 
+    p = sub.add_parser("tray", help="run dashboard + process monitor silently in the Windows system tray")
+    p.add_argument("--port", type=int, default=8765)
+    p.add_argument("--no-browser", action="store_true", help="do not open a browser tab on launch")
+    p.add_argument("--with-connector", action="store_true", help="also run the loopback TCP connector server")
+    p.add_argument("--connector-port", type=int, default=8766)
+    p.add_argument("--interval", type=float, default=2.0)
+    p.add_argument("--grace", type=float, default=10.0)
+    p.add_argument("--no-notify", action="store_true", help="disable Windows desktop unlock popup notifications")
+    p.add_argument("--rules", type=Path, default=None, help="custom JSON rules file")
+
+    p = sub.add_parser("startup", help="manage per-user Start-with-Windows tray login entry (HKCU Run)")
+    p.add_argument("startup_action", choices=["status", "enable", "disable"])
+    p.add_argument("--port", type=int, default=8765)
+
     p = sub.add_parser("serve", help="open the local dashboard in a browser tab")
     p.add_argument("--port", type=int, default=8765)
     p.add_argument("--no-browser", action="store_true")
@@ -340,8 +370,10 @@ def main(argv: Sequence[str] | None = None, *, provider_factory: ProviderFactory
         PluginError,
         PortableBuildError,
         LocalSteamError,
+        GogLocalError,
         ShadPS4Error,
         RPCS3Error,
+        TrayError,
         WatcherConfigError,
         HintError,
         UnknownAchievementError,
@@ -1675,6 +1707,160 @@ def _cmd_watch_file(args, db_path: Path, _factory) -> int:
     return 0
 
 
+def _cmd_score(args, db_path: Path, _factory) -> int:
+    conn = open_database(db_path)
+    try:
+        sources = args.source or None
+        sc = load_profile_score(conn, sources=sources)
+    finally:
+        conn.close()
+    pct = sc.level_progress * 100.0
+    print(f"Trophy Level : {sc.level}  ({sc.points_into_level}/{sc.points_for_next_level} pts, {pct:.1f}% to Level {sc.level + 1})")
+    print(f"Total Score  : {sc.total_points:,} pts across {sc.total_unlocks:,} unlock(s)")
+    g = sc.counts_by_grade
+    print(
+        f"Grades       : Platinum {g['platinum']} | Gold {g['gold']} | Silver {g['silver']} | "
+        f"Bronze {g['bronze']} | Ungraded {g['ungraded']}"
+    )
+    if sc.points_by_source:
+        print("By provenance:")
+        for src, pts in sorted(sc.points_by_source.items(), key=lambda kv: (-kv[1], kv[0])):
+            print(f"  {src:<18} {pts:,} pts")
+    return 0
+
+
+def _cmd_import_gog_local(args, db_path: Path, _factory) -> int:
+    conn = open_database(db_path)
+    try:
+        res = sync_gog_local_achievements(
+            conn, gog_db_path=args.gog_db, name_filter=args.filter
+        )
+    finally:
+        conn.close()
+    if res.games_synced == 0:
+        print("no GOG Galaxy local achievements found")
+        return 0
+    print(
+        f"GOG local import: {res.games_synced} game(s) ({res.games_created} new), "
+        f"{res.definitions_seen} definitions, {res.newly_unlocked} newly unlocked, "
+        f"{res.already_unlocked} already unlocked"
+    )
+    return 0
+
+
+def _cmd_startup(args, db_path: Path, _factory) -> int:
+    action = args.startup_action
+    if action == "status":
+        val = get_windows_startup()
+        if val:
+            print(f"Windows startup: ENABLED\n  command: {val}")
+        else:
+            print("Windows startup: DISABLED")
+        return 0
+    if action == "enable":
+        cmd = build_startup_command(port=args.port, db_path=db_path if args.db else None)
+        saved = set_windows_startup(True, command=cmd)
+        print(f"Windows startup enabled:\n  {saved}")
+        return 0
+    set_windows_startup(False)
+    print("Windows startup disabled")
+    return 0
+
+
+def _cmd_tray(args, db_path: Path, factory: ProviderFactory) -> int:
+    from .server import make_server
+
+    rules = _load_rules_arg(args.rules)
+    open_database(db_path).close()
+    server = make_server(db_path, port=args.port)
+    port = server.server_address[1]
+    url = f"http://127.0.0.1:{port}/"
+    stop = threading.Event()
+    provider = factory()
+
+    server_thread = threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.5}, name="dashboard", daemon=True
+    )
+    server_thread.start()
+
+    monitor_thread = threading.Thread(
+        target=run_monitor,
+        args=(db_path, provider),
+        kwargs={
+            "interval": args.interval,
+            "grace": args.grace,
+            "stop": stop,
+            "rules": rules,
+            "enable_notifications": not args.no_notify,
+        },
+        name="monitor",
+        daemon=True,
+    )
+    monitor_thread.start()
+
+    connector_srv = None
+    connector_thread = None
+    handshake_path: Path | None = None
+    if args.with_connector:
+        from .connector import make_connector_server
+
+        connector_srv = make_connector_server(db_path, port=args.connector_port)
+        connector_thread = threading.Thread(
+            target=connector_srv.serve_forever,
+            kwargs={"poll_interval": 0.5},
+            name="connector",
+            daemon=True,
+        )
+        connector_thread.start()
+        server.connector_port = connector_srv.server_address[1]
+        handshake_path = connector_srv.write_handshake_file(
+            db_path.parent / "runtime-connector.json"
+        )
+
+    if not args.no_browser:
+        import webbrowser
+
+        webbrowser.open(url)
+
+    def _on_eval() -> str:
+        c = open_database(db_path)
+        try:
+            res = evaluate_database(c, rules)
+        finally:
+            c.close()
+        return f"evaluated: {len(res)} new"
+
+    def _on_backup() -> str:
+        stamp = utc_now().strftime("%Y%m%d-%H%M%S")
+        dest = db_path.parent / "backups" / f"tracker-{stamp}.db"
+        backup_database(db_path, dest)
+        return str(dest)
+
+    def _on_quit() -> None:
+        stop.set()
+        server.shutdown()
+        server.server_close()
+        if connector_srv is not None:
+            connector_srv.shutdown()
+            connector_srv.server_close()
+        if handshake_path is not None:
+            handshake_path.unlink(missing_ok=True)
+        if connector_thread is not None:
+            connector_thread.join(timeout=3)
+        monitor_thread.join(timeout=3)
+        server_thread.join(timeout=3)
+
+    run_windows_tray(
+        dashboard_url=url,
+        icon_path=db_path.parent / "cache" / "tray.ico",
+        on_evaluate=_on_eval,
+        on_backup=_on_backup,
+        on_quit=_on_quit,
+        tooltip=f"Achievement Tracker (127.0.0.1:{port})",
+    )
+    return 0
+
+
 _COMMANDS = {
     "add-game": _cmd_add_game,
     "link-game": _cmd_link_game,
@@ -1690,6 +1876,7 @@ _COMMANDS = {
     "evaluate": _cmd_evaluate,
     "achievements": _cmd_achievements,
     "status": _cmd_status,
+    "score": _cmd_score,
     "backup": _cmd_backup,
     "restore": _cmd_restore,
     "export": _cmd_export,
@@ -1703,6 +1890,7 @@ _COMMANDS = {
     "import-psn": _cmd_import_psn,
     "import-shadps4": _cmd_import_shadps4,
     "import-rpcs3": _cmd_import_rpcs3,
+    "import-gog-local": _cmd_import_gog_local,
     "watch-file": _cmd_watch_file,
     "hints": _cmd_hints,
     "sync-icons": _cmd_sync_icons,
@@ -1710,6 +1898,8 @@ _COMMANDS = {
     "build-portable": _cmd_build_portable,
     "connector": _cmd_connector,
     "test-notify": _cmd_test_notify,
+    "tray": _cmd_tray,
+    "startup": _cmd_startup,
     "serve": _cmd_serve,
 }
 

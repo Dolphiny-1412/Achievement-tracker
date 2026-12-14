@@ -10,8 +10,8 @@ Last updated: 2026-12-14
 
 ## Summary
 
-- **Current phase:** Milestone 8 (Real-Time Watchers: `shadPS4` + Live Steam `.bin` + Declarative File Watcher, `/api/v1/events`, and Progressive Spoiler-Free Hint System, schema v6) — **COMPLETE**.
-- **Next milestone:** Apply owner's chosen UI direction from the 6-theme exploration prototypes (`docs/theme-prototypes/`), wire live `/api/v1/events` unlock popups and progressive hint reveal controls into the live dashboard UI, then polish & push to GitHub when approved.
+- **Current phase:** Milestone 9 (Profile Score & Trophy Level, Pure-Win32 Windows System Tray & Startup Mode, Offline GOG Galaxy Importer, Refreshed Standalone USB Bundle) — **COMPLETE**.
+- **Next milestone:** Apply owner's chosen UI direction from the 6-theme exploration prototypes (`docs/theme-prototypes/`), wire the 3-tier spoiler-free hint reveal drawer + hidden-achievement masking + profile level display into the live dashboard UI, then polish & push to GitHub when approved.
 
 ## Completed
 
@@ -147,6 +147,16 @@ Environment: Windows (win32), Python 3.13.5 (`C:\Users\youss\AppData\Local\Progr
 | Progressive 3-tier spoiler-free hint system (`hints.py`, `GET /api/achievements/<id>/hints?max_tier=0..3`, CSRF-protected `POST /api/actions/set-hint` & `/api/actions/import-hints`, CLI `hints show/set/import/export`) | **VERIFIED** | Tier 1 (zero-spoiler nudge) → Tier 2 (specific direction) → Tier 3 (exact requirement). Verified strict non-leakage: requesting `max_tier=1` never transmits Tier 2/3 text while reporting `available_tiers`. Includes built-in automatic live-progress hints for `tracker_auto` rules and portable JSON hint pack import/export (`schema_version: 1`). |
 | Real-time unlock popups: Native Windows desktop toast (`notifications.py`, `test-notify`, `--no-notify`) + Live in-browser popup queue (`ui/index.html`, `ui/style.css`, `ui/app.js`) | **VERIFIED** (automated tests + CSP/no-`innerHTML` checks); live Windows desktop toast visual check **NOT RUN** | Pure-stdlib Windows 10/11 WinRT toast notifier (XML-escaped + base64 env var — zero command injection, non-blocking daemon dispatch, burst cap of 5 per poll) wired into `run_monitor()`, plus live `/api/v1/events` polling in the dashboard with slide-in icon/grade/provenance popup card, optional Web Audio chime, and Manage tab **Preview Unlock Popup** button. |
 | Full automated test suite (`pytest`) | **VERIFIED** | `238 passed in 19.24s` (235 prior + 3 new tests in `tests/test_notifications.py`; all CSP, zero-`innerHTML`, and zero-external-URL UI tests pass). |
+
+## Milestone 9: Profile Scoring, Windows System Tray, Offline GOG Galaxy Importer & Refreshed Portable Bundle
+
+| Check | Status | Details |
+|---|---|---|
+| Profile Score & Trophy Level (`scoring.py`, `score` CLI, `/api/summary` `profile_score` + per-game `score`) | **VERIFIED** | Pure calculation (`platinum=300`, `gold=90`, `silver=30`, `bronze/ungraded=15`), smooth 3-tier level curve, provenance breakdown (`points_by_source`), and `--source` filtering. |
+| Pure-Win32 Windows System Tray & Start-with-Windows (`tray.py`, `tray` & `startup` CLI, `Launch in System Tray.vbs`) | **VERIFIED** (ICO generator, startup command, VBS launcher & unit tests); live visual tray icon click-through **NOT RUN** | Pure-stdlib Win32 `Shell_NotifyIconW` tray host + pure-Python 32×32 BGRA `.ico` generator + user-scope `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` helper using `pythonw.exe` (no console window, no admin required). |
+| Offline keyless GOG Galaxy achievement reader (`gog_local.py`, `import-gog-local`, `POST /api/actions/import-gog-local`) | **VERIFIED** (automated read-only SQLite tests); live GOG Galaxy install **NOT RUN** | Opens `%ProgramData%\GOG.com\Galaxy\storage\galaxy-2.0.db` strictly read-only (`mode=ro`, `PRAGMA query_only=ON`), imports GOG-native titles/achievements/hidden flags/timestamps while skipping mirrored non-GOG entries, and unifies by `gog` external ID or loose title match. |
+| Refreshed Standalone Portable USB `.zip` (`dist\AchievementTracker-Portable-win64.zip`) | **VERIFIED** | Rebuilt with pinned official `python-3.13.5-embed-amd64.zip` (SHA-256 `d184576a2578edb2b170f34fd8b63d51e294fb31130763cc7871d5b83ef52251`). Live embedded smoke test with cleared env verified `mode: portable`, `schema: v6`, `score`, `watch-file list`, and `Launch in System Tray.vbs`. |
+| Full automated test suite (`pytest`) | **VERIFIED** | `241 passed in 18.03s` (238 prior + 3 new test suites in `tests/test_scoring_tray_gog.py`). |
 
 ## Next Actions
 

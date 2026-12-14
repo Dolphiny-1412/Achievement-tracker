@@ -69,14 +69,31 @@ if exist "%ROOT%\\runtime\\python.exe" (
 )
 """
 
+_TRAY_VBS = """' Silent Windows System Tray launcher (no console window)
+Set fso = CreateObject("Scripting.FileSystemObject")
+Set sh = CreateObject("WScript.Shell")
+root = fso.GetParentFolderName(WScript.ScriptFullName)
+sh.CurrentDirectory = root
+embedPy = root & "\\runtime\\pythonw.exe"
+If fso.FileExists(embedPy) Then
+    cmd = Chr(34) & embedPy & Chr(34) & " -m achievement_tracker tray --with-connector"
+Else
+    cmd = "pythonw -m achievement_tracker tray --with-connector"
+End If
+sh.Run cmd, 0, False
+"""
+
 _PORTABLE_README = """Universal Portable Achievement Tracker (Portable Bundle)
 ========================================================
 
 How to run:
-  - Double-click "Launch Achievement Tracker.bat" to start the process monitor,
-    local connector server, and browser dashboard (http://127.0.0.1:8765/).
+  - Double-click "Launch in System Tray.vbs" to run silently in the Windows
+    system tray (no black console window) and open http://127.0.0.1:8765/.
+  - Or double-click "Launch Achievement Tracker.bat" to run with a visible log
+    console window.
   - Use "achievement-tracker.bat <command>" from cmd for CLI commands
-    (e.g. "achievement-tracker.bat status", "achievement-tracker.bat scan --steam --add --by-folder").
+    (e.g. "achievement-tracker.bat status", "achievement-tracker.bat score",
+    "achievement-tracker.bat scan --steam --add --by-folder").
 
 Portable mode:
   - Because "portable.flag" sits next to these launchers, ALL tracker data
@@ -232,6 +249,7 @@ def build_portable_bundle(
         encoding="utf-8",
     )
     (out / "Launch Achievement Tracker.bat").write_text(_LAUNCH_BAT, encoding="utf-8", newline="\r\n")
+    (out / "Launch in System Tray.vbs").write_text(_TRAY_VBS, encoding="utf-8", newline="\r\n")
     (out / "achievement-tracker.bat").write_text(_CLI_BAT, encoding="utf-8", newline="\r\n")
     (out / "PORTABLE-README.txt").write_text(_PORTABLE_README, encoding="utf-8", newline="\r\n")
 
