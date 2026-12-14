@@ -24,6 +24,7 @@ from .adapters.psn import (
     refresh_psn_game_icon_urls,
     sync_psn_account,
     sync_psn_catalog_for_game,
+    sync_psn_rarity_for_database,
 )
 from .adapters.retroachievements import fetch_retroachievements
 from .adapters.steam import (
@@ -2097,9 +2098,32 @@ def _cmd_sync_rarity(args, db_path: Path, _factory) -> int:
             if target is None:
                 raise RegistryError(f"no game named {args.game!r}")
             gid = target.id
-        games_upd, rows_upd = sync_steam_rarity_for_database(
-            conn, data_dir=db_path.parent, game_id=gid, limit=args.limit
-        )
+        games_upd = 0
+        rows_upd = 0
+        ran_any = False
+        last_disabled: PluginDisabledError | None = None
+        try:
+            sg, sr = sync_steam_rarity_for_database(
+                conn, data_dir=db_path.parent, game_id=gid, limit=args.limit
+            )
+            games_upd += sg
+            rows_upd += sr
+            ran_any = True
+        except PluginDisabledError as exc:
+            last_disabled = exc
+        npsso = resolve_secret("psn_npsso") or ""
+        if npsso:
+            try:
+                pg, pr = sync_psn_rarity_for_database(
+                    conn, npsso=npsso, data_dir=db_path.parent, game_id=gid, limit=args.limit
+                )
+                games_upd += pg
+                rows_upd += pr
+                ran_any = True
+            except PluginDisabledError as exc:
+                last_disabled = exc
+        if not ran_any and last_disabled is not None:
+            raise last_disabled
     finally:
         conn.close()
     print(f"synced global rarity: {games_upd} game(s), {rows_upd} achievement(s) updated")

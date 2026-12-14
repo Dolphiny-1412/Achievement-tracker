@@ -24,6 +24,7 @@ Cross-progression & console-only games:
 
 from __future__ import annotations
 
+import concurrent.futures
 import gzip
 import json
 import re
@@ -571,6 +572,107 @@ def refresh_psn_game_icon_urls(
             )
             updated += cur.rowcount
     return updated
+
+
+def sync_psn_rarity_for_database(
+    conn: sqlite3.Connection,
+    *,
+    npsso: str,
+    data_dir: Path,
+    game_id: int | None = None,
+    limit: int | None = None,
+    transport: PsnTransport | None = None,
+    max_workers: int = 6,
+) -> tuple[int, int]:
+    """Backfill official Sony ``trophyEarnedRate`` into ``achievements.rarity_percent``."""
+    require_plugin_enabled(
+        BUILTIN_MANIFESTS["psn"],
+        data_dir=data_dir,
+        required_permission="network:psn",
+    )
+    http = transport or UrllibPsnTransport()
+    token = exchange_npsso_for_access_token(npsso, transport=http)
+    titles = fetch_psn_titles(token, transport=http)
+
+    work: list[tuple[int, PsnTitle]] = []
+    for title in titles:
+        target = find_game_by_external_id(conn, "psn", title.np_communication_id) or find_game_loose(
+            conn, title.name
+        )
+        if target is None:
+            continue
+        if game_id is not None and target.id != game_id:
+            continue
+        work.append((target.id, title))
+    if limit is not None:
+        work = work[: max(0, limit)]
+    if not work:
+        return 0, 0
+
+    hdrs = {"Authorization": f"Bearer {token}", "Accept-Language": "en-US"}
+
+    def _fetch_rates(item: tuple[int, PsnTitle]) -> tuple[int, str, list[tuple[float, int, str]]]:
+        gid, title = item
+        url = (
+            f"{_TROPHY_BASE}/users/me/npCommunicationIds/{title.np_communication_id}"
+            f"/trophyGroups/all/trophies?{urlencode({'npServiceName': title.np_service_name})}"
+        )
+        try:
+            resp = http.request("GET", url, headers=hdrs)
+        except AdapterError:
+            return gid, title.np_communication_id, []
+        if resp.status != 200:
+            return gid, title.np_communication_id, []
+        try:
+            data = _json_obj(resp)
+        except AdapterError:
+            return gid, title.np_communication_id, []
+        updates: list[tuple[float, int, str]] = []
+        for entry in data.get("trophies") or []:
+            if not isinstance(entry, dict) or entry.get("trophyId") is None:
+                continue
+            raw_rate = entry.get("trophyEarnedRate")
+            if raw_rate is None or isinstance(raw_rate, bool):
+                continue
+            try:
+                pct = round(float(raw_rate), 2)
+            except (TypeError, ValueError):
+                continue
+            if 0.0 <= pct <= 100.0:
+                key = f"psn_{title.np_communication_id}_{entry['trophyId']}"
+                updates.append((pct, gid, key))
+        return gid, title.np_communication_id, updates
+
+    use_pool = transport is None and len(work) > 1 and max_workers > 1
+    results: list[tuple[int, str, list[tuple[float, int, str]]]] = []
+    if use_pool:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(max_workers, len(work))) as pool:
+            results = list(pool.map(_fetch_rates, work))
+    else:
+        results = [_fetch_rates(item) for item in work]
+
+    games_updated: set[int] = set()
+    rows_updated = 0
+    with transaction(conn):
+        for gid, _np_id, updates in results:
+            if not updates:
+                continue
+            changed_here = 0
+            for pct, g_id, key in updates:
+                cur = conn.execute(
+                    """
+                    UPDATE achievements
+                    SET rarity_percent = ?
+                    WHERE game_id = ? AND source = 'platform_import'
+                      AND lower(coalesce(platform, '')) = 'psn' AND key = ?
+                    """,
+                    (pct, g_id, key),
+                )
+                changed_here += cur.rowcount
+            if changed_here > 0:
+                games_updated.add(gid)
+                rows_updated += changed_here
+    return len(games_updated), rows_updated
 
 
 # -- Database sync (unifies cross-progression + console-only games) -----------

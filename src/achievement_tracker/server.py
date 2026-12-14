@@ -34,7 +34,11 @@ from urllib.parse import parse_qs, urlsplit
 
 from . import __version__
 from .adapters import AdapterError
-from .adapters.psn import refresh_psn_game_icon_urls, sync_psn_catalog_for_game
+from .adapters.psn import (
+    refresh_psn_game_icon_urls,
+    sync_psn_catalog_for_game,
+    sync_psn_rarity_for_database,
+)
 from .adapters.steam import auto_enrich_game_catalogs, sync_steam_rarity_for_database
 from .backup import BackupError, backup_database
 from .credentials import KNOWN_SECRETS, resolve_secret
@@ -1890,9 +1894,32 @@ class DashboardHandler(BaseHTTPRequestHandler):
                         if isinstance(raw_limit, bool) or not isinstance(raw_limit, int) or not (1 <= raw_limit <= 500):
                             raise ValueError("limit must be an integer between 1 and 500")
                         lim = raw_limit
-                    games_upd, rows_upd = sync_steam_rarity_for_database(
-                        conn, data_dir=self.server.db_path.parent, limit=lim
-                    )
+                    games_upd = 0
+                    rows_upd = 0
+                    ran_any = False
+                    last_disabled: PluginDisabledError | None = None
+                    try:
+                        sg, sr = sync_steam_rarity_for_database(
+                            conn, data_dir=self.server.db_path.parent, limit=lim
+                        )
+                        games_upd += sg
+                        rows_upd += sr
+                        ran_any = True
+                    except PluginDisabledError as exc:
+                        last_disabled = exc
+                    npsso = resolve_secret("psn_npsso") or ""
+                    if npsso:
+                        try:
+                            pg, pr = sync_psn_rarity_for_database(
+                                conn, npsso=npsso, data_dir=self.server.db_path.parent, limit=lim
+                            )
+                            games_upd += pg
+                            rows_upd += pr
+                            ran_any = True
+                        except PluginDisabledError as exc:
+                            last_disabled = exc
+                    if not ran_any and last_disabled is not None:
+                        raise last_disabled
                     self._send_json(
                         HTTPStatus.OK,
                         {

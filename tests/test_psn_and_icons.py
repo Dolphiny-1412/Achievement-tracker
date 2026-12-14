@@ -598,3 +598,80 @@ def test_sync_psn_catalog_for_game_fetches_global_trophies_and_falls_back_servic
     assert ded["Man Without Equal"]["unlocked"] is True
     assert ded["Sekiro"]["grade"] == "platinum"
     assert ded["Sekiro"]["unlocked"] is False
+
+
+def test_sync_psn_rarity_for_database_backfills_trophy_earned_rate(
+    conn: sqlite3.Connection, tmp_path: Path, clock
+) -> None:
+    from achievement_tracker.adapters.psn import sync_psn_rarity_for_database
+    from achievement_tracker.plugins import ImportedAchievement
+    from achievement_tracker.registry import set_external_id
+    from achievement_tracker.unlocks import record_imported_achievements
+
+    gid = add_game(conn, "Astro Bot", clock=clock)
+    set_external_id(conn, gid, "psn", "NPWR40000_00", clock=clock)
+    record_imported_achievements(
+        conn,
+        game_id=gid,
+        items=[
+            ImportedAchievement("psn_NPWR40000_00_0", "Astro Platinum", None, False, platform="psn", grade="platinum"),
+            ImportedAchievement("psn_NPWR40000_00_1", "First Bot", None, True, platform="psn", grade="bronze"),
+        ],
+        source="platform_import",
+        origin="platform_import",
+        verification_level="platform_verified",
+        adapter_id="psn",
+        clock=clock,
+    )
+
+    set_plugin_enabled(tmp_path, "psn", True)
+    transport = FakePsnTransport(
+        {
+            "/oauth/authorize": PsnHttpResponse(
+                302,
+                {"location": "com.scee.psxandroid.scecompcall://redirect?code=v3.TESTCODE"},
+                b"",
+            ),
+            "/oauth/token": PsnHttpResponse(
+                200, {}, json.dumps({"access_token": "bearer-test-token"}).encode("utf-8")
+            ),
+            "/trophyTitles": PsnHttpResponse(
+                200,
+                {},
+                json.dumps(
+                    {
+                        "trophyTitles": [
+                            {
+                                "npCommunicationId": "NPWR40000_00",
+                                "trophyTitleName": "Astro Bot",
+                                "trophyTitlePlatform": "PS5",
+                                "npServiceName": "trophy2",
+                            }
+                        ]
+                    }
+                ).encode("utf-8"),
+            ),
+            "/users/me/npCommunicationIds/NPWR40000_00/trophyGroups/all/trophies": PsnHttpResponse(
+                200,
+                {},
+                json.dumps(
+                    {
+                        "trophies": [
+                            {"trophyId": 0, "earned": False, "trophyEarnedRate": "4.6"},
+                            {"trophyId": 1, "earned": True, "trophyEarnedRate": "82.3"},
+                        ]
+                    }
+                ).encode("utf-8"),
+            ),
+        }
+    )
+
+    g_upd, r_upd = sync_psn_rarity_for_database(
+        conn, npsso="n" * 64, data_dir=tmp_path, transport=transport
+    )
+    assert (g_upd, r_upd) == (1, 2)
+    rates = {
+        r["key"]: r["rarity_percent"]
+        for r in conn.execute("SELECT key, rarity_percent FROM achievements WHERE game_id = ?", (gid,))
+    }
+    assert rates == {"psn_NPWR40000_00_0": 4.6, "psn_NPWR40000_00_1": 82.3}
