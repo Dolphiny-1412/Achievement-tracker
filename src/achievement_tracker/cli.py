@@ -13,6 +13,7 @@ import json
 import sqlite3
 import sys
 import threading
+from datetime import timedelta
 from pathlib import Path
 from typing import Callable, Sequence
 
@@ -744,7 +745,7 @@ def run_monitor(
 ) -> None:
     """Poll until ``stop`` is set. Owns its own connection (SQLite
     connections must not be shared across threads)."""
-    active_rules = list(rules) if rules is not None else load_default_rules()
+    active_rules = list(rules) if rules is not None else []
     cache_root = db_path.parent / "cache" / "icons"
     active_notifier = notifier if notifier is not None else (default_notifier() if enable_notifications else None)
     live_watchers = watcher_manager
@@ -760,7 +761,7 @@ def run_monitor(
             cache_root=cache_root,
         )
     conn = open_database(db_path)
-    notify_cursor = to_iso(utc_now())
+    notify_cursor = to_iso(utc_now() - timedelta(milliseconds=1))
     try:
         tracker = SessionTracker(conn, provider, end_grace_seconds=grace)
         recovery = tracker.recover()
@@ -771,12 +772,13 @@ def run_monitor(
                 print(f"adopted running session(s): {recovery.adopted}", flush=True)
             if recovery.interrupted:
                 print(f"closed interrupted session(s): {recovery.interrupted}", flush=True)
-            for unlock in evaluate_database(conn, active_rules):
-                print(f"unlocked: {_format_unlock(unlock)}", flush=True)
+            if active_rules:
+                for unlock in evaluate_database(conn, active_rules):
+                    print(f"unlocked: {_format_unlock(unlock)}", flush=True)
         while True:
             poll_result = tracker.poll()
             _report(conn, tracker, poll_result)
-            if not poll_result.error and (
+            if active_rules and not poll_result.error and (
                 poll_result.started or poll_result.ended or tracker.active_sessions
             ):
                 for unlock in evaluate_database(conn, active_rules):
@@ -807,7 +809,7 @@ def run_monitor(
 def _cmd_monitor(args, db_path: Path, factory: ProviderFactory) -> int:
     if args.interval <= 0:
         raise ValueError("--interval must be > 0")
-    rules = _load_rules_arg(args.rules)
+    rules = _load_rules_arg(args.rules) if args.rules is not None else None
     provider = factory()
     stop = threading.Event()
     if not args.once:
@@ -1472,7 +1474,7 @@ def _cmd_connector(args, db_path: Path, _factory) -> int:
 def _cmd_serve(args, db_path: Path, factory: ProviderFactory) -> int:
     from .server import make_server  # imported lazily: only needed here
 
-    rules = _load_rules_arg(args.rules) if args.with_monitor else None
+    rules = _load_rules_arg(args.rules) if (args.with_monitor and args.rules is not None) else None
     open_database(db_path).close()  # create/migrate before anything reads it
     server = make_server(db_path, port=args.port)
     port = server.server_address[1]
@@ -1813,7 +1815,7 @@ def _cmd_startup(args, db_path: Path, _factory) -> int:
 def _cmd_tray(args, db_path: Path, factory: ProviderFactory) -> int:
     from .server import make_server
 
-    rules = _load_rules_arg(args.rules)
+    rules = _load_rules_arg(args.rules) if args.rules is not None else None
     open_database(db_path).close()
     server = make_server(db_path, port=args.port)
     port = server.server_address[1]

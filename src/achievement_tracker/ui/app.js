@@ -944,34 +944,6 @@ function renderAchievements() {
       ? "Loading..."
       : `Load more (${remaining} remaining)`;
   }
-
-  const progress = data.progress || [];
-  const progWrap = document.getElementById("progress-list");
-  if (progress.length === 0) {
-    progWrap.replaceChildren(el("p", "Register a game to track Layer 1 rule progress.", "muted"));
-  } else {
-    const sorted = [...progress].sort((a, b) => Number(a.unlocked) - Number(b.unlocked) || b.fraction - a.fraction);
-    progWrap.replaceChildren(
-      ...sorted.slice(0, 60).map((p) => {
-        const card = el("div", null, `ach-card ${p.unlocked ? "unlocked" : ""}`);
-        card.appendChild(el("div", p.title, "ach-title"));
-        const meta = el("div", null, "ach-meta");
-        meta.appendChild(el("span", p.game_name || "Global", "badge"));
-        meta.appendChild(el("span", p.unlocked ? "Unlocked" : `${Math.round(p.fraction * 100)}%`, "badge"));
-        card.appendChild(meta);
-        if (p.description) card.appendChild(el("div", p.description, "small muted"));
-        const track = el("div", null, "progress-track");
-        const fill = el("div", null, `progress-fill ${p.unlocked ? "done" : ""}`);
-        fill.style.width = `${Math.round(p.fraction * 100)}%`;
-        track.appendChild(fill);
-        card.appendChild(track);
-        card.appendChild(
-          el("div", `${fmtProgressValue(p.current, p.unit)} / ${fmtProgressValue(p.target, p.unit)}`, "small muted")
-        );
-        return card;
-      })
-    );
-  }
 }
 
 async function getJson(url) {
@@ -1974,24 +1946,6 @@ function wireEvents() {
   document.getElementById("btn-ach-more").addEventListener("click", () => {
     fetchAchievements({ append: true }).catch((err) => showToast(err.message, false));
   });
-
-  const runEvaluate = async () => {
-    try {
-      const res = await postAction("/api/actions/evaluate", {});
-      showToast(
-        res.unlocked_count > 0
-          ? `Unlocked ${res.unlocked_count} new achievement(s)!`
-          : "Evaluated rules: no new unlocks.",
-        true
-      );
-      await refresh({ forceAchievements: true });
-    } catch (err) {
-      showToast(err.message, false);
-    }
-  };
-  document.getElementById("btn-evaluate").addEventListener("click", runEvaluate);
-  document.getElementById("btn-hero-evaluate").addEventListener("click", runEvaluate);
-  document.getElementById("btn-evaluate-manage").addEventListener("click", runEvaluate);
 
   document.getElementById("btn-backup").addEventListener("click", async () => {
     try {

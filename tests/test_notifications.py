@@ -67,13 +67,16 @@ def test_dispatch_unlock_notifications_caps_burst_and_advances_cursor(tmp_path: 
 
 
 def test_run_monitor_dispatches_unlock_notifications_for_new_unlocks(tmp_path: Path) -> None:
+    from achievement_tracker.rules import load_default_rules
+
     db_path = tmp_path / "tracker.db"
     conn = open_database(db_path)
     gid = add_game(conn, "Starfall Outpost")
     add_executable(conn, gid, process_name="Starfall.exe")
     conn.close()
 
-    fake = FakeNotifier()
+    # By default (no --rules supplied), starter trial milestones do NOT unlock automatically.
+    fake_default = FakeNotifier()
     provider = FakeProcessProvider(
         [ProcessInfo(pid=77, name="Starfall.exe", exe_path=None, create_time=50.0)]
     )
@@ -84,6 +87,27 @@ def test_run_monitor_dispatches_unlock_notifications_for_new_unlocks(tmp_path: P
         grace=10.0,
         stop=threading.Event(),
         once=True,
+        sync_steam_on_exit=False,
+        enable_watchers=False,
+        notifier=fake_default,
+    )
+    assert fake_default.sent == []
+
+    # When explicit rules are passed, notifications dispatch cleanly.
+    db_path2 = tmp_path / "tracker_rules.db"
+    conn2 = open_database(db_path2)
+    gid2 = add_game(conn2, "Starfall Outpost")
+    add_executable(conn2, gid2, process_name="Starfall.exe")
+    conn2.close()
+    fake = FakeNotifier()
+    cli.run_monitor(
+        db_path2,
+        provider,
+        interval=0.05,
+        grace=10.0,
+        stop=threading.Event(),
+        once=True,
+        rules=load_default_rules(),
         sync_steam_on_exit=False,
         enable_watchers=False,
         notifier=fake,

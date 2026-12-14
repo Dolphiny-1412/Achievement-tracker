@@ -245,7 +245,6 @@
               <option value="dropped">Dropped</option>
             </select>
             <button type="button" id="btn-hero-category" class="btn">Mark as App</button>
-            <button type="button" id="btn-hero-evaluate" class="btn primary">Evaluate Rules</button>
             <button type="button" id="btn-hero-all" class="btn">All Games</button>
           </div>
         </section>
@@ -272,11 +271,10 @@
             <label class="small muted">Source
               <select id="ach-source-filter" class="input">
                 <option value="all">All sources</option>
-                <option value="tracker_auto">Tracker Auto (Layer 1)</option>
-                <option value="game_connector">Game Connector (Layer 2)</option>
+                <option value="platform_import">Platform Import (Steam / PSN / GOG)</option>
+                <option value="game_connector">Game Connector / Watched Files</option>
+                <option value="emulator">Emulator (shadPS4 / RPCS3 / RA)</option>
                 <option value="tracker_manual">Manual (Self-Reported)</option>
-                <option value="platform_import">Platform Import (Steam / PSN)</option>
-                <option value="emulator">Emulator (RetroAchievements)</option>
               </select>
             </label>
             <label class="small muted">Status
@@ -297,7 +295,6 @@
               </select>
             </label>
           </div>
-          <button type="button" id="btn-evaluate" class="btn primary">Evaluate Rules Now</button>
         </section>
 
         <section>
@@ -308,12 +305,6 @@
           <div id="ach-more-wrap" class="more-wrap hidden">
             <button type="button" id="btn-ach-more" class="btn">Load more</button>
           </div>
-        </section>
-
-        <section>
-          <h2>Layer 1 rule progress</h2>
-          <p class="muted small">Automatic local rules (tracker_auto · rule_derived). Official platform achievements stay separate.</p>
-          <div id="progress-list" class="ach-grid"></div>
         </section>
       </div>
 
@@ -506,7 +497,6 @@
             <p class="muted small">Uses SQLite's online backup API — safe to run while the monitor is active.</p>
             <div class="stack">
               <button type="button" id="btn-backup" class="btn primary">Create Live Backup</button>
-              <button type="button" id="btn-evaluate-manage" class="btn">Evaluate Layer 1 Rules</button>
               <button type="button" id="btn-classify-apps" class="btn">Auto-Classify Apps &amp; Launchers</button>
               <button type="button" id="btn-test-popup" class="btn">Preview Unlock Popup</button>
               <p id="backup-info" class="muted small"></p>

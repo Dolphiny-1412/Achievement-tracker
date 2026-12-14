@@ -332,12 +332,18 @@ def test_record_rule_matches_empty_is_noop(conn: sqlite3.Connection) -> None:
 def test_cli_monitor_evaluate_and_achievements(db_path: Path, tmp_path: Path, capsys) -> None:
     assert cli_main(["--db", str(db_path), "add-game", "G", "--process", "g.exe"]) == 0
     provider = FakeProcessProvider([ProcessInfo(1, "g.exe", None, 1.0)])
+    # monitor --once without --rules records the session without unlocking starter trial milestones
     assert cli_main(["--db", str(db_path), "monitor", "--once"], provider_factory=lambda: provider) == 0
     out = capsys.readouterr().out
-    assert "unlocked:" in out
-    assert "First Launch" in out
+    assert "started session 1: G" in out
+    assert "First Launch" not in out
 
-    # Running evaluate again is idempotent
+    # Explicit `evaluate` still evaluates declarative rules cleanly and idempotently
+    assert cli_main(["--db", str(db_path), "evaluate"]) == 0
+    eval_out = capsys.readouterr().out
+    assert "unlocked:" in eval_out
+    assert "First Launch" in eval_out
+
     assert cli_main(["--db", str(db_path), "evaluate"]) == 0
     assert "no new achievements unlocked" in capsys.readouterr().out
 
