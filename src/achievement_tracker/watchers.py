@@ -485,13 +485,13 @@ def _eval_ini_map(spec: FileWatchSpec, text: str) -> list[ImportedAchievement]:
 def _enrich_from_existing_catalog(
     conn: sqlite3.Connection, game_id: int, items: Sequence[ImportedAchievement]
 ) -> list[ImportedAchievement]:
-    """Attach known titles/descriptions/grades/icons from any existing catalog for this game."""
+    """Attach known titles/descriptions/grades/icons/rarity from any existing catalog for this game."""
     if not items:
         return []
     by_key: dict[str, sqlite3.Row] = {}
     for row in conn.execute(
         """
-        SELECT key, title, description, grade, icon_url, icon_locked_url, is_hidden
+        SELECT key, title, description, grade, rarity_percent, icon_url, icon_locked_url, is_hidden
         FROM achievements
         WHERE game_id = ?
         ORDER BY CASE source WHEN 'platform_import' THEN 0 WHEN 'emulator' THEN 1 ELSE 2 END, id
@@ -521,9 +521,53 @@ def _enrich_from_existing_catalog(
                 icon_url=item.icon_url or ref["icon_url"],
                 icon_locked_url=item.icon_locked_url or ref["icon_locked_url"],
                 is_hidden=bool(item.is_hidden or ref["is_hidden"]),
+                rarity_percent=item.rarity_percent if item.rarity_percent is not None else ref["rarity_percent"],
             )
         )
     return enriched
+
+
+def _copy_cached_catalog_icons(conn: sqlite3.Connection, game_id: int) -> None:
+    """Reuse already-cached local icon_path/icon_locked_path from catalog rows for game_connector rows."""
+    catalog_icons: dict[str, tuple[str | None, str | None]] = {}
+    for row in conn.execute(
+        """
+        SELECT key, icon_path, icon_locked_path
+        FROM achievements
+        WHERE game_id = ? AND source IN ('platform_import', 'emulator')
+          AND (icon_path IS NOT NULL OR icon_locked_path IS NOT NULL)
+        ORDER BY CASE source WHEN 'platform_import' THEN 0 ELSE 1 END, id
+        """,
+        (game_id,),
+    ):
+        k = str(row["key"]).casefold()
+        if k not in catalog_icons:
+            catalog_icons[k] = (row["icon_path"], row["icon_locked_path"])
+    if not catalog_icons:
+        return
+    updates: list[tuple[str | None, str | None, int]] = []
+    for crow in conn.execute(
+        """
+        SELECT id, key, icon_path, icon_locked_path
+        FROM achievements
+        WHERE game_id = ? AND source = 'game_connector'
+          AND (icon_path IS NULL OR icon_locked_path IS NULL)
+        """,
+        (game_id,),
+    ):
+        ref = catalog_icons.get(str(crow["key"]).casefold())
+        if not ref:
+            continue
+        new_ip = crow["icon_path"] or ref[0]
+        new_lp = crow["icon_locked_path"] or ref[1]
+        if new_ip != crow["icon_path"] or new_lp != crow["icon_locked_path"]:
+            updates.append((new_ip, new_lp, int(crow["id"])))
+    if updates:
+        with conn:
+            conn.executemany(
+                "UPDATE achievements SET icon_path = ?, icon_locked_path = ? WHERE id = ?",
+                updates,
+            )
 
 
 def sync_file_watch_spec(
@@ -557,6 +601,8 @@ def sync_file_watch_spec(
         adapter_id=f"watcher_{spec.id}",
         clock=clock,
     )
+    if spec.format in BULK_MAP_FORMATS:
+        _copy_cached_catalog_icons(conn, game.id)
     return game.id, game.name, summary
 
 

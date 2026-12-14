@@ -283,7 +283,8 @@ def build_summary(conn: sqlite3.Connection, clock: Clock = utc_now) -> dict[str,
     ):
         platforms_by_game_sets.setdefault(int(row["game_id"]), set()).add(str(row["plat"]))
     for row in conn.execute(
-        "SELECT DISTINCT game_id, lower(platform) AS plat FROM achievements WHERE game_id IS NOT NULL AND platform IS NOT NULL AND trim(platform) != ''"
+        "SELECT DISTINCT game_id, lower(platform) AS plat FROM achievements "
+        "WHERE game_id IS NOT NULL AND platform IS NOT NULL AND trim(platform) != '' AND lower(platform) != 'local'"
     ):
         platforms_by_game_sets.setdefault(int(row["game_id"]), set()).add(str(row["plat"]))
     platforms_by_game: dict[int, list[str]] = {
@@ -1521,9 +1522,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     return
 
                 if route == "/api/actions/sync-icons":
-                    raw_limit = body.get("limit", 200)
-                    if isinstance(raw_limit, bool) or not isinstance(raw_limit, int) or not 1 <= raw_limit <= 500:
-                        raise ValueError("limit must be an integer between 1 and 500")
+                    raw_limit = body.get("limit")
+                    if raw_limit is not None:
+                        if isinstance(raw_limit, bool) or not isinstance(raw_limit, int) or not 1 <= raw_limit <= 10000:
+                            raise ValueError("limit must be an integer between 1 and 10000")
                     res = cache_icons_for_database(
                         conn,
                         cache_dir=self.server.db_path.parent / "cache" / "icons",

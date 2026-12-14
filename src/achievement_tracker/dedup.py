@@ -82,6 +82,9 @@ def deduplicate_catalog_rows(rows: Sequence[Mapping[str, Any]]) -> list[dict[str
     groups: list[list[dict[str, Any]]] = []
     # Map (game_id, norm_title) -> list of group indices (only for platform_import)
     index_by_key: dict[tuple[int, str], list[int]] = {}
+    # Map (game_id, ach_key.casefold()) -> group index (only for platform_import)
+    index_by_ach_key: dict[tuple[int, str], int] = {}
+    deferred_connectors: list[dict[str, Any]] = []
 
     for raw in rows:
         item = dict(raw)
@@ -95,6 +98,7 @@ def deduplicate_catalog_rows(rows: Sequence[Mapping[str, Any]]) -> list[dict[str
         source = str(item.get("source") or "")
         plat = (str(item.get("platform") or "").strip().lower()) or None
         norm_title = normalize_achievement_title(str(item.get("title") or ""))
+        raw_key = str(item.get("key") or "").strip().casefold()
 
         placed = False
         if source == "platform_import" and gid is not None and plat and norm_title:
@@ -107,14 +111,37 @@ def deduplicate_catalog_rows(rows: Sequence[Mapping[str, Any]]) -> list[dict[str
                 # Only collapse across DIFFERENT platforms (never collapse two trophies on the same platform).
                 if plat not in existing_plats:
                     groups[gidx].append(item)
+                    if raw_key:
+                        index_by_ach_key.setdefault((int(gid), raw_key), gidx)
                     placed = True
                     break
             if not placed:
                 gidx = len(groups)
                 groups.append([item])
                 index_by_key.setdefault(gkey, []).append(gidx)
+                if raw_key:
+                    index_by_ach_key.setdefault((int(gid), raw_key), gidx)
+        elif source == "game_connector" and gid is not None:
+            deferred_connectors.append(item)
         else:
             groups.append([item])
+
+    # Match game_connector rows (e.g., watched local achievements.json) onto their corresponding
+    # platform_import catalog card on the same game so they unlock that card instead of duplicating it,
+    # while always keeping honest connector_reported provenance when unlocked via connector.
+    for conn_item in deferred_connectors:
+        gid = int(conn_item["game_id"])
+        raw_key = str(conn_item.get("key") or "").strip().casefold()
+        norm_title = normalize_achievement_title(str(conn_item.get("title") or ""))
+        target_idx: int | None = None
+        if raw_key and (gid, raw_key) in index_by_ach_key:
+            target_idx = index_by_ach_key[(gid, raw_key)]
+        elif norm_title and (gid, norm_title) in index_by_key:
+            target_idx = index_by_key[(gid, norm_title)][0]
+        if target_idx is not None:
+            groups[target_idx].append(conn_item)
+        else:
+            groups.append([conn_item])
 
     merged: list[dict[str, Any]] = []
     for grp in groups:
@@ -126,20 +153,24 @@ def deduplicate_catalog_rows(rows: Sequence[Mapping[str, Any]]) -> list[dict[str
             merged.append(one)
             continue
 
-        primary = dict(min(grp, key=_pick_primary_rank))
+        # Prefer platform_import metadata (real title/icon/grade/platform tags), while keeping
+        # honest unlock provenance if unlocked only via game_connector.
+        pi_rows = [x for x in grp if str(x.get("source") or "") == "platform_import"]
+        primary = dict(min(pi_rows or grp, key=_pick_primary_rank))
         plats = sort_platforms(
             [
                 str(x.get("platform"))
-                for x in grp
-                if x.get("platform") and str(x.get("platform")).strip()
+                for x in (pi_rows or grp)
+                if x.get("platform") and str(x.get("platform")).strip() and str(x.get("platform")).strip().lower() != "local"
             ]
         )
         unlocked_rows = [x for x in grp if x["unlocked"]]
+        unlocked_pi = [x for x in unlocked_rows if str(x.get("source") or "") == "platform_import"]
         unlocked_plats = sort_platforms(
             [
                 str(x.get("platform"))
-                for x in unlocked_rows
-                if x.get("platform") and str(x.get("platform")).strip()
+                for x in unlocked_pi
+                if x.get("platform") and str(x.get("platform")).strip() and str(x.get("platform")).strip().lower() != "local"
             ]
         )
         primary["platforms"] = plats
@@ -147,13 +178,18 @@ def deduplicate_catalog_rows(rows: Sequence[Mapping[str, Any]]) -> list[dict[str
         primary["unlocked"] = bool(unlocked_rows)
 
         if unlocked_rows:
-            dated = [x for x in unlocked_rows if x.get("unlocked_at")]
-            earliest = min(dated, key=lambda x: str(x["unlocked_at"])) if dated else unlocked_rows[0]
+            # Prefer verified platform_import unlock over connector/self_reported when both exist.
+            verified_pi = [x for x in unlocked_pi if x.get("verification_level") != "self_reported"]
+            pool = verified_pi or unlocked_rows
+            dated = [x for x in pool if x.get("unlocked_at")]
+            earliest = min(dated, key=lambda x: str(x["unlocked_at"])) if dated else pool[0]
             primary["unlocked_at"] = earliest.get("unlocked_at")
             primary["verification_level"] = earliest.get("verification_level") or primary.get(
                 "verification_level"
             )
             primary["origin"] = earliest.get("origin") or primary.get("origin")
+            if earliest.get("source") == "game_connector":
+                primary["source"] = "game_connector"
         else:
             primary["unlocked_at"] = None
 

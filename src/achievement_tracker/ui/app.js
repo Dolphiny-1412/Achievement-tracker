@@ -1419,9 +1419,9 @@ function wireEvents() {
     const btn = e.currentTarget;
     const info = document.getElementById("sync-info");
     btn.disabled = true;
-    info.textContent = "Caching missing achievement icons...";
+    info.textContent = "Caching all missing achievement icons (this may take a moment)...";
     try {
-      const res = await postAction("/api/actions/sync-icons", { limit: 200 });
+      const res = await postAction("/api/actions/sync-icons", {});
       const msg = `Icons cached: ${res.downloaded} downloaded, ${res.already_cached} already cached, ${res.failed} failed.`;
       info.textContent = msg;
       showToast(msg, true);

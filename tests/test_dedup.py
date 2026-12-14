@@ -289,3 +289,81 @@ def test_four_platform_unified_tags_steam_psn_xbox_epic(tmp_path: Path) -> None:
     finally:
         conn.close()
 
+
+def test_watched_file_connector_unlock_merges_onto_catalog_card_with_cached_icon_and_rarity(
+    tmp_path: Path,
+) -> None:
+    from achievement_tracker.watchers import FileWatchSpec, sync_file_watch_spec
+
+    db_path = tmp_path / "tracker.db"
+    conn = open_database(db_path)
+    try:
+        gid = add_game(conn, "Drunken Goddess Reflux")
+        # Existing locked Steam catalog with cached icon_path and rarity_percent
+        record_imported_achievements(
+            conn,
+            game_id=gid,
+            items=[
+                ImportedAchievement(
+                    key="ACH_FIRST_TOAST",
+                    title="First Toast",
+                    description="Share a first toast.",
+                    achieved=False,
+                    platform="steam",
+                    rarity_percent=12.4,
+                ),
+                ImportedAchievement(
+                    key="ACH_99_ABV",
+                    title="99 ABV",
+                    description="Push a glass to 99 ABV.",
+                    achieved=False,
+                    platform="steam",
+                    rarity_percent=3.1,
+                ),
+            ],
+            source="platform_import",
+            origin="platform_import",
+            verification_level="platform_verified",
+            adapter_id="steam",
+        )
+        # Simulate already-cached local icons on the Steam catalog rows
+        conn.execute(
+            "UPDATE achievements SET icon_path = 'steam/aaaaaaaaaaaaaaaaaaaaaaaa.jpg' WHERE key = 'ACH_FIRST_TOAST'"
+        )
+        conn.execute(
+            "UPDATE achievements SET icon_path = 'steam/bbbbbbbbbbbbbbbbbbbbbbbb.jpg' WHERE key = 'ACH_99_ABV'"
+        )
+        conn.commit()
+
+        # Watched local achievements.json unlocks ACH_FIRST_TOAST
+        ach_json = tmp_path / "achievements.json"
+        ach_json.write_text(
+            json.dumps({"ACH_FIRST_TOAST": {"earned": True, "earned_time": 1734200000}}),
+            encoding="utf-8",
+        )
+        spec = FileWatchSpec(id="dgr", game="Drunken Goddess Reflux", file_path=ach_json, format="json_map")
+        synced = sync_file_watch_spec(conn, spec)
+        assert synced is not None and synced[2].newly_unlocked == 1
+
+        # Unified catalog must have 2 cards total (NOT 3!), with ACH_FIRST_TOAST unlocked via Connector,
+        # carrying cached icon, rarity 12.4% (Very Rare -> 60 XP), and Steam platform tag!
+        unified = build_achievements(conn, game_id=gid)
+        assert unified["catalog_total"] == 2
+        by_key = {a["key"]: a for a in unified["catalog"]}
+        first = by_key["ACH_FIRST_TOAST"]
+        assert first["unlocked"] is True
+        assert first["source"] == "game_connector"
+        assert first["verification_level"] == "connector_reported"
+        assert first["icon"] == "/api/icons/steam/aaaaaaaaaaaaaaaaaaaaaaaa.jpg"
+        assert first["rarity_percent"] == 12.4
+        assert first["xp"] == 60
+        assert first["platforms"] == ["steam"]
+
+        summary = build_summary(conn)
+        assert summary["games"][0]["achievement_total"] == 2
+        assert summary["games"][0]["unlock_count"] == 1
+        assert summary["games"][0]["platforms"] == ["steam"]
+        assert summary["profile_score"]["total_xp"] == 60
+    finally:
+        conn.close()
+

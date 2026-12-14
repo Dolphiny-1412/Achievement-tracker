@@ -242,7 +242,7 @@ def load_profile_score(
         vlevel = str(r["verification_level"]) if r.get("verification_level") else None
         eligible = is_xp_eligible(src, vlevel)
         if allowed is None or src in allowed:
-            if gid is not None and src in ("platform_import", "emulator"):
+            if gid is not None and src in ("platform_import", "emulator", "game_connector"):
                 game_totals[gid] = game_totals.get(gid, 0) + 1
                 if r["unlocked"] and eligible:
                     game_unlocked[gid] = game_unlocked.get(gid, 0) + 1
