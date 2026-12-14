@@ -390,3 +390,71 @@ def test_cli_import_steam_all_falls_back_to_schema_on_per_game_privacy(
     assert "1 synced" in out
     assert "1 private/unowned (catalog only)" in out
     assert "2 definitions, 1 newly unlocked" in out
+
+
+def test_search_steam_app_by_title_and_cli_match_steam_catalog(tmp_path: Path, monkeypatch, capsys) -> None:
+    from achievement_tracker import cli as cli_mod
+    from achievement_tracker.adapters.steam import SteamStoreMatch, search_steam_app_by_title
+    from achievement_tracker.db import open_database
+    from achievement_tracker.plugins import ImportedAchievement
+    from achievement_tracker.registry import list_external_ids
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    # Disabled by default
+    with pytest.raises(PluginDisabledError):
+        search_steam_app_by_title("Drunken Goddess Reflux", data_dir=data_dir)
+
+    set_plugin_enabled(data_dir, "steam", True)
+    fake = FakeFetcher(
+        {
+            "storesearch": HttpResponse(
+                status=200,
+                body=json.dumps(
+                    {
+                        "items": [
+                            {"type": "app", "id": 4150720, "name": "Drunken Goddess Reflux™"},
+                            {"type": "app", "id": 9999999, "name": "Drunken Goddess Reflux 2"},
+                        ]
+                    }
+                ).encode("utf-8"),
+            )
+        }
+    )
+    hit = search_steam_app_by_title("Drunken Goddess Reflux v1.0.2", data_dir=data_dir, fetcher=fake)
+    assert hit == SteamStoreMatch(app_id="4150720", name="Drunken Goddess Reflux™")
+
+    # Rejects non-exact matches (never mis-links a sequel)
+    assert search_steam_app_by_title("Unrelated Title", data_dir=data_dir, fetcher=fake) is None
+
+    # CLI match-steam-catalog --sync-schemas
+    db_file = data_dir / "tracker.db"
+    conn = open_database(db_file)
+    try:
+        gid = add_game(conn, "Anomalous Coffee Machine")
+    finally:
+        conn.close()
+
+    monkeypatch.setenv("STEAM_API_KEY", "b" * 32)
+    monkeypatch.setattr(
+        cli_mod,
+        "search_steam_app_by_title",
+        lambda name, *, data_dir: SteamStoreMatch(app_id="3210000", name=name),
+    )
+    monkeypatch.setattr(
+        cli_mod,
+        "fetch_steam_schema_only",
+        lambda *, api_key, app_id, data_dir: [
+            ImportedAchievement("CUP_1", "Cup of Word", "Discover your first word.", False, platform="steam")
+        ],
+    )
+    assert cli_main(["--db", str(db_file), "match-steam-catalog", "--sync-schemas"]) == 0
+    out = capsys.readouterr().out
+    assert "linked Anomalous Coffee Machine -> steam:3210000 (1 achievements)" in out
+    conn = open_database(db_file)
+    try:
+        links = list_external_ids(conn, game_id=gid)
+        assert [(e.platform, e.external_id) for e in links] == [("steam", "3210000")]
+    finally:
+        conn.close()
+

@@ -11,6 +11,8 @@ a Steam profile with *My Profile* and *Game details* set to Public.
 
 from __future__ import annotations
 
+import re
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -20,8 +22,76 @@ from ..plugins import BUILTIN_MANIFESTS, ImportedAchievement, require_plugin_ena
 from . import AdapterError, HttpFetcher, PrivacyBlockedError, UrllibFetcher, parse_json_body
 
 STEAM_HOST = "api.steampowered.com"
+STEAM_STORE_HOST = "store.steampowered.com"
 _SCHEMA_URL = f"https://{STEAM_HOST}/ISteamUserStats/GetSchemaForGame/v2/"
 _PLAYER_URL = f"https://{STEAM_HOST}/ISteamUserStats/GetPlayerAchievements/v1/"
+_STORE_SEARCH_URL = f"https://{STEAM_STORE_HOST}/api/storesearch/"
+_VERSION_SUFFIX_RE = re.compile(r"\s+v?\d+(?:\.\d+)+$", re.IGNORECASE)
+_PUNCT_RE = re.compile(r"[^a-z0-9]+")
+
+
+@dataclass(frozen=True)
+class SteamStoreMatch:
+    app_id: str
+    name: str
+
+
+def _norm_store_title(title: str) -> str:
+    cleaned = title.replace("™", "").replace("®", "").replace("©", "").strip()
+    cleaned = _VERSION_SUFFIX_RE.sub("", cleaned).strip()
+    return _PUNCT_RE.sub(" ", cleaned.casefold()).strip()
+
+
+def search_steam_app_by_title(
+    title: str,
+    *,
+    data_dir: Path,
+    fetcher: HttpFetcher | None = None,
+) -> SteamStoreMatch | None:
+    """Look up an exact normalized title match on Steam's public Store Search API.
+
+    Strictly read-only and requires the ``steam`` plugin to be enabled so
+    offline-first guarantees are never broken unexpectedly.
+    """
+    require_plugin_enabled(
+        BUILTIN_MANIFESTS["steam"],
+        data_dir=data_dir,
+        required_permission="network:steam",
+    )
+    want = _norm_store_title(title)
+    if not want:
+        return None
+    query_term = _VERSION_SUFFIX_RE.sub("", title.replace("™", "").replace("®", "").strip()).strip()
+    http = fetcher or UrllibFetcher(frozenset({STEAM_STORE_HOST}))
+    url = f"{_STORE_SEARCH_URL}?{urlencode({'term': query_term, 'l': 'english', 'cc': 'US'})}"
+    resp = http.get(url)
+    if resp.status != 200:
+        raise AdapterError(f"Steam Store Search returned HTTP {resp.status}")
+    data = parse_json_body(resp)
+    raw_items = data.get("items") or []
+    if not isinstance(raw_items, list):
+        return None
+
+    exact: list[SteamStoreMatch] = []
+    seen_ids: set[str] = set()
+    for entry in raw_items:
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("type") not in (None, "app"):
+            continue
+        raw_id = entry.get("id")
+        raw_name = entry.get("name")
+        if raw_id is None or not isinstance(raw_name, str):
+            continue
+        aid = str(raw_id).strip()
+        if not aid.isdigit() or aid in seen_ids:
+            continue
+        if _norm_store_title(raw_name) == want:
+            seen_ids.add(aid)
+            exact.append(SteamStoreMatch(app_id=aid, name=raw_name.strip()))
+    if len(exact) == 1:
+        return exact[0]
+    return None
 
 
 def _validate_id(value: str | int, label: str) -> str:

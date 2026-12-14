@@ -20,7 +20,11 @@ from . import __version__
 from .adapters import AdapterError, PrivacyBlockedError
 from .adapters.psn import import_psn_json_file, sync_psn_account
 from .adapters.retroachievements import fetch_retroachievements
-from .adapters.steam import fetch_steam_achievements, fetch_steam_schema_only
+from .adapters.steam import (
+    fetch_steam_achievements,
+    fetch_steam_schema_only,
+    search_steam_app_by_title,
+)
 from .backup import BackupError, backup_database, restore_database, write_export_json
 from .credentials import KNOWN_SECRETS, CredentialError, default_credential_store, resolve_secret
 from .db import SchemaTooNewError, open_database, schema_version, transaction
@@ -245,6 +249,16 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("sync-steam-schemas", help="fetch official Steam achievement titles, descriptions & icon URLs for linked games")
     p.add_argument("--game", help="only this game (name or alias)")
     p.add_argument("--cache-icons", action="store_true", help="also download achievement icons into local cache")
+
+    p = sub.add_parser(
+        "match-steam-catalog",
+        help="opt-in: match unlinked local folder games to official Steam AppIDs and optionally fetch achievement schemas & icons",
+    )
+    p.add_argument("--game", help="only match this registered game (name or alias)")
+    p.add_argument("--limit", type=int, default=None, help="maximum unlinked games to look up in this run")
+    p.add_argument("--dry-run", action="store_true", help="print matches without linking or fetching schemas")
+    p.add_argument("--sync-schemas", action="store_true", help="also fetch real Steam achievement titles, descriptions & hidden flags")
+    p.add_argument("--cache-icons", action="store_true", help="also download achievement icons locally (with --sync-schemas)")
 
     p = sub.add_parser("import-ra", help="read-only import of RetroAchievements (requires enabled retroachievements plugin)")
     p.add_argument("--game", required=True, help="registered game name or alias")
@@ -1861,6 +1875,99 @@ def _cmd_tray(args, db_path: Path, factory: ProviderFactory) -> int:
     return 0
 
 
+def _cmd_match_steam_catalog(args, db_path: Path, _factory) -> int:
+    import time
+
+    api_key = resolve_secret("steam_api_key") if args.sync_schemas else None
+    if args.sync_schemas and not api_key:
+        raise CredentialError("STEAM_API_KEY is not configured; run 'achievement-tracker secret set steam_api_key'")
+
+    conn = open_database(db_path)
+    try:
+        if args.game:
+            target = find_game(conn, args.game)
+            if target is None:
+                raise RegistryError(f"no game named {args.game!r}")
+            candidates = [target]
+        else:
+            candidates = list_games(conn)
+
+        unlinked = [
+            g
+            for g in candidates
+            if not any(e.platform == "steam" for e in list_external_ids(conn, game_id=g.id))
+        ]
+        if args.limit is not None:
+            unlinked = unlinked[: max(0, args.limit)]
+        if not unlinked:
+            print("no unlinked games to match")
+            return 0
+
+        matched = 0
+        unmatched = 0
+        total_defs = 0
+        for idx, g in enumerate(unlinked):
+            if idx > 0:
+                time.sleep(0.2)
+            try:
+                hit = search_steam_app_by_title(g.name, data_dir=db_path.parent)
+            except AdapterError as exc:
+                print(f"  skipped {g.name!r}: {exc}", file=sys.stderr)
+                unmatched += 1
+                continue
+            if hit is None:
+                unmatched += 1
+                continue
+            matched += 1
+            if args.dry_run:
+                print(f"[dry-run] {g.name} -> steam:{hit.app_id} ({hit.name})")
+                continue
+            try:
+                set_external_id(conn, g.id, "steam", hit.app_id)
+            except RegistryError:
+                # AppID already linked to another duplicate game entry
+                print(f"  already linked elsewhere: {g.name} (steam:{hit.app_id})")
+                continue
+            line = f"linked {g.name} -> steam:{hit.app_id}"
+            if args.sync_schemas and api_key:
+                try:
+                    items = fetch_steam_schema_only(
+                        api_key=api_key, app_id=hit.app_id, data_dir=db_path.parent
+                    )
+                    if items:
+                        s = record_imported_achievements(
+                            conn,
+                            game_id=g.id,
+                            items=items,
+                            source="platform_import",
+                            origin="platform_import",
+                            verification_level="platform_verified",
+                            adapter_id="steam",
+                        )
+                        total_defs += s.definitions_seen
+                        line += f" ({s.definitions_seen} achievements)"
+                    else:
+                        line += " (0 Steam achievements)"
+                except AdapterError as exc:
+                    line += f" (schema error: {exc})"
+            print(line, flush=True)
+
+        print(
+            f"-- checked {len(unlinked)} unlinked game(s): "
+            f"{matched} matched, {unmatched} unmatched"
+            + (f", {total_defs} achievement definitions imported" if args.sync_schemas and not args.dry_run else "")
+        )
+        if args.cache_icons and not args.dry_run and matched > 0:
+            c = cache_icons_for_database(conn, db_path.parent / "cache" / "icons", platform="steam")
+            print(
+                f"icons cached: {c.downloaded} downloaded, "
+                f"{c.already_cached} already cached, {c.failed} failed"
+            )
+    finally:
+        conn.close()
+    return 0
+
+
 _COMMANDS = {
     "add-game": _cmd_add_game,
     "link-game": _cmd_link_game,
@@ -1886,6 +1993,7 @@ _COMMANDS = {
     "import-steam": _cmd_import_steam,
     "import-steam-local": _cmd_import_steam_local,
     "sync-steam-schemas": _cmd_sync_steam_schemas,
+    "match-steam-catalog": _cmd_match_steam_catalog,
     "import-ra": _cmd_import_ra,
     "import-psn": _cmd_import_psn,
     "import-shadps4": _cmd_import_shadps4,
