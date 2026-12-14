@@ -21,10 +21,27 @@ from __future__ import annotations
 
 import re
 import sqlite3
+import unicodedata
 from typing import Any, Mapping, Sequence
 
 _PUNCT_RE = re.compile(r"[^a-z0-9]+")
 _GRADE_RANK = {"platinum": 0, "gold": 1, "silver": 2, "bronze": 3}
+_PLATFORM_ORDER: Mapping[str, int] = {
+    "steam": 0,
+    "psn": 1,
+    "xbox": 2,
+    "epic": 3,
+    "gog": 4,
+    "retroachievements": 5,
+    "ps4": 6,
+    "ps3": 7,
+}
+
+
+def sort_platforms(platforms: Sequence[str]) -> list[str]:
+    """Return deduplicated lowercase platform codes in consistent display order."""
+    unique = {str(p).strip().lower() for p in platforms if p and str(p).strip()}
+    return sorted(unique, key=lambda p: (_PLATFORM_ORDER.get(p, 99), p))
 
 
 def normalize_achievement_title(title: str | None) -> str:
@@ -40,6 +57,8 @@ def normalize_achievement_title(title: str | None) -> str:
         .replace("®", "")
         .replace("©", "")
     )
+    # Fold accented Latin characters (e.g., É -> E) so PSN/Steam/Xbox/Epic titles match reliably.
+    s = unicodedata.normalize("NFKD", s).encode("ascii", "ignore").decode("ascii")
     return _PUNCT_RE.sub(" ", s.casefold()).strip()
 
 
@@ -108,20 +127,20 @@ def deduplicate_catalog_rows(rows: Sequence[Mapping[str, Any]]) -> list[dict[str
             continue
 
         primary = dict(min(grp, key=_pick_primary_rank))
-        plats = sorted(
-            {
-                str(x.get("platform")).strip().lower()
+        plats = sort_platforms(
+            [
+                str(x.get("platform"))
                 for x in grp
                 if x.get("platform") and str(x.get("platform")).strip()
-            }
+            ]
         )
         unlocked_rows = [x for x in grp if x["unlocked"]]
-        unlocked_plats = sorted(
-            {
-                str(x.get("platform")).strip().lower()
+        unlocked_plats = sort_platforms(
+            [
+                str(x.get("platform"))
                 for x in unlocked_rows
                 if x.get("platform") and str(x.get("platform")).strip()
-            }
+            ]
         )
         primary["platforms"] = plats
         primary["unlocked_platforms"] = unlocked_plats

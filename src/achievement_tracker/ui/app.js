@@ -34,11 +34,31 @@ const SOURCE_BADGE_SHORT = {
 const PLATFORM_LABELS = {
   steam: "Steam",
   psn: "PSN",
-  retroachievements: "RA",
   xbox: "Xbox",
-  gog: "GOG",
   epic: "Epic",
+  gog: "GOG",
+  retroachievements: "RA",
+  ps4: "PS4",
+  ps3: "PS3",
 };
+
+function appendPlatformTags(container, platforms, unlockedPlatforms) {
+  const list = Array.isArray(platforms) ? platforms.filter(Boolean) : [];
+  if (list.length === 0) return;
+  const earnedSet = new Set(Array.isArray(unlockedPlatforms) ? unlockedPlatforms : []);
+  const multi = list.length > 1;
+  const wrap = el("span", null, "plat-tags");
+  for (const raw of list) {
+    const p = String(raw).toLowerCase();
+    const label = PLATFORM_LABELS[p] || p.toUpperCase();
+    const earned = earnedSet.has(p);
+    const text = multi && earned ? `${label} ✓` : label;
+    const tag = el("span", text, `badge plat-${p}${earned ? " plat-earned" : ""}`);
+    tag.title = earned ? `Unlocked on ${label}` : `Available on ${label}`;
+    wrap.appendChild(tag);
+  }
+  container.appendChild(wrap);
+}
 
 const state = {
   csrfToken: null,
@@ -179,6 +199,13 @@ function drainUnlockPopupQueue() {
   meta.appendChild(
     el("span", SOURCE_LABELS[evt.source] || evt.source || "Tracker", `badge src-${evt.source || "tracker_auto"}`)
   );
+  const evtPlats =
+    Array.isArray(evt.platforms) && evt.platforms.length > 0
+      ? evt.platforms
+      : evt.platform
+        ? [evt.platform]
+        : [];
+  appendPlatformTags(meta, evtPlats, evt.platform ? [evt.platform] : evtPlats);
   if (grade) {
     meta.appendChild(el("span", grade.toUpperCase(), `badge grade-${grade}`));
   }
@@ -500,6 +527,17 @@ function renderOverview() {
         body.appendChild(el("div", u.title, "recent-title"));
         const sub = `${u.game_name || "Global"}${u.grade ? " · " + u.grade.toUpperCase() : ""}`;
         body.appendChild(el("div", sub, "small muted"));
+        const rPlats =
+          Array.isArray(u.platforms) && u.platforms.length > 0
+            ? u.platforms
+            : u.platform
+              ? [u.platform]
+              : [];
+        if (rPlats.length > 0) {
+          const rMeta = el("div", null, "ach-meta");
+          appendPlatformTags(rMeta, rPlats, u.unlocked_platforms || []);
+          body.appendChild(rMeta);
+        }
         card.appendChild(body);
         card.addEventListener("click", () => {
           if (u.game_id !== null && u.game_id !== undefined) openGameAchievements(u.game_id);
@@ -668,11 +706,7 @@ function renderAchievements() {
             : u.platform
               ? [u.platform]
               : [];
-        for (const p of plats) {
-          if (PLATFORM_LABELS[p]) {
-            meta.appendChild(el("span", PLATFORM_LABELS[p], `badge plat-${p}`));
-          }
-        }
+        appendPlatformTags(meta, plats, u.unlocked_platforms || []);
         if (u.grade) {
           meta.appendChild(el("span", u.grade.toUpperCase(), `badge grade-${u.grade}`));
         }

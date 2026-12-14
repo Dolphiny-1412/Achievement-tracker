@@ -640,9 +640,23 @@ tr:last-child td { border-bottom: none; }
   border: 1px solid var(--line);
   background: var(--panel-alt);
 }
+.plat-tags { display: inline-flex; gap: 4px; flex-wrap: wrap; align-items: center; }
 .badge.plat-steam { color: var(--accent); border-color: rgba(79, 163, 255, 0.45); }
+.badge.plat-steam.plat-earned { background: rgba(79, 163, 255, 0.16); border-color: rgba(79, 163, 255, 0.72); }
 .badge.plat-psn { color: var(--psn); border-color: rgba(124, 138, 255, 0.5); }
+.badge.plat-psn.plat-earned { background: rgba(124, 138, 255, 0.18); border-color: rgba(124, 138, 255, 0.75); }
 .badge.plat-xbox { color: var(--xbox); border-color: rgba(69, 214, 120, 0.5); }
+.badge.plat-xbox.plat-earned { background: rgba(69, 214, 120, 0.16); border-color: rgba(69, 214, 120, 0.75); }
+.badge.plat-epic { color: #e2e8f0; border-color: rgba(203, 213, 225, 0.48); }
+.badge.plat-epic.plat-earned { background: rgba(226, 232, 240, 0.15); border-color: rgba(226, 232, 240, 0.75); }
+.badge.plat-gog { color: #c084fc; border-color: rgba(192, 132, 252, 0.48); }
+.badge.plat-gog.plat-earned { background: rgba(192, 132, 252, 0.16); border-color: rgba(192, 132, 252, 0.75); }
+.badge.plat-retroachievements { color: var(--warn); border-color: rgba(247, 201, 72, 0.5); }
+.badge.plat-retroachievements.plat-earned { background: rgba(247, 201, 72, 0.15); border-color: rgba(247, 201, 72, 0.75); }
+.badge.plat-ps4 { color: #60a5fa; border-color: rgba(96, 165, 250, 0.5); }
+.badge.plat-ps4.plat-earned { background: rgba(96, 165, 250, 0.16); border-color: rgba(96, 165, 250, 0.75); }
+.badge.plat-ps3 { color: #818cf8; border-color: rgba(129, 140, 248, 0.5); }
+.badge.plat-ps3.plat-earned { background: rgba(129, 140, 248, 0.16); border-color: rgba(129, 140, 248, 0.75); }
 .badge.src-tracker_auto { color: var(--accent); border-color: rgba(79, 163, 255, 0.5); }
 .badge.src-game_connector { color: var(--purple); border-color: rgba(184, 140, 255, 0.5); }
 .badge.src-tracker_manual { color: var(--warn); border-color: rgba(247, 201, 72, 0.5); }

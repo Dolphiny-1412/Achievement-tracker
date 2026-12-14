@@ -37,7 +37,12 @@ from .adapters.steam import auto_enrich_game_catalogs, sync_steam_rarity_for_dat
 from .backup import BackupError, backup_database
 from .credentials import KNOWN_SECRETS, resolve_secret
 from .db import open_database, transaction
-from .dedup import deduplicate_catalog_rows, load_deduplicated_achievements
+from .dedup import (
+    deduplicate_catalog_rows,
+    load_deduplicated_achievements,
+    normalize_achievement_title,
+    sort_platforms,
+)
 from .discovery import (
     DEFAULT_FOLDER_EXCLUDED_PROCESSES,
     _read_local_steam_appid,
@@ -245,6 +250,7 @@ def build_summary(conn: sqlite3.Connection, clock: Clock = utc_now) -> dict[str,
                 "source": r["source"],
                 "platform": r["platform"],
                 "platforms": r.get("platforms", []),
+                "unlocked_platforms": r.get("unlocked_platforms", []),
                 "grade": r["grade"],
                 "rarity_percent": r.get("rarity_percent"),
                 "xp": xp_for_achievement(r["grade"], r.get("rarity_percent")),
@@ -253,11 +259,18 @@ def build_summary(conn: sqlite3.Connection, clock: Clock = utc_now) -> dict[str,
             }
         )
 
-    platforms_by_game: dict[int, list[str]] = {}
+    platforms_by_game_sets: dict[int, set[str]] = {}
     for row in conn.execute(
-        "SELECT DISTINCT game_id, lower(platform) AS plat FROM game_external_ids ORDER BY plat"
+        "SELECT DISTINCT game_id, lower(platform) AS plat FROM game_external_ids WHERE platform IS NOT NULL"
     ):
-        platforms_by_game.setdefault(int(row["game_id"]), []).append(str(row["plat"]))
+        platforms_by_game_sets.setdefault(int(row["game_id"]), set()).add(str(row["plat"]))
+    for row in conn.execute(
+        "SELECT DISTINCT game_id, lower(platform) AS plat FROM achievements WHERE game_id IS NOT NULL AND platform IS NOT NULL AND trim(platform) != ''"
+    ):
+        platforms_by_game_sets.setdefault(int(row["game_id"]), set()).add(str(row["plat"]))
+    platforms_by_game: dict[int, list[str]] = {
+        gid: sort_platforms(list(pset)) for gid, pset in platforms_by_game_sets.items()
+    }
 
     sessions_by_game: dict[int, list[sqlite3.Row]] = {}
     for srow in conn.execute(
@@ -469,10 +482,47 @@ def build_achievements(
         )
 
     if single_platform:
+        # Preserve exact per-platform rows & unlock state while still tagging all sibling
+        # platforms that share the same official achievement (e.g., Steam + PSN + Xbox + Epic).
+        sibling_plats: dict[tuple[int, str], set[str]] = {}
+        sibling_unlocked: dict[tuple[int, str], set[str]] = {}
+        game_ids_in_scope = sorted(
+            {
+                int(p_item["game_id"])
+                for p_item in prepared
+                if p_item["source"] == "platform_import" and p_item["game_id"] is not None
+            }
+        )
+        if game_ids_in_scope:
+            placeholders = ",".join("?" for _ in game_ids_in_scope)
+            for srow in conn.execute(
+                f"""
+                SELECT a.game_id, a.title, lower(a.platform) AS plat, u.unlocked_at
+                FROM achievements a
+                LEFT JOIN achievement_unlocks u ON u.achievement_id = a.id
+                WHERE a.source = 'platform_import'
+                  AND a.platform IS NOT NULL AND trim(a.platform) != ''
+                  AND a.game_id IN ({placeholders})
+                """,
+                game_ids_in_scope,
+            ):
+                nt = normalize_achievement_title(str(srow["title"] or ""))
+                if not nt:
+                    continue
+                skey = (int(srow["game_id"]), nt)
+                sp = str(srow["plat"]).strip().lower()
+                sibling_plats.setdefault(skey, set()).add(sp)
+                if srow["unlocked_at"] is not None:
+                    sibling_unlocked.setdefault(skey, set()).add(sp)
         for p_item in prepared:
             plat = (str(p_item["platform"] or "").strip().lower()) or None
-            p_item["platforms"] = [plat] if plat else []
-            p_item["unlocked_platforms"] = [plat] if (plat and p_item["unlocked"]) else []
+            if p_item["source"] == "platform_import" and p_item["game_id"] is not None and plat:
+                skey = (int(p_item["game_id"]), normalize_achievement_title(str(p_item["title"] or "")))
+                p_item["platforms"] = sort_platforms(list(sibling_plats.get(skey, {plat})))
+                p_item["unlocked_platforms"] = sort_platforms(list(sibling_unlocked.get(skey, set())))
+            else:
+                p_item["platforms"] = [plat] if plat else []
+                p_item["unlocked_platforms"] = [plat] if (plat and p_item["unlocked"]) else []
         unified = prepared
     else:
         unified = deduplicate_catalog_rows(prepared)
@@ -774,27 +824,56 @@ def build_v1_events(
         """,
         params,
     ).fetchall()
-    events = [
-        {
-            "achievement_id": int(r["id"]),
-            "game_id": int(r["game_id"]) if r["game_id"] is not None else None,
-            "game_name": r["game_name"],
-            "key": r["key"],
-            "title": r["title"],
-            "description": r["description"],
-            "source": r["source"],
-            "platform": r["platform"],
-            "grade": r["grade"],
-            "rarity_percent": r["rarity_percent"],
-            "xp": xp_for_achievement(r["grade"], r["rarity_percent"]),
-            "icon": _local_icon_route(r["icon_path"]),
-            "unlocked_at": r["unlocked_at"],
-            "recorded_at": r["recorded_at"],
-            "verification_level": r["verification_level"],
-            "origin": r["origin"],
-        }
-        for r in rows
-    ]
+    event_gids = sorted(
+        {int(r["game_id"]) for r in rows if r["source"] == "platform_import" and r["game_id"] is not None}
+    )
+    event_plats_map: dict[tuple[int, str], set[str]] = {}
+    if event_gids:
+        placeholders = ",".join("?" for _ in event_gids)
+        for prow in conn.execute(
+            f"""
+            SELECT game_id, title, lower(platform) AS plat
+            FROM achievements
+            WHERE source = 'platform_import'
+              AND platform IS NOT NULL AND trim(platform) != ''
+              AND game_id IN ({placeholders})
+            """,
+            event_gids,
+        ):
+            nt = normalize_achievement_title(str(prow["title"] or ""))
+            if nt:
+                event_plats_map.setdefault((int(prow["game_id"]), nt), set()).add(str(prow["plat"]))
+
+    events = []
+    for r in rows:
+        plat = (str(r["platform"] or "").strip().lower()) or None
+        gid = int(r["game_id"]) if r["game_id"] is not None else None
+        if r["source"] == "platform_import" and gid is not None and plat:
+            skey = (gid, normalize_achievement_title(str(r["title"] or "")))
+            plats = sort_platforms(list(event_plats_map.get(skey, {plat})))
+        else:
+            plats = [plat] if plat else []
+        events.append(
+            {
+                "achievement_id": int(r["id"]),
+                "game_id": gid,
+                "game_name": r["game_name"],
+                "key": r["key"],
+                "title": r["title"],
+                "description": r["description"],
+                "source": r["source"],
+                "platform": r["platform"],
+                "platforms": plats,
+                "grade": r["grade"],
+                "rarity_percent": r["rarity_percent"],
+                "xp": xp_for_achievement(r["grade"], r["rarity_percent"]),
+                "icon": _local_icon_route(r["icon_path"]),
+                "unlocked_at": r["unlocked_at"],
+                "recorded_at": r["recorded_at"],
+                "verification_level": r["verification_level"],
+                "origin": r["origin"],
+            }
+        )
     cursor = events[-1]["recorded_at"] if events else (since.strip() if since and since.strip() else to_iso(clock()))
     return {
         "api_version": 1,
