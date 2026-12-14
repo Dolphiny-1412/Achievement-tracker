@@ -26,6 +26,23 @@ from typing import Any, Mapping, Sequence
 
 _PUNCT_RE = re.compile(r"[^a-z0-9]+")
 _GRADE_RANK = {"platinum": 0, "gold": 1, "silver": 2, "bronze": 3}
+
+
+def _apply_effective_grade(item: dict[str, Any]) -> None:
+    """Fill rarity-derived Gold/Silver/Bronze grade when no official grade exists."""
+    raw = str(item.get("grade") or "").strip().lower() or None
+    if raw in _GRADE_RANK:
+        item["grade"] = raw
+        item["grade_inferred"] = False
+        return
+    rp = item.get("rarity_percent")
+    if rp is not None:
+        pct = float(rp)
+        item["grade"] = "gold" if pct < 10.0 else ("silver" if pct < 35.0 else "bronze")
+        item["grade_inferred"] = True
+    else:
+        item["grade"] = None
+        item["grade_inferred"] = False
 _PLATFORM_ORDER: Mapping[str, int] = {
     "psn": 0,
     "steam": 1,
@@ -186,6 +203,7 @@ def deduplicate_catalog_rows(rows: Sequence[Mapping[str, Any]]) -> list[dict[str
             plat = (str(one.get("platform") or "").strip().lower()) or None
             one["platforms"] = [plat] if plat else []
             one["unlocked_platforms"] = [plat] if (plat and one["unlocked"]) else []
+            _apply_effective_grade(one)
             merged.append(one)
             continue
 
@@ -246,6 +264,8 @@ def deduplicate_catalog_rows(rows: Sequence[Mapping[str, Any]]) -> list[dict[str
         ]
         if rarities:
             primary["rarity_percent"] = round(min(rarities), 2)
+
+        _apply_effective_grade(primary)
 
         # Best non-empty description
         descs = [str(x["description"]).strip() for x in grp if x.get("description") and str(x["description"]).strip()]

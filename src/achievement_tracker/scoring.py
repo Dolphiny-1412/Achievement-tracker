@@ -62,6 +62,7 @@ class UnlockScoreInput:
     game_id: int | None = None
     rarity_percent: float | None = None
     verification_level: str | None = None
+    grade_inferred: bool = False
 
 
 def is_xp_eligible(source: str, verification_level: str | None = None) -> bool:
@@ -120,6 +121,34 @@ def rank_for_level(level: int) -> str:
         if lvl >= threshold:
             return name
     return "Explorer"
+
+
+def grade_from_rarity(rarity_percent: float | None) -> str | None:
+    """Derive a trophy grade from global unlock % when a platform has no native grades (e.g. Steam).
+
+    Cutoffs:
+    * ``< 10.0%`` -> ``gold`` (matches Steam's Rare threshold)
+    * ``< 35.0%`` -> ``silver``
+    * ``>= 35.0%`` -> ``bronze``
+    """
+    if rarity_percent is None:
+        return None
+    pct = float(rarity_percent)
+    if pct < 10.0:
+        return "gold"
+    if pct < 35.0:
+        return "silver"
+    return "bronze"
+
+
+def effective_grade(grade: str | None, rarity_percent: float | None = None) -> tuple[str | None, bool]:
+    """Return ``(grade, is_inferred)``. Official grades always take precedence over rarity."""
+    if grade and grade.strip().lower() in GRADE_POINTS:
+        return grade.strip().lower(), False
+    derived = grade_from_rarity(rarity_percent)
+    if derived is not None:
+        return derived, True
+    return None, False
 
 
 def points_for_grade(grade: str | None) -> int:
@@ -184,8 +213,9 @@ def compute_profile_score(
     for u in unlocks:
         if allowed is not None and u.source not in allowed:
             continue
+        xp_grade = None if u.grade_inferred else u.grade
         pts = (
-            xp_for_achievement(u.grade, u.rarity_percent)
+            xp_for_achievement(xp_grade, u.rarity_percent)
             if is_xp_eligible(u.source, u.verification_level)
             else 0
         )
@@ -255,6 +285,7 @@ def load_profile_score(
                     game_id=gid,
                     rarity_percent=float(r["rarity_percent"]) if r.get("rarity_percent") is not None else None,
                     verification_level=vlevel,
+                    grade_inferred=bool(r.get("grade_inferred")),
                 )
             )
 

@@ -372,6 +372,55 @@ def test_watched_file_connector_unlock_merges_onto_catalog_card_with_cached_icon
         assert summary["games"][0]["unlock_count"] == 1
         assert summary["games"][0]["platforms"] == ["steam"]
         assert summary["profile_score"]["total_xp"] == 60
+        # 12.4% rarity -> derived Silver trophy grade (not double-counting XP!)
+        assert first["grade"] == "silver"
+        assert first["grade_inferred"] is True
+        assert summary["trophy_grades"]["silver"] == 1
+    finally:
+        conn.close()
+
+
+def test_steam_rarity_based_trophy_grading_preserves_official_psn_grades(tmp_path: Path) -> None:
+    db_path = tmp_path / "tracker.db"
+    conn = open_database(db_path)
+    try:
+        gid = add_game(conn, "Phantom Blade Zero")
+        record_imported_achievements(
+            conn,
+            game_id=gid,
+            items=[
+                ImportedAchievement("S_GOLD", "No-Hit Boss", None, True, platform="steam", rarity_percent=4.2),
+                ImportedAchievement("S_SILVER", "Blade Master", None, True, platform="steam", rarity_percent=18.5),
+                ImportedAchievement("S_BRONZE", "First Blood", None, True, platform="steam", rarity_percent=62.0),
+                ImportedAchievement("S_NONE", "Unrated Yet", None, False, platform="steam", rarity_percent=None),
+                # Official PSN Bronze even with 2.0% rarity must NEVER be overwritten to Gold!
+                ImportedAchievement("P_BRONZE", "Rare PSN Bronze", None, True, platform="psn", grade="bronze", rarity_percent=2.0),
+            ],
+            source="platform_import",
+            origin="platform_import",
+            verification_level="platform_verified",
+            adapter_id="steam",
+        )
+        cat = {a["key"]: a for a in build_achievements(conn, game_id=gid)["catalog"]}
+        assert (cat["S_GOLD"]["grade"], cat["S_GOLD"]["grade_inferred"]) == ("gold", True)
+        assert (cat["S_SILVER"]["grade"], cat["S_SILVER"]["grade_inferred"]) == ("silver", True)
+        assert (cat["S_BRONZE"]["grade"], cat["S_BRONZE"]["grade_inferred"]) == ("bronze", True)
+        assert (cat["S_NONE"]["grade"], cat["S_NONE"]["grade_inferred"]) == (None, False)
+        assert (cat["P_BRONZE"]["grade"], cat["P_BRONZE"]["grade_inferred"]) == ("bronze", False)
+
+        # XP does not double-dip on inferred grades: S_GOLD (<5%) = 120 XP (not 270!)
+        assert cat["S_GOLD"]["xp"] == 120
+        assert cat["S_SILVER"]["xp"] == 35
+        assert cat["S_BRONZE"]["xp"] == 15
+
+        # Live event feed carries derived grades for tiered unlock sounds!
+        evts = {e["key"]: e for e in build_v1_events(conn)["events"]}
+        assert evts["S_GOLD"]["grade"] == "gold" and evts["S_GOLD"]["grade_inferred"] is True
+        assert evts["S_SILVER"]["grade"] == "silver"
+        assert evts["S_BRONZE"]["grade"] == "bronze"
+
+        summary = build_summary(conn)
+        assert summary["trophy_grades"] == {"platinum": 0, "gold": 1, "silver": 1, "bronze": 2}
     finally:
         conn.close()
 

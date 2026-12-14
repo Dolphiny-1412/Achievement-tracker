@@ -87,7 +87,7 @@ from .registry import (
 )
 from .rules import compute_rule_progress, load_default_rules
 from .rpcs3 import RPCS3Error, discover_rpcs3_trophy_dirs, sync_rpcs3_trophy_dir
-from .scoring import is_xp_eligible, load_profile_score, xp_for_achievement
+from .scoring import effective_grade, is_xp_eligible, load_profile_score, xp_for_achievement
 from .shadps4 import (
     ShadPS4Error,
     default_shadps4_roots,
@@ -293,9 +293,10 @@ def build_summary(conn: sqlite3.Connection, clock: Clock = utc_now) -> dict[str,
             "platforms": r.get("platforms", []),
             "unlocked_platforms": r.get("unlocked_platforms", []),
             "grade": r["grade"],
+            "grade_inferred": bool(r.get("grade_inferred")),
             "rarity_percent": r.get("rarity_percent"),
             "xp": (
-                xp_for_achievement(r["grade"], r.get("rarity_percent"))
+                xp_for_achievement(None if r.get("grade_inferred") else r["grade"], r.get("rarity_percent"))
                 if (not is_un or is_xp_eligible(str(r["source"]), r.get("verification_level")))
                 else 0
             ),
@@ -714,6 +715,9 @@ def build_achievements(
             else:
                 p_item["platforms"] = [plat] if plat else []
                 p_item["unlocked_platforms"] = [plat] if (plat and p_item["unlocked"]) else []
+            eff_g, eff_inf = effective_grade(p_item.get("grade"), p_item.get("rarity_percent"))
+            p_item["grade"] = eff_g
+            p_item["grade_inferred"] = eff_inf
         unified = prepared
     else:
         unified = deduplicate_catalog_rows(prepared)
@@ -828,11 +832,12 @@ def build_achievements(
                 "platforms": r.get("platforms", []),
                 "unlocked_platforms": r.get("unlocked_platforms", []),
                 "grade": r["grade"],
+                "grade_inferred": bool(r.get("grade_inferred")),
                 "rarity_percent": r.get("rarity_percent"),
                 "xp": (
                     0
                     if (is_unlocked and not is_xp_eligible(str(r["source"]), r.get("verification_level")))
-                    else xp_for_achievement(r["grade"], r.get("rarity_percent"))
+                    else xp_for_achievement(None if r.get("grade_inferred") else r["grade"], r.get("rarity_percent"))
                 ),
                 "icon": chosen_icon,
                 "is_hidden": bool(r["is_hidden"]),
@@ -1057,15 +1062,16 @@ def build_v1_events(
     for r in rows:
         plat = (str(r["platform"] or "").strip().lower()) or None
         gid = int(r["game_id"]) if r["game_id"] is not None else None
-        effective_grade = r["grade"]
+        raw_grade_for_xp = effective_grade_val = r["grade"]
         if r["source"] in ("platform_import", "game_connector") and gid is not None:
             skey = (gid, normalize_achievement_title(str(r["title"] or "")))
             raw_plats = event_plats_map.get(skey, {plat} if (plat and plat != "local") else set())
             plats = sort_platforms(list(raw_plats))
-            if not effective_grade and skey in event_grade_map:
-                effective_grade = event_grade_map[skey]
+            if not raw_grade_for_xp and skey in event_grade_map:
+                raw_grade_for_xp = event_grade_map[skey]
         else:
             plats = [plat] if plat else []
+        effective_grade_val, grade_inferred = effective_grade(raw_grade_for_xp, r["rarity_percent"])
         events.append(
             {
                 "achievement_id": int(r["id"]),
@@ -1077,10 +1083,11 @@ def build_v1_events(
                 "source": r["source"],
                 "platform": r["platform"],
                 "platforms": plats,
-                "grade": effective_grade,
+                "grade": effective_grade_val,
+                "grade_inferred": grade_inferred,
                 "rarity_percent": r["rarity_percent"],
                 "xp": (
-                    xp_for_achievement(effective_grade, r["rarity_percent"])
+                    xp_for_achievement(raw_grade_for_xp, r["rarity_percent"])
                     if is_xp_eligible(str(r["source"]), r["verification_level"])
                     else 0
                 ),

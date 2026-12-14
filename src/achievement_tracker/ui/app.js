@@ -1116,7 +1116,11 @@ function renderAchievements() {
               : [];
         appendPlatformTags(meta, plats, u.unlocked_platforms || []);
         if (u.grade) {
-          meta.appendChild(el("span", u.grade.toUpperCase(), `badge grade-${u.grade}`));
+          const gBadge = el("span", u.grade.toUpperCase(), `badge grade-${u.grade}`);
+          if (u.grade_inferred) {
+            gBadge.title = "Grade derived from global rarity (<10% Gold · <35% Silver · ≥35% Bronze)";
+          }
+          meta.appendChild(gBadge);
         }
         if (typeof u.rarity_percent === "number") {
           const pct = u.rarity_percent;
@@ -1362,7 +1366,11 @@ function renderAchievementModal() {
         : [];
   appendPlatformTags(badges, plats, u.unlocked_platforms || []);
   if (u.grade) {
-    badges.appendChild(el("span", u.grade.toUpperCase(), `badge grade-${u.grade}`));
+    const gBadge = el("span", u.grade.toUpperCase(), `badge grade-${u.grade}`);
+    if (u.grade_inferred) {
+      gBadge.title = "Grade derived from global rarity (<10% Gold · <35% Silver · ≥35% Bronze)";
+    }
+    badges.appendChild(gBadge);
   }
   if (isSelfReported) {
     badges.appendChild(el("span", "0 XP · Self-Reported", "badge xp-pill zero"));
