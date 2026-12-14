@@ -548,15 +548,16 @@ def test_match_steam_catalog_uncapped_and_single_game_manual_appid(
     for gid in game_ids:
         assert gid in seen_calls[0]
 
-    # 2. Single-game match with explicit steam_app_id links the ID and targets only that game
+    # 2. Single-game match with explicit steam_app_id links the ID, targets only that game, and exercises cache_icons
     target_gid = game_ids[0]
     st, _, body2 = post_json(
         server,
         "/api/actions/match-steam-catalog",
-        {"game_id": target_gid, "steam_app_id": "4150720"},
+        {"game_id": target_gid, "steam_app_id": "4150720", "cache_icons": True},
         token=csrf,
     )
     assert st == 200
+    assert json.loads(body2)["icons_downloaded"] == 0
     assert seen_calls[1] == [target_gid]
 
     conn = open_database(db_path)

@@ -2017,7 +2017,11 @@ def _cmd_match_steam_catalog(args, db_path: Path, _factory) -> int:
             + (f", {total_defs} achievement definitions imported" if args.sync_schemas and not args.dry_run else "")
         )
         if args.cache_icons and not args.dry_run and matched > 0:
-            c = cache_icons_for_database(conn, db_path.parent / "cache" / "icons", platform="steam")
+            c = cache_icons_for_database(
+                conn,
+                cache_dir=db_path.parent / "cache" / "icons",
+                platform="steam",
+            )
             print(
                 f"icons cached: {c.downloaded} downloaded, "
                 f"{c.already_cached} already cached, {c.failed} failed"

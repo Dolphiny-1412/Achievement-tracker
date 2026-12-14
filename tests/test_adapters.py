@@ -448,9 +448,10 @@ def test_search_steam_app_by_title_and_cli_match_steam_catalog(tmp_path: Path, m
             ImportedAchievement("CUP_1", "Cup of Word", "Discover your first word.", False, platform="steam")
         ],
     )
-    assert cli_main(["--db", str(db_file), "match-steam-catalog", "--sync-schemas"]) == 0
+    assert cli_main(["--db", str(db_file), "match-steam-catalog", "--sync-schemas", "--cache-icons"]) == 0
     out = capsys.readouterr().out
     assert "linked Anomalous Coffee Machine -> steam:3210000 (1 achievements)" in out
+    assert "icons cached:" in out
     conn = open_database(db_file)
     try:
         links = list_external_ids(conn, game_id=gid)

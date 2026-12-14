@@ -1694,7 +1694,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     if cache_icons and enrich.definitions_imported > 0:
                         ic = cache_icons_for_database(
                             conn,
-                            self.server.db_path.parent / "cache" / "icons",
+                            cache_dir=self.server.db_path.parent / "cache" / "icons",
                             game_id=raw_gid if isinstance(raw_gid, int) else None,
                             platform="steam",
                             limit=None,
