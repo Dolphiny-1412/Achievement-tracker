@@ -528,3 +528,97 @@ def test_folder_scan_reads_steam_appid_txt_and_auto_enrich_gracefully(tmp_path: 
         conn.close()
 
 
+def test_search_steam_app_fuzzy_editions_apostrophes_and_sequel_guard(tmp_path: Path) -> None:
+    from achievement_tracker.adapters.steam import SteamStoreMatch, search_steam_app_by_title
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    set_plugin_enabled(data_dir, "steam", True)
+
+    def _make_fetcher(items: list[dict]) -> FakeFetcher:
+        return FakeFetcher(
+            {"storesearch": HttpResponse(status=200, body=json.dumps({"items": items}).encode("utf-8"))}
+        )
+
+    # 1. Apostrophe stripping & non-base (Demo / Soundtrack) filtering
+    f1 = _make_fetcher(
+        [
+            {"type": "app", "id": 1001, "name": "Baldi's Basics Plus Demo"},
+            {"type": "app", "id": 1002, "name": "Baldi's Basics Plus - Soundtrack"},
+            {"type": "app", "id": 1275890, "name": "Baldi's Basics Plus"},
+        ]
+    )
+    assert search_steam_app_by_title("Baldis Basics Plus", data_dir=data_dir, fetcher=f1) == SteamStoreMatch(
+        "1275890", "Baldi's Basics Plus"
+    )
+
+    # 2. Dot-separated version & edition noise + multiple exact entries picks top result
+    f2 = _make_fetcher(
+        [
+            {"type": "app", "id": 541570, "name": "Sally Face"},
+            {"type": "app", "id": 999999, "name": "Sally Face"},
+        ]
+    )
+    assert search_steam_app_by_title(
+        "Sally.Face.v1.5.42.Incl.ALL.DLC", data_dir=data_dir, fetcher=f2
+    ) == SteamStoreMatch("541570", "Sally Face")
+
+    # 3. Fuzzy typo / contraction matching
+    f3 = _make_fetcher([{"type": "app", "id": 222222, "name": "Vending Machine Co."}])
+    assert search_steam_app_by_title("Vending Mahine Co", data_dir=data_dir, fetcher=f3) == SteamStoreMatch(
+        "222222", "Vending Machine Co."
+    )
+
+    f4 = _make_fetcher([{"type": "app", "id": 333333, "name": "No, I'm not a Human"}])
+    assert search_steam_app_by_title("No I not a Human", data_dir=data_dir, fetcher=f4) == SteamStoreMatch(
+        "333333", "No, I'm not a Human"
+    )
+
+    # 4. Strict sequel guard: never fuzzy-match across mismatched numbers / Roman numerals
+    f_seq = _make_fetcher([{"type": "app", "id": 444444, "name": "Hollow Knight 2"}])
+    assert search_steam_app_by_title("Hollow Knight", data_dir=data_dir, fetcher=f_seq) is None
+
+    f_ds = _make_fetcher([{"type": "app", "id": 555555, "name": "Dark Souls 3"}])
+    assert search_steam_app_by_title("Dark Souls 2", data_dir=data_dir, fetcher=f_ds) is None
+
+
+def test_auto_enrich_reads_existing_install_dir_steam_appid_and_skips_apps(tmp_path: Path) -> None:
+    from achievement_tracker.adapters.steam import auto_enrich_game_catalogs
+    from achievement_tracker.db import open_database
+    from achievement_tracker.plugins import ImportedAchievement
+    from achievement_tracker.registry import add_executable, list_external_ids, set_game_category
+
+    data_dir = tmp_path / "data"
+    install_dir = tmp_path / "FolderGame"
+    install_dir.mkdir(parents=True)
+    (install_dir / "steam_appid.txt").write_text("777777\n", encoding="utf-8")
+
+    conn = open_database(data_dir / "tracker.db")
+    try:
+        gid_game = add_game(conn, "Existing Folder Game")
+        add_executable(conn, gid_game, install_dir=str(install_dir))
+        gid_app = add_game(conn, "Wallpaper Engine")
+        set_game_category(conn, gid_app, "app")
+
+        # Steam plugin intentionally disabled -> offline Step 0 steam_appid.txt + local .bin still works!
+        res = auto_enrich_game_catalogs(
+            conn,
+            [gid_game, gid_app],
+            data_dir=data_dir,
+            delay=0.0,
+            local_reader=lambda aid: (
+                [ImportedAchievement("ACH_1", "Found Offline", None, False, platform="steam")]
+                if str(aid) == "777777"
+                else []
+            ),
+        )
+        assert res.checked == 1  # app skipped
+        assert res.matched_appids == 1
+        assert res.definitions_imported == 1
+        assert [(e.platform, e.external_id) for e in list_external_ids(conn, game_id=gid_game)] == [
+            ("steam", "777777")
+        ]
+    finally:
+        conn.close()
+
+

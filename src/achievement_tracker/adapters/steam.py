@@ -11,7 +11,9 @@ a Steam profile with *My Profile* and *Game details* set to Public.
 
 from __future__ import annotations
 
+import difflib
 import re
+import unicodedata
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -27,8 +29,30 @@ _SCHEMA_URL = f"https://{STEAM_HOST}/ISteamUserStats/GetSchemaForGame/v2/"
 _PLAYER_URL = f"https://{STEAM_HOST}/ISteamUserStats/GetPlayerAchievements/v1/"
 _GLOBAL_PCT_URL = f"https://{STEAM_HOST}/ISteamUserStats/GetGlobalAchievementPercentagesForApp/v2/"
 _STORE_SEARCH_URL = f"https://{STEAM_STORE_HOST}/api/storesearch/"
-_VERSION_SUFFIX_RE = re.compile(r"\s+v?\d+(?:\.\d+)+$", re.IGNORECASE)
+_VERSION_SUFFIX_RE = re.compile(r"[\s._-]+v?\d+(?:\.\d+)+.*$", re.IGNORECASE)
+_EDITION_NOISE_RE = re.compile(
+    r"\b(?:incl\.?\s*all\s*dlc|all\s*dlc|goty|game\s+of\s+the\s+year(?:\s+edition)?|"
+    r"complete\s+edition|definitive\s+edition|collector'?s\s+edition|enhanced\s+edition|"
+    r"anniversary\s+edition|director'?s?\s+cut|hd\s+remaster(?:ed)?|remastered|"
+    r"deluxe\s+edition|ultimate\s+edition|build\s+\d+)\b",
+    re.IGNORECASE,
+)
+_NON_BASE_KEYWORDS = (
+    "demo",
+    "soundtrack",
+    "ost",
+    "artbook",
+    "art book",
+    "wallpaper",
+    "dedicated server",
+    "playtest",
+    "supporter pack",
+    "season pass",
+    "upgrade pack",
+    "dlc",
+)
 _PUNCT_RE = re.compile(r"[^a-z0-9]+")
+_SEQUEL_TOKEN_RE = re.compile(r"\b(?:\d+|ii|iii|iv|v|vi|vii|viii|ix|x)\b")
 
 
 @dataclass(frozen=True)
@@ -37,10 +61,55 @@ class SteamStoreMatch:
     name: str
 
 
-def _norm_store_title(title: str) -> str:
-    cleaned = title.replace("™", "").replace("®", "").replace("©", "").strip()
-    cleaned = _VERSION_SUFFIX_RE.sub("", cleaned).strip()
-    return _PUNCT_RE.sub(" ", cleaned.casefold()).strip()
+def _norm_store_title(title: str, *, strip_editions: bool = False) -> str:
+    s = (
+        title.replace("™", "")
+        .replace("®", "")
+        .replace("©", "")
+        .replace("\u2019", "")
+        .replace("\u2018", "")
+        .replace("'", "")
+        .strip()
+    )
+    s = unicodedata.normalize("NFKD", s).encode("ascii", "ignore").decode("ascii")
+    s = _VERSION_SUFFIX_RE.sub("", s).strip()
+    s = _PUNCT_RE.sub(" ", s.casefold()).strip()
+    if strip_editions:
+        s = _EDITION_NOISE_RE.sub(" ", s)
+        s = re.sub(r"\s+", " ", s).strip()
+    return s
+
+
+def _clean_search_term(title: str, *, strip_editions: bool = False) -> str:
+    s = title.replace("™", "").replace("®", "").replace("©", "").strip()
+    s = _VERSION_SUFFIX_RE.sub("", s).strip()
+    # Turn dot/underscore-separated release names like "Sally.Face" or "Subnautica_Below_Zero" into spaces
+    if "." in s and " " not in s:
+        s = s.replace(".", " ")
+    if "_" in s and " " not in s:
+        s = s.replace("_", " ")
+    if strip_editions:
+        s = _EDITION_NOISE_RE.sub(" ", s).strip()
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def _is_non_base_result(candidate_name: str, query_norm: str) -> bool:
+    cand_norm = _norm_store_title(candidate_name)
+    for kw in _NON_BASE_KEYWORDS:
+        if kw in cand_norm.split() or f" {kw}" in f" {cand_norm}":
+            if kw not in query_norm:
+                return True
+    return False
+
+
+def _query_store_items(query_term: str, http: HttpFetcher) -> list[dict[str, Any]]:
+    url = f"{_STORE_SEARCH_URL}?{urlencode({'term': query_term, 'l': 'english', 'cc': 'US'})}"
+    resp = http.get(url)
+    if resp.status != 200:
+        raise AdapterError(f"Steam Store Search returned HTTP {resp.status}")
+    data = parse_json_body(resp)
+    raw_items = data.get("items") or []
+    return [x for x in raw_items if isinstance(x, dict)] if isinstance(raw_items, list) else []
 
 
 def search_steam_app_by_title(
@@ -49,7 +118,7 @@ def search_steam_app_by_title(
     data_dir: Path,
     fetcher: HttpFetcher | None = None,
 ) -> SteamStoreMatch | None:
-    """Look up an exact normalized title match on Steam's public Store Search API.
+    """Look up a game on Steam's public Store Search API (exact, edition-stripped, or high-confidence fuzzy).
 
     Strictly read-only and requires the ``steam`` plugin to be enabled so
     offline-first guarantees are never broken unexpectedly.
@@ -60,38 +129,74 @@ def search_steam_app_by_title(
         required_permission="network:steam",
     )
     want = _norm_store_title(title)
+    want_core = _norm_store_title(title, strip_editions=True)
     if not want:
         return None
-    query_term = _VERSION_SUFFIX_RE.sub("", title.replace("™", "").replace("®", "").strip()).strip()
     http = fetcher or UrllibFetcher(frozenset({STEAM_STORE_HOST}))
-    url = f"{_STORE_SEARCH_URL}?{urlencode({'term': query_term, 'l': 'english', 'cc': 'US'})}"
-    resp = http.get(url)
-    if resp.status != 200:
-        raise AdapterError(f"Steam Store Search returned HTTP {resp.status}")
-    data = parse_json_body(resp)
-    raw_items = data.get("items") or []
-    if not isinstance(raw_items, list):
-        return None
 
-    exact: list[SteamStoreMatch] = []
+    queries: list[str] = []
+    q1 = _clean_search_term(title, strip_editions=False)
+    q2 = _clean_search_term(title, strip_editions=True)
+    if q1:
+        queries.append(q1)
+    if q2 and q2.casefold() != q1.casefold():
+        queries.append(q2)
+    # Also try stripping trailing " I" / " 1" if present (e.g., "Welcome to the Game I" -> "Welcome to the Game")
+    q3 = re.sub(r"\s+(?:i|1)$", "", q2 or q1, flags=re.IGNORECASE).strip()
+    if q3 and all(q3.casefold() != q.casefold() for q in queries):
+        queries.append(q3)
+
+    all_candidates: list[SteamStoreMatch] = []
     seen_ids: set[str] = set()
-    for entry in raw_items:
-        if not isinstance(entry, dict):
-            continue
-        if entry.get("type") not in (None, "app"):
-            continue
-        raw_id = entry.get("id")
-        raw_name = entry.get("name")
-        if raw_id is None or not isinstance(raw_name, str):
-            continue
-        aid = str(raw_id).strip()
-        if not aid.isdigit() or aid in seen_ids:
-            continue
-        if _norm_store_title(raw_name) == want:
+
+    def _collect(term: str) -> None:
+        for entry in _query_store_items(term, http):
+            if entry.get("type") not in (None, "app"):
+                continue
+            raw_id = entry.get("id")
+            raw_name = entry.get("name")
+            if raw_id is None or not isinstance(raw_name, str):
+                continue
+            aid = str(raw_id).strip()
+            if not aid.isdigit() or aid in seen_ids:
+                continue
             seen_ids.add(aid)
-            exact.append(SteamStoreMatch(app_id=aid, name=raw_name.strip()))
-    if len(exact) == 1:
-        return exact[0]
+            all_candidates.append(SteamStoreMatch(app_id=aid, name=raw_name.strip()))
+
+    def _pick_match() -> SteamStoreMatch | None:
+        filtered = [c for c in all_candidates if not _is_non_base_result(c.name, want)]
+        pool = filtered or all_candidates
+        # Tier 1: Exact normalized title match
+        for c in pool:
+            if _norm_store_title(c.name) == want:
+                return c
+        # Tier 2: Core normalized title match (ignoring edition tags / trailing "I"/"1")
+        want_no_one = re.sub(r"\s+(?:i|1)$", "", want_core).strip() or want_core
+        for c in pool:
+            cn = _norm_store_title(c.name, strip_editions=True)
+            cn_no_one = re.sub(r"\s+(?:i|1)$", "", cn).strip() or cn
+            if cn == want_core or (len(want_no_one) >= 5 and cn_no_one == want_no_one):
+                return c
+        # Tier 3: High-confidence fuzzy similarity (>= 0.86) to handle typos/contractions,
+        # while strictly forbidding sequel number / Roman numeral mismatches.
+        want_nums = _SEQUEL_TOKEN_RE.findall(want_core)
+        best: tuple[float, SteamStoreMatch] | None = None
+        for c in pool:
+            cn = _norm_store_title(c.name, strip_editions=True)
+            if not cn or len(want_core) < 5:
+                continue
+            if _SEQUEL_TOKEN_RE.findall(cn) != want_nums:
+                continue
+            ratio = difflib.SequenceMatcher(None, want_core, cn).ratio()
+            if ratio >= 0.86 and (best is None or ratio > best[0]):
+                best = (ratio, c)
+        return best[1] if best is not None else None
+
+    for term in queries:
+        _collect(term)
+        hit = _pick_match()
+        if hit is not None:
+            return hit
     return None
 
 
@@ -129,6 +234,7 @@ def auto_enrich_game_catalogs(
     """
     import time
 
+    from ..discovery import _read_local_steam_appid
     from ..plugins import PluginDisabledError, load_enabled_plugins
     from ..registry import RegistryError, list_external_ids, list_games, set_external_id
     from ..steam_local import LocalSteamError, read_local_steam_achievements
@@ -141,6 +247,7 @@ def auto_enrich_game_catalogs(
     do_local = local_reader or read_local_steam_achievements
 
     games_by_id = {g.id: g for g in list_games(conn)}
+    app_ids = {int(r[0]) for r in conn.execute("SELECT id FROM games WHERE category = 'app'")}
     steam_enabled = "steam" in load_enabled_plugins(data_dir)
     matched_appids = 0
     schemas_synced = 0
@@ -151,19 +258,39 @@ def auto_enrich_game_catalogs(
 
     for gid in dict.fromkeys(game_ids):
         game = games_by_id.get(gid)
-        if game is None:
+        if game is None or gid in app_ids:
             continue
         checked += 1
 
-        # Skip games that already have platform_import achievement definitions
+        # Skip games that already have Steam achievement definitions
         existing_defs = int(
             conn.execute(
-                "SELECT count(*) FROM achievements WHERE game_id = ? AND source = 'platform_import'",
+                "SELECT count(*) FROM achievements WHERE game_id = ? AND source = 'platform_import' AND lower(coalesce(platform, '')) = 'steam'",
                 (gid,),
             ).fetchone()[0]
         )
         links = [e for e in list_external_ids(conn, game_id=gid) if e.platform == "steam"]
         appid = links[0].external_id if links else None
+
+        # Step 0: Offline local steam_appid.txt check inside the game's registered install_dir / exe folder
+        if not appid:
+            for r_exec in conn.execute(
+                "SELECT install_dir, exe_path FROM game_executables WHERE game_id = ? AND excluded = 0",
+                (gid,),
+            ):
+                idir = Path(str(r_exec["install_dir"])) if r_exec["install_dir"] else None
+                epath = Path(str(r_exec["exe_path"])) if r_exec["exe_path"] else None
+                base_dir = idir or (epath.parent if epath else None)
+                if base_dir is not None:
+                    local_aid = _read_local_steam_appid(base_dir, epath)
+                    if local_aid:
+                        try:
+                            set_external_id(conn, gid, "steam", local_aid, clock=clk)
+                            appid = local_aid
+                            matched_appids += 1
+                        except RegistryError:
+                            pass
+                        break
 
         # Step 1: Offline local Steam .bin check (zero network, zero key)
         if appid and existing_defs == 0:

@@ -1921,49 +1921,77 @@ def _cmd_match_steam_catalog(args, db_path: Path, _factory) -> int:
                 raise RegistryError(f"no game named {args.game!r}")
             candidates = [target]
         else:
-            candidates = list_games(conn)
+            game_ids_only = {
+                int(r[0]) for r in conn.execute("SELECT id FROM games WHERE category = 'game'")
+            }
+            candidates = [g for g in list_games(conn) if g.id in game_ids_only]
 
-        unlinked = [
-            g
-            for g in candidates
-            if not any(e.platform == "steam" for e in list_external_ids(conn, game_id=g.id))
-        ]
+        have_steam_defs = {
+            int(r[0])
+            for r in conn.execute(
+                "SELECT DISTINCT game_id FROM achievements "
+                "WHERE game_id IS NOT NULL AND source = 'platform_import' "
+                "AND lower(coalesce(platform, '')) = 'steam'"
+            )
+        }
+        to_process = [g for g in candidates if g.id not in have_steam_defs]
         if args.limit is not None:
-            unlinked = unlinked[: max(0, args.limit)]
-        if not unlinked:
-            print("no unlinked games to match")
+            to_process = to_process[: max(0, args.limit)]
+        if not to_process:
+            print("all games already have Steam achievement catalogs")
             return 0
+
+        from .discovery import _read_local_steam_appid
 
         matched = 0
         unmatched = 0
         total_defs = 0
-        for idx, g in enumerate(unlinked):
-            if idx > 0:
-                time.sleep(0.2)
-            try:
-                hit = search_steam_app_by_title(g.name, data_dir=db_path.parent)
-            except AdapterError as exc:
-                print(f"  skipped {g.name!r}: {exc}", file=sys.stderr)
-                unmatched += 1
-                continue
-            if hit is None:
-                unmatched += 1
-                continue
+        for idx, g in enumerate(to_process):
+            existing_links = [e for e in list_external_ids(conn, game_id=g.id) if e.platform == "steam"]
+            appid = existing_links[0].external_id if existing_links else None
+            hit_name = g.name
+            if not appid:
+                for r_exec in conn.execute(
+                    "SELECT install_dir, exe_path FROM game_executables WHERE game_id = ? AND excluded = 0",
+                    (g.id,),
+                ):
+                    idir = Path(str(r_exec["install_dir"])) if r_exec["install_dir"] else None
+                    epath = Path(str(r_exec["exe_path"])) if r_exec["exe_path"] else None
+                    base_dir = idir or (epath.parent if epath else None)
+                    if base_dir is not None:
+                        local_aid = _read_local_steam_appid(base_dir, epath)
+                        if local_aid:
+                            appid = local_aid
+                            break
+            if not appid:
+                if idx > 0:
+                    time.sleep(0.15)
+                try:
+                    hit = search_steam_app_by_title(g.name, data_dir=db_path.parent)
+                except AdapterError as exc:
+                    print(f"  skipped {g.name!r}: {exc}", file=sys.stderr)
+                    unmatched += 1
+                    continue
+                if hit is None:
+                    unmatched += 1
+                    continue
+                appid = hit.app_id
+                hit_name = hit.name
             matched += 1
             if args.dry_run:
-                print(f"[dry-run] {g.name} -> steam:{hit.app_id} ({hit.name})")
+                print(f"[dry-run] {g.name} -> steam:{appid} ({hit_name})")
                 continue
-            try:
-                set_external_id(conn, g.id, "steam", hit.app_id)
-            except RegistryError:
-                # AppID already linked to another duplicate game entry
-                print(f"  already linked elsewhere: {g.name} (steam:{hit.app_id})")
-                continue
-            line = f"linked {g.name} -> steam:{hit.app_id}"
+            if not existing_links:
+                try:
+                    set_external_id(conn, g.id, "steam", appid)
+                except RegistryError:
+                    print(f"  already linked elsewhere: {g.name} (steam:{appid})")
+                    continue
+            line = f"linked {g.name} -> steam:{appid}"
             if args.sync_schemas and api_key:
                 try:
                     items = fetch_steam_schema_only(
-                        api_key=api_key, app_id=hit.app_id, data_dir=db_path.parent
+                        api_key=api_key, app_id=appid, data_dir=db_path.parent
                     )
                     if items:
                         s = record_imported_achievements(
@@ -1984,7 +2012,7 @@ def _cmd_match_steam_catalog(args, db_path: Path, _factory) -> int:
             print(line, flush=True)
 
         print(
-            f"-- checked {len(unlinked)} unlinked game(s): "
+            f"-- checked {len(to_process)} game(s): "
             f"{matched} matched, {unmatched} unmatched"
             + (f", {total_defs} achievement definitions imported" if args.sync_schemas and not args.dry_run else "")
         )

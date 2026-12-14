@@ -1647,19 +1647,42 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     return
 
                 if route == "/api/actions/match-steam-catalog":
-                    raw_limit = body.get("limit", 30)
-                    if isinstance(raw_limit, bool) or not isinstance(raw_limit, int) or not (1 <= raw_limit <= 200):
-                        raise ValueError("limit must be an integer between 1 and 200")
+                    raw_gid = body.get("game_id")
+                    raw_steam_id = _body_opt_str(body, "steam_app_id")
+                    raw_limit = body.get("limit")
+                    if raw_limit is not None:
+                        if isinstance(raw_limit, bool) or not isinstance(raw_limit, int) or not (1 <= raw_limit <= 5000):
+                            raise ValueError("limit must be an integer between 1 and 5000")
                     cache_icons = bool(body.get("cache_icons", False))
-                    all_games = list_games(conn)
-                    # Prioritize games without any platform_import achievement definitions yet.
-                    have_defs = {
-                        int(r[0])
-                        for r in conn.execute(
-                            "SELECT DISTINCT game_id FROM achievements WHERE game_id IS NOT NULL AND source = 'platform_import'"
-                        )
-                    }
-                    target_ids = [g.id for g in all_games if g.id not in have_defs][:raw_limit]
+
+                    if raw_gid is not None and not isinstance(raw_gid, bool):
+                        if not isinstance(raw_gid, int) or raw_gid <= 0:
+                            raise ValueError("game_id must be a positive integer")
+                        grow = conn.execute("SELECT id FROM games WHERE id = ?", (raw_gid,)).fetchone()
+                        if grow is None:
+                            raise UnknownGameError(f"no game with id {raw_gid}")
+                        if raw_steam_id:
+                            if not raw_steam_id.isdigit():
+                                raise ValueError("steam_app_id must be numeric")
+                            set_external_id(conn, raw_gid, "steam", raw_steam_id, clock=self.server.clock)
+                        target_ids = [raw_gid]
+                    else:
+                        game_rows = conn.execute(
+                            "SELECT id FROM games WHERE category = 'game' ORDER BY name COLLATE NOCASE"
+                        ).fetchall()
+                        # Target all real games without Steam achievement definitions yet.
+                        have_steam_defs = {
+                            int(r[0])
+                            for r in conn.execute(
+                                "SELECT DISTINCT game_id FROM achievements "
+                                "WHERE game_id IS NOT NULL AND source = 'platform_import' "
+                                "AND lower(coalesce(platform, '')) = 'steam'"
+                            )
+                        }
+                        target_ids = [int(r["id"]) for r in game_rows if int(r["id"]) not in have_steam_defs]
+                        if raw_limit is not None:
+                            target_ids = target_ids[:raw_limit]
+
                     enrich = auto_enrich_game_catalogs(
                         conn,
                         target_ids,
@@ -1670,7 +1693,11 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     icons_dl = 0
                     if cache_icons and enrich.definitions_imported > 0:
                         ic = cache_icons_for_database(
-                            conn, self.server.db_path.parent / "cache" / "icons", platform="steam", limit=200
+                            conn,
+                            self.server.db_path.parent / "cache" / "icons",
+                            game_id=raw_gid if isinstance(raw_gid, int) else None,
+                            platform="steam",
+                            limit=None,
                         )
                         icons_dl = ic.downloaded
                     self._send_json(

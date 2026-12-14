@@ -503,3 +503,65 @@ def test_manage_scan_plugins_and_offline_steam_actions(
 
     st, _, ic_body = post_json(server, "/api/actions/sync-icons", {"limit": 50}, token=csrf)
     assert st == 200 and json.loads(ic_body)["downloaded"] == 0
+
+
+def test_match_steam_catalog_uncapped_and_single_game_manual_appid(
+    server: DashboardServer,
+    db_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from achievement_tracker import server as server_mod
+    from achievement_tracker.adapters.steam import CatalogEnrichSummary
+    from achievement_tracker.db import open_database
+    from achievement_tracker.registry import list_external_ids, set_game_category
+
+    conn = open_database(db_path)
+    try:
+        game_ids = [add_game(conn, f"Test Game {i:02d}") for i in range(35)]
+        app_id = add_game(conn, "Desktop Mate")
+        set_game_category(conn, app_id, "app")
+    finally:
+        conn.close()
+
+    seen_calls: list[list[int]] = []
+
+    def fake_enrich(conn, target_ids, **_kwargs):
+        seen_calls.append(list(target_ids))
+        return CatalogEnrichSummary(
+            checked=len(target_ids),
+            matched_appids=1,
+            schemas_synced=1,
+            definitions_imported=12,
+            unmatched=max(0, len(target_ids) - 1),
+        )
+
+    monkeypatch.setattr(server_mod, "auto_enrich_game_catalogs", fake_enrich)
+    csrf = json.loads(request(server, path="/api/csrf")[2])["csrf_token"]
+
+    # 1. Uncapped library match checks ALL real games (past the old 30-game cap) and excludes apps
+    st, _, body = post_json(server, "/api/actions/match-steam-catalog", {}, token=csrf)
+    assert st == 200
+    payload = json.loads(body)
+    assert payload["ok"] is True
+    assert len(seen_calls) == 1
+    assert app_id not in seen_calls[0]
+    for gid in game_ids:
+        assert gid in seen_calls[0]
+
+    # 2. Single-game match with explicit steam_app_id links the ID and targets only that game
+    target_gid = game_ids[0]
+    st, _, body2 = post_json(
+        server,
+        "/api/actions/match-steam-catalog",
+        {"game_id": target_gid, "steam_app_id": "4150720"},
+        token=csrf,
+    )
+    assert st == 200
+    assert seen_calls[1] == [target_gid]
+
+    conn = open_database(db_path)
+    try:
+        links = list_external_ids(conn, game_id=target_gid)
+        assert ("steam", "4150720") in [(e.platform, e.external_id) for e in links]
+    finally:
+        conn.close()

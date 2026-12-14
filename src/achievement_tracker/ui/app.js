@@ -2086,6 +2086,44 @@ function wireEvents() {
     applyTheme(e.target.value);
   });
   document.getElementById("btn-export-card").addEventListener("click", exportTrophyCardPng);
+  document.getElementById("btn-hero-sync-steam").addEventListener("click", async (e) => {
+    if (!/^\d+$/.test(state.achGameFilter)) return;
+    const gid = Number(state.achGameFilter);
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    btn.textContent = "Fetching...";
+    try {
+      let res = await postAction("/api/actions/match-steam-catalog", {
+        game_id: gid,
+        cache_icons: true,
+      });
+      if (res.definitions_imported === 0 && res.unmatched > 0) {
+        const manualId = window.prompt(
+          "Could not auto-match this title on Steam. Paste the numeric Steam AppID from its store URL (e.g. 4150720) to link and fetch achievements:"
+        );
+        if (manualId && /^\d+$/.test(manualId.trim())) {
+          res = await postAction("/api/actions/match-steam-catalog", {
+            game_id: gid,
+            steam_app_id: manualId.trim(),
+            cache_icons: true,
+          });
+        }
+      }
+      const msg =
+        res.definitions_imported > 0
+          ? `Loaded ${res.definitions_imported} Steam achievement(s) (${res.icons_downloaded} icons cached).`
+          : res.unmatched > 0
+            ? "Could not match this game on Steam automatically."
+            : "This Steam AppID has 0 achievements (or is already synced).";
+      showToast(msg, res.definitions_imported > 0);
+      await refresh({ forceAchievements: true });
+    } catch (err) {
+      showToast(err.message, false);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "Fetch Steam Achievements";
+    }
+  });
   document.getElementById("btn-hero-category").addEventListener("click", async (e) => {
     if (!/^\d+$/.test(state.achGameFilter)) return;
     const gid = Number(state.achGameFilter);
@@ -2312,10 +2350,9 @@ function wireEvents() {
     const btn = e.currentTarget;
     const info = document.getElementById("sync-info");
     btn.disabled = true;
-    info.textContent = "Matching unlinked games to Steam achievement catalogs...";
+    info.textContent = "Matching ALL games without Steam achievement catalogs (this may take a moment)...";
     try {
       const res = await postAction("/api/actions/match-steam-catalog", {
-        limit: 30,
         cache_icons: true,
       });
       const msg =
