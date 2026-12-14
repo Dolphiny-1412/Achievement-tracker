@@ -791,20 +791,21 @@ def build_achievements(
             )
         )
     else:
-        filtered.sort(
-            key=lambda x: (
-                0 if x["unlocked"] else 1,
-                "" if not x["unlocked_at"] else "",
-                int(x["game_id"]) if x["game_id"] is not None else -1,
-                int(x["achievement_id"]),
-            )
-        )
-        # Keep most recently unlocked first within unlocked group.
+        # Keep most recently unlocked first, and put PSN trophies (Platinum first) ahead of
+        # unpaired non-PSN achievements in the locked section so PSN stays in the primary position.
         unlocked_part = [x for x in filtered if x["unlocked"]]
         locked_part = [x for x in filtered if not x["unlocked"]]
         unlocked_part.sort(
             key=lambda x: (str(x["unlocked_at"] or ""), int(x["achievement_id"])),
             reverse=True,
+        )
+        locked_part.sort(
+            key=lambda x: (
+                int(x["game_id"]) if x["game_id"] is not None else -1,
+                0 if str(x.get("platform") or "").strip().lower() == "psn" else 1,
+                0 if str(x.get("grade") or "").strip().lower() == "platinum" else 1,
+                int(x["achievement_id"]),
+            )
         )
         filtered = unlocked_part + locked_part
 

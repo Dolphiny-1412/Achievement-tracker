@@ -272,17 +272,19 @@ def deduplicate_catalog_rows(rows: Sequence[Mapping[str, Any]]) -> list[dict[str
         if descs and not primary.get("description"):
             primary["description"] = max(descs, key=len)
 
-        # Best locally cached icon
+        # Best locally cached icon: keep the primary platform's own artwork (e.g. PSN trophy icon)
+        # even when locked (CSS dims/grayscales locked icons) instead of overriding it with another
+        # platform's icon_locked_path.
         if not primary.get("icon_path"):
             for x in grp:
                 if x.get("icon_path"):
                     primary["icon_path"] = x["icon_path"]
                     break
-        if not primary.get("icon_locked_path"):
-            for x in grp:
-                if x.get("icon_locked_path"):
-                    primary["icon_locked_path"] = x["icon_locked_path"]
-                    break
+            if not primary.get("icon_locked_path"):
+                for x in grp:
+                    if x.get("icon_locked_path"):
+                        primary["icon_locked_path"] = x["icon_locked_path"]
+                        break
         if not primary.get("icon"):
             for x in grp:
                 if x.get("icon"):

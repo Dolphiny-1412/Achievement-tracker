@@ -424,3 +424,55 @@ def test_steam_rarity_based_trophy_grading_preserves_official_psn_grades(tmp_pat
     finally:
         conn.close()
 
+
+def test_psn_primary_keeps_psn_icon_when_locked_and_sorts_psn_first(tmp_path: Path) -> None:
+    db_path = tmp_path / "tracker.db"
+    conn = open_database(db_path)
+    try:
+        gid = add_game(conn, "Hollow Knight")
+        # Import Steam FIRST (lower achievement IDs) with icon_locked_path
+        record_imported_achievements(
+            conn,
+            game_id=gid,
+            items=[
+                ImportedAchievement("S_EXTRA", "Steam Only Trial", None, False, platform="steam"),
+                ImportedAchievement("S_SHARED", "Falsehood", None, False, platform="steam"),
+            ],
+            source="platform_import",
+            origin="platform_import",
+            verification_level="platform_verified",
+            adapter_id="steam",
+        )
+        # Import PSN SECOND (higher achievement IDs) with official PSN trophy icons and Platinum
+        record_imported_achievements(
+            conn,
+            game_id=gid,
+            items=[
+                ImportedAchievement("P_SHARED", "Falsehood", None, False, platform="psn", grade="bronze"),
+                ImportedAchievement("P_PLAT", "Heart of Hallownest", None, False, platform="psn", grade="platinum"),
+            ],
+            source="platform_import",
+            origin="platform_import",
+            verification_level="platform_verified",
+            adapter_id="psn",
+        )
+        conn.execute(
+            "UPDATE achievements SET icon_path = 'steam/111111111111111111111111.jpg', "
+            "icon_locked_path = 'steam/222222222222222222222222.jpg' WHERE key = 'S_SHARED'"
+        )
+        conn.execute(
+            "UPDATE achievements SET icon_path = 'psn/333333333333333333333333.png' WHERE key = 'P_SHARED'"
+        )
+        conn.commit()
+
+        cat = build_achievements(conn, game_id=gid)["catalog"]
+        # Default order puts PSN trophies (Platinum first!) ahead of unpaired Steam achievements
+        assert [c["title"] for c in cat] == ["Heart of Hallownest", "Falsehood", "Steam Only Trial"]
+        # Locked shared PSN+Steam card keeps PSN's own icon instead of borrowing Steam's icon_locked_path!
+        shared = cat[1]
+        assert shared["platform"] == "psn"
+        assert shared["platforms"] == ["psn", "steam"]
+        assert shared["icon"] == "/api/icons/psn/333333333333333333333333.png"
+    finally:
+        conn.close()
+
