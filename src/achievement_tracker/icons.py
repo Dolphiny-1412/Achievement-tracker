@@ -171,6 +171,11 @@ def download_icon(
         os.replace(tmp, target)
     except OSError as exc:
         tmp.unlink(missing_ok=True)
+        # On Windows, two concurrent threads caching the same shared icon URL can race on
+        # os.replace() (WinError 5). Since target is content-addressed by URL hash, if it
+        # now exists on disk the sibling thread already saved it cleanly.
+        if target.is_file():
+            return f"{plat}/{target.name}", False
         raise AdapterError(f"could not save cached icon: {exc}") from exc
     return f"{plat}/{target.name}", True
 
