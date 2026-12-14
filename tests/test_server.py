@@ -409,7 +409,28 @@ def test_large_library_summary_and_paginated_achievement_search(conn, server, cl
     assert summary["total_definitions"] == 3
     assert summary["trophy_grades"] == {"platinum": 1, "gold": 1, "silver": 0, "bronze": 0}
     assert summary["games"][0]["achievement_total"] == 3
+    assert summary["games"][0]["trophy_grades"] == {"platinum": 1, "gold": 1, "silver": 0, "bronze": 0}
     assert summary["games"][0]["platforms"] == ["psn"]
+    assert len(summary["recent_unlocks"]) == 2
+
+    # Sort modes on /api/achievements (grade, title, locked, invalid -> 400)
+    st, _, body = request(server, "GET", "/api/achievements?sort=grade")
+    assert st == 200
+    assert [c["grade"] for c in json.loads(body)["catalog"]] == ["platinum", "gold", "bronze"]
+
+    st, _, body = request(server, "GET", "/api/achievements?sort=locked")
+    assert st == 200
+    assert json.loads(body)["catalog"][0]["unlocked"] is False
+
+    st, _, body = request(server, "GET", "/api/achievements?sort=title")
+    assert st == 200
+    assert [c["title"] for c in json.loads(body)["catalog"]] == [
+        "Dragon Slayer",
+        "Dragonlord Placidusax",
+        "Elden Lord",
+    ]
+
+    assert request(server, "GET", "/api/achievements?sort=bogus")[0] == 400
 
     # Search + pagination + platform filter
     st, _, body = request(server, "GET", "/api/achievements?platform=psn&q=dragon&limit=1&offset=0")

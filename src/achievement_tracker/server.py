@@ -199,18 +199,52 @@ def build_summary(conn: sqlite3.Connection, clock: Clock = utc_now) -> dict[str,
         total_definitions += cnt
 
     trophy_grades: dict[str, int] = {"platinum": 0, "gold": 0, "silver": 0, "bronze": 0}
+    grades_by_game: dict[int, dict[str, int]] = {}
     for row in conn.execute(
         """
-        SELECT lower(a.grade) AS g, count(*) AS cnt
+        SELECT a.game_id, lower(a.grade) AS g, count(*) AS cnt
         FROM achievement_unlocks u
         JOIN achievements a ON a.id = u.achievement_id
         WHERE a.grade IS NOT NULL
-        GROUP BY lower(a.grade)
+        GROUP BY a.game_id, lower(a.grade)
         """
     ):
         g_key = str(row["g"])
+        cnt = int(row["cnt"])
         if g_key in trophy_grades:
-            trophy_grades[g_key] = int(row["cnt"])
+            trophy_grades[g_key] += cnt
+            if row["game_id"] is not None:
+                gid_k = int(row["game_id"])
+                bucket = grades_by_game.setdefault(
+                    gid_k, {"platinum": 0, "gold": 0, "silver": 0, "bronze": 0}
+                )
+                bucket[g_key] += cnt
+
+    recent_unlocks = []
+    for r in conn.execute(
+        """
+        SELECT a.id, a.game_id, g.name AS game_name, a.title, a.source, a.platform,
+               a.grade, a.icon_path, u.unlocked_at
+        FROM achievement_unlocks u
+        JOIN achievements a ON a.id = u.achievement_id
+        LEFT JOIN games g ON g.id = a.game_id
+        ORDER BY u.unlocked_at DESC, a.id DESC
+        LIMIT 8
+        """
+    ):
+        recent_unlocks.append(
+            {
+                "achievement_id": int(r["id"]),
+                "game_id": int(r["game_id"]) if r["game_id"] is not None else None,
+                "game_name": r["game_name"],
+                "title": r["title"],
+                "source": r["source"],
+                "platform": r["platform"],
+                "grade": r["grade"],
+                "icon": _local_icon_route(r["icon_path"]),
+                "unlocked_at": r["unlocked_at"],
+            }
+        )
 
     platforms_by_game: dict[int, list[str]] = {}
     for row in conn.execute(
@@ -248,6 +282,9 @@ def build_summary(conn: sqlite3.Connection, clock: Clock = utc_now) -> dict[str,
             "session_count": len(rows),
             "unlock_count": unlock_counts.get(gid, 0),
             "achievement_total": def_counts.get(gid, 0),
+            "trophy_grades": grades_by_game.get(
+                gid, {"platinum": 0, "gold": 0, "silver": 0, "bronze": 0}
+            ),
             "platforms": platforms_by_game.get(gid, []),
             "last_played": last_played,
             "playing_now": bool(open_row) and not stale,
@@ -271,6 +308,7 @@ def build_summary(conn: sqlite3.Connection, clock: Clock = utc_now) -> dict[str,
         "total_unlocks": total_unlocks,
         "total_definitions": total_definitions,
         "trophy_grades": trophy_grades,
+        "recent_unlocks": recent_unlocks,
         "games": games,
         "playing_now": playing,
     }
@@ -325,6 +363,7 @@ def build_achievements(
     platform: str | None = None,
     status: str | None = None,
     search: str | None = None,
+    sort: str = "default",
     offset: int = 0,
     limit: int | None = None,
 ) -> dict[str, Any]:
@@ -379,6 +418,18 @@ def build_achievements(
         conn.execute(f"SELECT count(*) {base_from}{where_sql}", cat_params).fetchone()[0]
     )
 
+    order_clauses = {
+        "default": "(u.achievement_id IS NOT NULL) DESC, coalesce(u.unlocked_at, '') DESC, a.game_id, a.id",
+        "grade": (
+            "CASE lower(coalesce(a.grade, '')) "
+            "WHEN 'platinum' THEN 0 WHEN 'gold' THEN 1 WHEN 'silver' THEN 2 WHEN 'bronze' THEN 3 ELSE 4 END ASC, "
+            "(u.achievement_id IS NOT NULL) DESC, a.title COLLATE NOCASE ASC"
+        ),
+        "title": "a.title COLLATE NOCASE ASC, a.id ASC",
+        "locked": "(u.achievement_id IS NULL) DESC, a.title COLLATE NOCASE ASC, a.id ASC",
+    }
+    order_sql = order_clauses.get(sort, order_clauses["default"])
+
     cat_sql = (
         """
         SELECT a.id, a.game_id, g.name AS game_name, a.key, a.title, a.description,
@@ -387,7 +438,7 @@ def build_achievements(
         """
         + base_from
         + where_sql
-        + " ORDER BY (u.achievement_id IS NOT NULL) DESC, coalesce(u.unlocked_at, '') DESC, a.game_id, a.id"
+        + f" ORDER BY {order_sql}"
     )
     query_params = list(cat_params)
     if limit is not None:
@@ -725,6 +776,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 status = (q.get("status") or ["all"])[-1].strip().lower()
                 if status not in ("all", "unlocked", "locked"):
                     raise ValueError("status must be all, unlocked, or locked")
+                sort = (q.get("sort") or ["default"])[-1].strip().lower()
+                if sort not in ("default", "grade", "title", "locked"):
+                    raise ValueError("sort must be default, grade, title, or locked")
                 return build_achievements(
                     conn,
                     game_id=gid,
@@ -733,6 +787,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     platform=(q.get("platform") or [None])[-1],
                     status=status,
                     search=(q.get("q") or [None])[-1],
+                    sort=sort,
                     offset=offset,
                     limit=limit,
                 )
