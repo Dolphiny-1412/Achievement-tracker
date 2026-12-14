@@ -148,9 +148,21 @@ function fmtProgressValue(value, unit) {
   return `${Math.round(value)} ${unit}`;
 }
 
+function fmtDate(val) {
+  if (!val) return "-";
+  const d = val instanceof Date ? val : new Date(val);
+  if (Number.isNaN(d.getTime())) return "-";
+  const dd = String(d.getDate()).padStart(2, "0");
+  const mm = String(d.getMonth() + 1).padStart(2, "0");
+  const yyyy = String(d.getFullYear());
+  return `${dd}/${mm}/${yyyy}`;
+}
+
 function fmtTime(iso) {
   if (!iso) return "-";
-  return new Date(iso).toLocaleString();
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "-";
+  return `${fmtDate(d)}, ${d.toLocaleTimeString()}`;
 }
 
 function row(cells) {
@@ -597,7 +609,7 @@ function renderStrip(sessions) {
       lv = ratio >= 0.75 ? 4 : ratio >= 0.45 ? 3 : ratio >= 0.18 ? 2 : 1;
     }
     const cell = el("span", null, `hm-cell lv-${lv}`);
-    cell.title = `${d.date.toLocaleDateString()}: ${d.seconds > 0 ? fmtDuration(d.seconds) : "No playtime"}`;
+    cell.title = `${fmtDate(d.date)}: ${d.seconds > 0 ? fmtDuration(d.seconds) : "No playtime"}`;
     return cell;
   });
   strip.replaceChildren(...nodes);
@@ -1760,7 +1772,7 @@ function exportTrophyCardPng() {
 
   ctx.fillStyle = muted;
   ctx.font = "500 12px Segoe UI, system-ui, sans-serif";
-  ctx.fillText(`Generated locally on ${new Date().toLocaleDateString()} · No account required`, 56, 464);
+  ctx.fillText(`Generated locally on ${fmtDate(new Date())} · No account required`, 56, 464);
 
   canvas.toBlob((blob) => {
     if (!blob) return;
