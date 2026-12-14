@@ -96,6 +96,46 @@ def rename_game(conn: sqlite3.Connection, game_id: int, new_name: str) -> None:
 
 
 VALID_GAME_CATEGORIES = frozenset({"game", "app"})
+DEVICE_ORDER: tuple[str, ...] = (
+    "pc",
+    "ps5",
+    "ps4",
+    "ps3",
+    "psvita",
+    "xbox",
+    "switch",
+    "steam_deck",
+    "mobile",
+    "retro",
+)
+VALID_DEVICES = frozenset(DEVICE_ORDER)
+_DEVICE_RANK = {d: i for i, d in enumerate(DEVICE_ORDER)}
+
+
+def sort_devices(devices: Iterable[str]) -> list[str]:
+    clean = {str(d).strip().lower() for d in devices if d and str(d).strip().lower() in VALID_DEVICES}
+    return sorted(clean, key=lambda d: _DEVICE_RANK.get(d, 99))
+
+
+def set_game_devices(
+    conn: sqlite3.Connection, game_id: int, devices: Iterable[str] | None
+) -> list[str] | None:
+    """Save an explicit list of console/device tags for ``game_id`` (or None for auto-detect)."""
+    if devices is None:
+        raw_val = None
+        cleaned: list[str] | None = None
+    else:
+        bad = [str(d) for d in devices if str(d).strip().lower() not in VALID_DEVICES]
+        if bad:
+            raise RegistryError(f"unsupported device(s): {bad}; valid: {list(DEVICE_ORDER)}")
+        cleaned = sort_devices(devices)
+        raw_val = json.dumps(cleaned) if cleaned else None
+        if raw_val is None:
+            cleaned = None
+    cur = conn.execute("UPDATE games SET devices = ? WHERE id = ?", (raw_val, game_id))
+    if cur.rowcount == 0:
+        raise RegistryError(f"no game with id {game_id}")
+    return cleaned
 
 
 def set_game_category(conn: sqlite3.Connection, game_id: int, category: str) -> None:

@@ -28,6 +28,20 @@ const GAME_STATUS_LABELS = {
   on_hold: "On Hold",
   dropped: "Dropped",
 };
+const DEVICE_LIST = [
+  ["pc", "PC"],
+  ["ps5", "PS5"],
+  ["ps4", "PS4"],
+  ["ps3", "PS3"],
+  ["psvita", "PS Vita"],
+  ["xbox", "Xbox"],
+  ["switch", "Switch"],
+  ["steam_deck", "Steam Deck"],
+  ["mobile", "Mobile"],
+  ["retro", "Retro"],
+];
+const DEVICE_LABELS = Object.fromEntries(DEVICE_LIST);
+const PLAYSTATION_DEVICES = new Set(["ps5", "ps4", "ps3", "psvita"]);
 
 const SOURCE_LABELS = {
   tracker_auto: "Tracker Auto",
@@ -92,6 +106,7 @@ const state = {
   gameSearch: "",
   gameSort: "recent",
   libFilter: "all",
+  libDeviceFilter: "all",
   libStatusFilter: "all",
   gamesShown: GAMES_PAGE_SIZE,
   achGameFilter: "all",
@@ -397,6 +412,14 @@ function renderSidebarLibrary() {
       return false;
     }
     if (needle && !g.name.toLowerCase().includes(needle)) return false;
+    if (state.libDeviceFilter !== "all") {
+      const devs = g.devices || [];
+      if (state.libDeviceFilter === "playstation") {
+        if (!devs.some((d) => PLAYSTATION_DEVICES.has(d))) return false;
+      } else if (!devs.includes(state.libDeviceFilter)) {
+        return false;
+      }
+    }
     if (state.libStatusFilter !== "all" && (g.status || "") !== state.libStatusFilter) return false;
     if (state.libFilter === "steam") return (g.platforms || []).includes("steam");
     if (state.libFilter === "psn") return (g.platforms || []).includes("psn");
@@ -461,6 +484,12 @@ function renderSidebarLibrary() {
         }
         if (g.status && GAME_STATUS_LABELS[g.status]) {
           sub.appendChild(el("span", GAME_STATUS_LABELS[g.status], `badge status-${g.status}`));
+        }
+        const gDevs = g.devices || [];
+        if (gDevs.length > 0 && state.libDeviceFilter !== "all") {
+          sub.appendChild(
+            el("span", gDevs.map((d) => DEVICE_LABELS[d] || d).join(" · "), "muted")
+          );
         }
         body.appendChild(sub);
         btn.appendChild(body);
@@ -752,6 +781,42 @@ function renderGameHero() {
   fill.className = `progress-fill ${pct === 100 && tCount > 0 ? "done" : ""}`;
 
   renderGradePills(document.getElementById("game-hero-grades"), game.trophy_grades);
+
+  const devWrap = document.getElementById("game-hero-devices");
+  if (devWrap) {
+    const activeDevs = new Set(game.devices || []);
+    devWrap.replaceChildren(
+      ...DEVICE_LIST.map(([code, label]) => {
+        const isOn = activeDevs.has(code);
+        const btn = el("button", label, `chip${isOn ? " active" : ""}`);
+        btn.type = "button";
+        btn.title = isOn ? `Remove ${label} from played devices` : `Mark as played on ${label}`;
+        btn.addEventListener("click", async () => {
+          btn.disabled = true;
+          const next = new Set(activeDevs);
+          if (isOn) next.delete(code);
+          else next.add(code);
+          try {
+            await postAction("/api/actions/set-game-devices", {
+              game_id: game.id,
+              devices: next.size > 0 ? Array.from(next) : null,
+            });
+            showToast(
+              next.size > 0
+                ? `Updated devices for "${game.name}".`
+                : `Reset "${game.name}" to auto-detected devices.`,
+              true
+            );
+            await refresh();
+          } catch (err) {
+            btn.disabled = false;
+            showToast(err.message, false);
+          }
+        });
+        return btn;
+      })
+    );
+  }
 }
 
 function syncGameSelects() {
@@ -1778,6 +1843,11 @@ function wireEvents() {
   }
   document.getElementById("game-sort").addEventListener("change", (e) => {
     state.gameSort = e.target.value;
+    state.gamesShown = GAMES_PAGE_SIZE;
+    renderSidebarLibrary();
+  });
+  document.getElementById("lib-device-filter").addEventListener("change", (e) => {
+    state.libDeviceFilter = e.target.value;
     state.gamesShown = GAMES_PAGE_SIZE;
     renderSidebarLibrary();
   });

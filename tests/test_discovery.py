@@ -497,3 +497,80 @@ def test_games_vs_apps_discovery_filtering_reclassify_and_exclusion(tmp_path: Pa
         srv.shutdown()
         srv.server_close()
         t.join(timeout=3)
+
+
+def test_console_device_inference_and_custom_override(tmp_path: Path) -> None:
+    import json
+    import threading
+    from http.client import HTTPConnection
+
+    from achievement_tracker.db import open_database
+    from achievement_tracker.registry import add_executable, add_game, set_external_id
+    from achievement_tracker.server import build_summary, make_server
+
+    db_path = tmp_path / "tracker.db"
+    conn = open_database(db_path)
+    zzz = add_game(conn, "Zenless Zone Zero")
+    add_executable(conn, zzz, process_name="ZenlessZoneZero.exe")
+    set_external_id(conn, zzz, "psn", "NPWR32100_00", extra={"psn_platform": "PS5"})
+
+    bb = add_game(conn, "Bloodborne")
+    set_external_id(conn, bb, "psn", "NPWR06666_00", extra={"psn_platform": "PS4"})
+
+    halo = add_game(conn, "Halo Infinite")
+    set_external_id(conn, halo, "xbox", "TITLE_HALO")
+
+    summary = build_summary(conn)
+    by_name = {g["name"]: g for g in summary["games"]}
+    assert by_name["Zenless Zone Zero"]["devices"] == ["pc", "ps5"]
+    assert by_name["Bloodborne"]["devices"] == ["ps4"]
+    assert by_name["Halo Infinite"]["devices"] == ["xbox"]
+    conn.close()
+
+    srv = make_server(db_path, port=0)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    t.start()
+    try:
+        c = HTTPConnection("127.0.0.1", port, timeout=5)
+        host = f"127.0.0.1:{port}"
+        c.request("GET", "/api/csrf", headers={"Host": host})
+        csrf = json.loads(c.getresponse().read())["csrf_token"]
+
+        def _post(payload: dict) -> tuple[int, dict]:
+            b = json.dumps(payload).encode()
+            c.request(
+                "POST",
+                "/api/actions/set-game-devices",
+                body=b,
+                headers={
+                    "Host": host,
+                    "Origin": f"http://{host}",
+                    "Content-Type": "application/json",
+                    "X-CSRF-Token": csrf,
+                    "Content-Length": str(len(b)),
+                },
+            )
+            r = c.getresponse()
+            return r.status, json.loads(r.read())
+
+        st1, d1 = _post({"game_id": zzz, "devices": ["mobile", "pc", "ps5"]})
+        assert st1 == 200 and d1["devices"] == ["pc", "ps5", "mobile"]
+
+        st_bad, _ = _post({"game_id": zzz, "devices": ["gameboy_color"]})
+        assert st_bad == 400
+
+        # Verify summary reflects custom devices
+        c.request("GET", "/api/summary", headers={"Host": host})
+        s2 = json.loads(c.getresponse().read())
+        zzz_s = next(g for g in s2["games"] if g["id"] == zzz)
+        assert zzz_s["devices"] == ["pc", "ps5", "mobile"]
+        assert zzz_s["devices_custom"] is True
+
+        # Reset back to auto-detected devices
+        st_rst, d_rst = _post({"game_id": zzz, "devices": None})
+        assert st_rst == 200 and d_rst["devices"] is None
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        t.join(timeout=3)

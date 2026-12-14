@@ -82,6 +82,8 @@ from .registry import (
     rename_game,
     set_external_id,
     set_game_category,
+    set_game_devices,
+    sort_devices,
 )
 from .rules import compute_rule_progress, load_default_rules
 from .rpcs3 import RPCS3Error, discover_rpcs3_trophy_dirs, sync_rpcs3_trophy_dir
@@ -167,6 +169,7 @@ ACTION_ROUTES = frozenset(
         "/api/actions/remove-appid-dir",
         "/api/actions/set-game-category",
         "/api/actions/classify-apps",
+        "/api/actions/set-game-devices",
     }
 )
 VALID_GAME_STATUSES = frozenset({"playing", "completed", "backlog", "on_hold", "dropped"})
@@ -339,15 +342,64 @@ def build_summary(conn: sqlite3.Connection, clock: Clock = utc_now) -> dict[str,
     rarest_unlocks = [_serialize_shelf_item(r) for r in rarest_raw[:6]]
 
     platforms_by_game_sets: dict[int, set[str]] = {}
+    inferred_devices_sets: dict[int, set[str]] = {}
     for row in conn.execute(
-        "SELECT DISTINCT game_id, lower(platform) AS plat FROM game_external_ids WHERE platform IS NOT NULL"
+        "SELECT game_id, lower(platform) AS plat, extra FROM game_external_ids WHERE platform IS NOT NULL"
     ):
-        platforms_by_game_sets.setdefault(int(row["game_id"]), set()).add(str(row["plat"]))
+        gid_r = int(row["game_id"])
+        plat_r = str(row["plat"])
+        platforms_by_game_sets.setdefault(gid_r, set()).add(plat_r)
+        dset = inferred_devices_sets.setdefault(gid_r, set())
+        if plat_r in ("steam", "epic", "gog"):
+            dset.add("pc")
+        elif plat_r == "xbox":
+            dset.add("xbox")
+        elif plat_r == "retroachievements":
+            dset.add("retro")
+        elif plat_r == "psn":
+            psn_plat_str = ""
+            if row["extra"]:
+                try:
+                    ex_obj = json.loads(row["extra"])
+                    if isinstance(ex_obj, dict):
+                        psn_plat_str = str(ex_obj.get("psn_platform") or "").upper()
+                except json.JSONDecodeError:
+                    pass
+            matched_ps = False
+            if "PS5" in psn_plat_str:
+                dset.add("ps5")
+                matched_ps = True
+            if "PS4" in psn_plat_str:
+                dset.add("ps4")
+                matched_ps = True
+            if "PS3" in psn_plat_str:
+                dset.add("ps3")
+                matched_ps = True
+            if "VITA" in psn_plat_str:
+                dset.add("psvita")
+                matched_ps = True
+            if not matched_ps:
+                dset.add("ps5")
     for row in conn.execute(
         "SELECT DISTINCT game_id, lower(platform) AS plat FROM achievements "
         "WHERE game_id IS NOT NULL AND platform IS NOT NULL AND trim(platform) != '' AND lower(platform) != 'local'"
     ):
-        platforms_by_game_sets.setdefault(int(row["game_id"]), set()).add(str(row["plat"]))
+        gid_r = int(row["game_id"])
+        plat_r = str(row["plat"])
+        platforms_by_game_sets.setdefault(gid_r, set()).add(plat_r)
+        dset = inferred_devices_sets.setdefault(gid_r, set())
+        if plat_r == "ps4":
+            dset.add("ps4")
+        elif plat_r == "ps3":
+            dset.add("ps3")
+        elif plat_r == "xbox":
+            dset.add("xbox")
+        elif plat_r == "retroachievements":
+            dset.add("retro")
+        elif plat_r in ("steam", "epic", "gog"):
+            dset.add("pc")
+    for row in conn.execute("SELECT DISTINCT game_id FROM game_executables WHERE excluded = 0"):
+        inferred_devices_sets.setdefault(int(row["game_id"]), set()).add("pc")
     platforms_by_game: dict[int, list[str]] = {
         gid: sort_platforms(list(pset)) for gid, pset in platforms_by_game_sets.items()
     }
@@ -364,7 +416,9 @@ def build_summary(conn: sqlite3.Connection, clock: Clock = utc_now) -> dict[str,
     total = 0.0
     game_count = 0
     app_count = 0
-    for g in conn.execute("SELECT id, name, icon_path, status, category FROM games ORDER BY name COLLATE NOCASE"):
+    for g in conn.execute(
+        "SELECT id, name, icon_path, status, category, devices FROM games ORDER BY name COLLATE NOCASE"
+    ):
         gid = int(g["id"])
         cat = str(g["category"] or "game")
         is_app = cat == "app"
@@ -374,6 +428,21 @@ def build_summary(conn: sqlite3.Connection, clock: Clock = utc_now) -> dict[str,
             game_count += 1
         icon_route = _local_icon_route(g["icon_path"])
         rows = sessions_by_game.get(gid, [])
+        if rows:
+            inferred_devices_sets.setdefault(gid, set()).add("pc")
+        custom_devices: list[str] | None = None
+        if g["devices"]:
+            try:
+                parsed_dev = json.loads(g["devices"])
+                if isinstance(parsed_dev, list):
+                    custom_devices = sort_devices(parsed_dev)
+            except json.JSONDecodeError:
+                custom_devices = None
+        effective_devices = (
+            custom_devices
+            if custom_devices is not None
+            else sort_devices(inferred_devices_sets.get(gid, set()))
+        )
         playtime = sum(
             _duration(r["started_at"], r["ended_at"] or r["last_seen_at"]) for r in rows
         )
@@ -399,6 +468,8 @@ def build_summary(conn: sqlite3.Connection, clock: Clock = utc_now) -> dict[str,
                 gid, {"platinum": 0, "gold": 0, "silver": 0, "bronze": 0}
             ),
             "platforms": platforms_by_game.get(gid, []),
+            "devices": effective_devices,
+            "devices_custom": custom_devices is not None,
             "last_played": last_played,
             "playing_now": bool(open_row) and not stale and not is_app,
             "open_session_stale": stale,
@@ -2191,6 +2262,26 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     self._send_json(
                         HTTPStatus.OK,
                         {"ok": True, "reclassified": moved, "count": len(moved)},
+                    )
+                    return
+                if route == "/api/actions/set-game-devices":
+                    gid = _body_int(body, "game_id")
+                    raw_devs = body.get("devices")
+                    if raw_devs is not None and not isinstance(raw_devs, list):
+                        raise ValueError("devices must be a list of device codes or null")
+                    grow = conn.execute("SELECT name FROM games WHERE id = ?", (gid,)).fetchone()
+                    if grow is None:
+                        raise UnknownGameError(f"no game with id {gid}")
+                    with transaction(conn):
+                        saved_devs = set_game_devices(conn, gid, raw_devs)
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "game_id": gid,
+                            "name": str(grow["name"]),
+                            "devices": saved_devs,
+                        },
                     )
                     return
             finally:

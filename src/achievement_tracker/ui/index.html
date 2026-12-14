@@ -65,14 +65,28 @@
             <option value="name">A–Z</option>
           </select>
         </div>
-        <div class="sidebar-status-row">
-          <select id="lib-status-filter" class="input compact-select full-width" aria-label="Filter library by game status">
+        <div class="sidebar-status-row sidebar-filter-grid">
+          <select id="lib-device-filter" class="input compact-select" aria-label="Filter library by console or device">
+            <option value="all">All devices</option>
+            <option value="pc">PC</option>
+            <option value="playstation">PlayStation (All)</option>
+            <option value="ps5">PS5</option>
+            <option value="ps4">PS4</option>
+            <option value="ps3">PS3</option>
+            <option value="psvita">PS Vita</option>
+            <option value="xbox">Xbox</option>
+            <option value="switch">Nintendo Switch</option>
+            <option value="steam_deck">Steam Deck</option>
+            <option value="mobile">Mobile</option>
+            <option value="retro">Retro</option>
+          </select>
+          <select id="lib-status-filter" class="input compact-select" aria-label="Filter library by game status">
             <option value="all">All statuses</option>
-            <option value="playing">Status: Playing</option>
-            <option value="completed">Status: Completed</option>
-            <option value="backlog">Status: Backlog</option>
-            <option value="on_hold">Status: On Hold</option>
-            <option value="dropped">Status: Dropped</option>
+            <option value="playing">Playing</option>
+            <option value="completed">Completed</option>
+            <option value="backlog">Backlog</option>
+            <option value="on_hold">On Hold</option>
+            <option value="dropped">Dropped</option>
           </select>
         </div>
 
@@ -233,6 +247,10 @@
                 </div>
               </div>
               <div id="game-hero-grades" class="grade-row"></div>
+              <div class="hero-devices-row">
+                <span class="small muted">Played on:</span>
+                <div id="game-hero-devices" class="pill-group" role="group" aria-label="Consoles and devices played on"></div>
+              </div>
             </div>
           </div>
           <div class="game-hero-actions">
