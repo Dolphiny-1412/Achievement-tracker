@@ -76,13 +76,15 @@ def test_scoring_weights_level_curve_and_provenance_filter(tmp_path: Path, capsy
         )
         record_manual_achievement(conn, game_id=gid, key="m1", title="BL4 Clear")
         loaded = load_profile_score(conn)
-        assert loaded.total_points == 405
+        # Platinum (300) + Gold (90) = 390 XP; self_reported manual unlock awards 0 XP
+        assert loaded.total_points == 390
+        assert loaded.points_by_source["tracker_manual"] == 0
     finally:
         conn.close()
 
     assert cli.main(["--db", str(db_path), "score"]) == 0
     out = capsys.readouterr().out
-    assert "405 XP" in out and "Platinum 1" in out
+    assert "390 XP" in out and "Platinum 1" in out
 
     # Rarity-aware XP scaling + Rank + 100% Mastery Bonus
     assert xp_for_achievement(None, 0.8) == 120     # Ultra Rare floor
@@ -113,7 +115,7 @@ def test_scoring_weights_level_curve_and_provenance_filter(tmp_path: Path, capsy
         sc2 = load_profile_score(conn)
         assert sc2.completed_games == 1
         assert sc2.mastery_bonus_xp == MASTERY_BONUS_XP
-        assert sc2.total_xp == 405 + (5 * 15) + MASTERY_BONUS_XP
+        assert sc2.total_xp == 390 + (5 * 15) + MASTERY_BONUS_XP
     finally:
         conn.close()
 
@@ -125,15 +127,18 @@ def test_scoring_weights_level_curve_and_provenance_filter(tmp_path: Path, capsy
         c = HTTPConnection("127.0.0.1", port, timeout=5)
         c.request("GET", "/api/summary", headers={"Host": f"127.0.0.1:{port}"})
         summary = json.loads(c.getresponse().read())
-        assert summary["profile_score"]["total_xp"] == 405 + 75 + MASTERY_BONUS_XP
+        assert summary["profile_score"]["total_xp"] == 390 + 75 + MASTERY_BONUS_XP
         assert summary["profile_score"]["rank"] == rank_for_level(summary["profile_score"]["level"])
         by_name = {g["name"]: g for g in summary["games"]}
-        assert by_name["Bloodborne"]["score"] == 405
+        assert by_name["Bloodborne"]["score"] == 390
         assert by_name["Hollow Garden"]["score"] == 75 + MASTERY_BONUS_XP
 
         c.request("GET", "/api/v1/events", headers={"Host": f"127.0.0.1:{port}"})
         evts = json.loads(c.getresponse().read())["events"]
-        assert all(isinstance(e["xp"], int) and e["xp"] >= 15 for e in evts)
+        manual_evts = [e for e in evts if e["source"] == "tracker_manual"]
+        verified_evts = [e for e in evts if e["source"] != "tracker_manual"]
+        assert manual_evts and all(e["xp"] == 0 for e in manual_evts)
+        assert verified_evts and all(isinstance(e["xp"], int) and e["xp"] >= 15 for e in verified_evts)
     finally:
         srv.shutdown()
         srv.server_close()

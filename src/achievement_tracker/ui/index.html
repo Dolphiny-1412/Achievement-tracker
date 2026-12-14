@@ -312,6 +312,28 @@
           </section>
 
           <section class="panel">
+            <h2>Emulators &amp; GOG Galaxy</h2>
+            <p class="muted small">Import &amp; live-watch PS4 (<code>shadPS4</code>) and PS3 (<code>RPCS3</code>) trophy folders, or sync local GOG Galaxy achievements offline.</p>
+            <div class="stack">
+              <form id="form-shadps4" class="stack">
+                <label>shadPS4 folder (optional — blank auto-detects)
+                  <input name="directory" id="shadps4-dir" class="input" placeholder="e.g. C:\shadPS4\user\game_data">
+                </label>
+                <button type="submit" class="btn primary">Import &amp; Watch shadPS4 (PS4)</button>
+              </form>
+              <form id="form-rpcs3" class="stack">
+                <label>RPCS3 folder (contains dev_hdd0\home\...\trophy)
+                  <input name="directory" id="rpcs3-dir" class="input" required placeholder="e.g. D:\Emulators\RPCS3">
+                </label>
+                <button type="submit" class="btn">Import &amp; Watch RPCS3 (PS3)</button>
+              </form>
+              <button type="button" id="btn-gog-local" class="btn">Import Local GOG Galaxy (Keyless)</button>
+              <p id="emu-info" class="muted small"></p>
+              <div id="emu-watch-dirs" class="stack"></div>
+            </div>
+          </section>
+
+          <section class="panel">
             <h2>Optional Plugins (Layer 3)</h2>
             <p class="muted small">Read-only platform adapters are disabled by default. Secrets stay in Windows Credential Manager (never stored here).</p>
             <div id="plugin-list" class="stack"></div>

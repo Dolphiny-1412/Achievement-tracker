@@ -816,3 +816,113 @@ def test_live_watcher_hot_reloads_watchers_json(tmp_path: Path) -> None:
     finally:
         conn.close()
 
+
+def test_temporary_self_reported_toggle_awards_zero_xp_and_upgrades_when_verified(
+    tmp_path: Path,
+) -> None:
+    from achievement_tracker.plugins import ImportedAchievement
+    from achievement_tracker.scoring import load_profile_score
+    from achievement_tracker.unlocks import record_imported_achievements
+
+    db_path = tmp_path / "tracker.db"
+    conn = open_database(db_path)
+    gid = add_game(conn, "Standalone RPG")
+    # Seed 5 locked catalog achievements (enough for mastery bonus if all verified)
+    record_imported_achievements(
+        conn,
+        game_id=gid,
+        items=[
+            ImportedAchievement(f"A{i}", f"Quest {i}", None, False, platform="steam", grade="gold")
+            for i in range(5)
+        ],
+        source="platform_import",
+        origin="platform_import",
+        verification_level="platform_verified",
+        adapter_id="steam",
+    )
+    aids = [int(r[0]) for r in conn.execute("SELECT id FROM achievements ORDER BY id")]
+    conn.close()
+
+    srv = make_server(db_path, port=0)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    t.start()
+    try:
+        c = HTTPConnection("127.0.0.1", port, timeout=5)
+        host = f"127.0.0.1:{port}"
+        c.request("GET", "/api/csrf", headers={"Host": host})
+        csrf = json.loads(c.getresponse().read())["csrf_token"]
+
+        def _post(path: str, payload: dict) -> tuple[int, dict]:
+            b = json.dumps(payload).encode()
+            c.request(
+                "POST",
+                path,
+                body=b,
+                headers={
+                    "Host": host,
+                    "Origin": f"http://{host}",
+                    "Content-Type": "application/json",
+                    "X-CSRF-Token": csrf,
+                    "Content-Length": str(len(b)),
+                },
+            )
+            resp = c.getresponse()
+            return resp.status, json.loads(resp.read())
+
+        # Temporarily unlock all 5 as self-reported -> must grant 0 XP and 0 mastery bonus!
+        for aid in aids:
+            st, data = _post("/api/actions/toggle-achievement", {"achievement_id": aid, "unlocked": True})
+            assert st == 200 and data["changed"] is True and data["xp_awarded"] == 0
+            assert data["verification_level"] == "self_reported"
+
+        conn = open_database(db_path)
+        try:
+            sc = load_profile_score(conn)
+            assert sc.total_xp == 0
+            assert sc.completed_games == 0
+            assert sc.mastery_bonus_xp == 0
+        finally:
+            conn.close()
+
+        # Undo one self-reported unlock -> succeeds
+        st_undo, undo_data = _post("/api/actions/toggle-achievement", {"achievement_id": aids[0], "unlocked": False})
+        assert st_undo == 200 and undo_data["changed"] is True and undo_data["unlocked"] is False
+
+        # Now real verified import arrives for A1 (which was self_reported) -> upgrades cleanly & grants XP!
+        conn = open_database(db_path)
+        try:
+            imp = record_imported_achievements(
+                conn,
+                game_id=gid,
+                items=[ImportedAchievement("A1", "Quest 1", None, True, platform="steam", grade="gold")],
+                source="platform_import",
+                origin="platform_import",
+                verification_level="platform_verified",
+                adapter_id="steam",
+            )
+            assert imp.newly_unlocked == 1
+            sc_after = load_profile_score(conn)
+            assert sc_after.total_xp == 90
+        finally:
+            conn.close()
+
+        # Trying to undo the now-verified unlock A1 must be rejected (400)
+        st_bad, err_data = _post("/api/actions/toggle-achievement", {"achievement_id": aids[1], "unlocked": False})
+        assert st_bad == 400
+        assert "verified" in err_data["error"].lower()
+
+        # Emulator import with watch=true saves folder into watchers.json
+        rpcs3_root = tmp_path / "rpcs3"
+        _write_rpcs3_demons_souls(rpcs3_root, phalanx_unlocked=True)
+        st_r, r_data = _post("/api/actions/import-rpcs3", {"directory": str(rpcs3_root), "watch": True})
+        assert st_r == 200 and r_data["watching"] is True and r_data["catalogs_found"] == 1
+
+        c.request("GET", "/api/watchers", headers={"Host": host})
+        w_data = json.loads(c.getresponse().read())
+        assert len(w_data["rpcs3_dirs"]) == 1
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        t.join(timeout=3)
+

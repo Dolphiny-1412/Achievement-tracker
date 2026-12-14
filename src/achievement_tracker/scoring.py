@@ -61,6 +61,16 @@ class UnlockScoreInput:
     grade: str | None
     game_id: int | None = None
     rarity_percent: float | None = None
+    verification_level: str | None = None
+
+
+def is_xp_eligible(source: str, verification_level: str | None = None) -> bool:
+    """Self-reported / manual unlocks never award XP so players cannot cheese levels."""
+    if source == "tracker_manual":
+        return False
+    if verification_level == "self_reported":
+        return False
+    return True
 
 
 @dataclass(frozen=True)
@@ -174,7 +184,11 @@ def compute_profile_score(
     for u in unlocks:
         if allowed is not None and u.source not in allowed:
             continue
-        pts = xp_for_achievement(u.grade, u.rarity_percent)
+        pts = (
+            xp_for_achievement(u.grade, u.rarity_percent)
+            if is_xp_eligible(u.source, u.verification_level)
+            else 0
+        )
         xp_from_unlocks += pts
         total_unlocks += 1
         by_source[u.source] = by_source.get(u.source, 0) + pts
@@ -225,10 +239,12 @@ def load_profile_score(
     for r in deduped:
         src = str(r["source"])
         gid = int(r["game_id"]) if r.get("game_id") is not None else None
+        vlevel = str(r["verification_level"]) if r.get("verification_level") else None
+        eligible = is_xp_eligible(src, vlevel)
         if allowed is None or src in allowed:
             if gid is not None and src in ("platform_import", "emulator"):
                 game_totals[gid] = game_totals.get(gid, 0) + 1
-                if r["unlocked"]:
+                if r["unlocked"] and eligible:
                     game_unlocked[gid] = game_unlocked.get(gid, 0) + 1
         if r["unlocked"]:
             inputs.append(
@@ -237,6 +253,7 @@ def load_profile_score(
                     grade=str(r["grade"]) if r.get("grade") else None,
                     game_id=gid,
                     rarity_percent=float(r["rarity_percent"]) if r.get("rarity_percent") is not None else None,
+                    verification_level=vlevel,
                 )
             )
 

@@ -432,7 +432,30 @@ def record_imported_achievements(
             if cur.rowcount == 1:
                 newly += 1
             else:
-                already += 1
+                # If the user previously marked this trophy temporarily as self_reported,
+                # upgrade it cleanly to the verified unlock when real proof arrives.
+                if verification_level in ("platform_verified", "connector_reported", "rule_derived"):
+                    up = conn.execute(
+                        """
+                        UPDATE achievement_unlocks
+                        SET unlocked_at = ?, verification_level = ?, origin = ?, event_id = ?, recorded_at = ?
+                        WHERE achievement_id = ? AND verification_level = 'self_reported'
+                        """,
+                        (
+                            to_iso(occurred),
+                            verification_level,
+                            origin,
+                            event_id,
+                            now_iso,
+                            achievement_id,
+                        ),
+                    )
+                    if up.rowcount == 1:
+                        newly += 1
+                    else:
+                        already += 1
+                else:
+                    already += 1
 
     return ImportRecordSummary(
         definitions_seen=len(items),
@@ -490,6 +513,82 @@ def record_rule_matches(
     if not newly_unlocked_ids:
         return []
     return _fetch_unlocks_by_ids(conn, newly_unlocked_ids)
+
+
+def manual_toggle_achievement_unlock(
+    conn: sqlite3.Connection,
+    achievement_id: int,
+    *,
+    unlocked: bool,
+    clock: Clock = utc_now,
+) -> tuple[bool, str, str | None]:
+    """Temporarily mark an existing catalog achievement unlocked (self_reported, 0 XP) or undo it.
+
+    Never overwrites or removes verified unlocks (``platform_verified``,
+    ``connector_reported``, ``rule_derived``).
+    Returns ``(changed, title, verification_level)``.
+    """
+    row = conn.execute(
+        "SELECT id, game_id, title FROM achievements WHERE id = ?",
+        (achievement_id,),
+    ).fetchone()
+    if row is None:
+        raise ValueError(f"no achievement with id {achievement_id}")
+    title = str(row["title"])
+    gid = int(row["game_id"]) if row["game_id"] is not None else None
+    existing = conn.execute(
+        "SELECT verification_level FROM achievement_unlocks WHERE achievement_id = ?",
+        (achievement_id,),
+    ).fetchone()
+
+    if unlocked:
+        if existing is not None:
+            return False, title, str(existing["verification_level"])
+        now = clock()
+        now_iso = to_iso(now)
+        with transaction(conn):
+            event_id, _ = record_event(
+                conn,
+                idempotency_key=f"manual-toggle:{achievement_id}:{now_iso}",
+                event_type="manual_achievement_toggle",
+                source=MANUAL_ORIGIN,
+                game_id=gid,
+                payload={"achievement_id": achievement_id, "unlocked": True},
+                occurred_at=now,
+                clock=clock,
+            )
+            cur = conn.execute(
+                """
+                INSERT INTO achievement_unlocks
+                    (achievement_id, unlocked_at, verification_level, origin, event_id, recorded_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT (achievement_id) DO NOTHING
+                """,
+                (
+                    achievement_id,
+                    now_iso,
+                    MANUAL_VERIFICATION_LEVEL,
+                    MANUAL_ORIGIN,
+                    event_id,
+                    now_iso,
+                ),
+            )
+        return cur.rowcount == 1, title, MANUAL_VERIFICATION_LEVEL
+
+    # Undo: only permitted for self_reported unlocks (never erase verified proof).
+    if existing is None:
+        return False, title, None
+    vlevel = str(existing["verification_level"])
+    if vlevel != MANUAL_VERIFICATION_LEVEL:
+        raise ValueError(
+            f"cannot undo verified unlock ({vlevel}); only self_reported unlocks can be undone"
+        )
+    with transaction(conn):
+        cur = conn.execute(
+            "DELETE FROM achievement_unlocks WHERE achievement_id = ? AND verification_level = ?",
+            (achievement_id, MANUAL_VERIFICATION_LEVEL),
+        )
+    return cur.rowcount == 1, title, None
 
 
 def evaluate_database(

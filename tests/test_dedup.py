@@ -119,9 +119,9 @@ def test_cross_platform_psn_and_steam_deduplicated_across_summary_catalog_and_sc
         assert summary["trophy_grades"]["gold"] == 1
         assert summary["trophy_grades"]["bronze"] == 1
 
-        # Unified score counts Gold (90) + Bronze (15) + Manual (15) = 120 (never double-counted!)
+        # Unified score counts Gold (90) + Bronze (15) = 105 (manual/self_reported earns 0 XP; never double-counted!)
         score = load_profile_score(conn)
-        assert score.total_points == 90 + 15 + 15
+        assert score.total_points == 90 + 15
 
         # Unified /api/achievements shows 4 items (3 unified official + 1 manual)
         unified = build_achievements(conn, game_id=gid)

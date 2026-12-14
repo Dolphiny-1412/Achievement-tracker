@@ -725,12 +725,16 @@ function renderAchievements() {
                   : `${pct.toFixed(1)}%`;
           meta.appendChild(el("span", label, `badge rarity-${tier}`));
         }
-        if (typeof u.xp === "number" && u.xp > 0) {
+        const isSelfReported =
+          isUnlocked && (u.verification_level === "self_reported" || u.source === "tracker_manual");
+        if (isSelfReported) {
+          meta.appendChild(el("span", "0 XP · Self-Reported", "badge xp-pill zero"));
+        } else if (typeof u.xp === "number" && u.xp > 0) {
           meta.appendChild(
             el("span", isUnlocked ? `+${u.xp} XP` : `${u.xp} XP`, `badge xp-pill${isUnlocked ? "" : " locked"}`)
           );
         }
-        if (isUnlocked && u.verification_level) {
+        if (isUnlocked && u.verification_level && !isSelfReported) {
           meta.appendChild(el("span", u.verification_level, "badge muted"));
         } else if (!isUnlocked) {
           meta.appendChild(el("span", "Locked", "badge muted"));
@@ -739,6 +743,49 @@ function renderAchievements() {
         if (u.description) body.appendChild(el("div", u.description, "small muted"));
         if (isUnlocked && u.unlocked_at) {
           body.appendChild(el("div", `Unlocked ${fmtTime(u.unlocked_at)}`, "small muted"));
+        }
+        if (!isUnlocked && u.achievement_id) {
+          const act = el("div", null, "ach-actions");
+          const btn = el("button", "Unlock (0 XP)", "btn btn-tiny");
+          btn.type = "button";
+          btn.title = "Temporarily mark unlocked in your hub (self-reported, awards 0 XP)";
+          btn.addEventListener("click", async () => {
+            btn.disabled = true;
+            try {
+              await postAction("/api/actions/toggle-achievement", {
+                achievement_id: u.achievement_id,
+                unlocked: true,
+              });
+              showToast(`Marked "${u.title}" unlocked (Self-Reported · 0 XP).`, true);
+              await refresh({ forceAchievements: true });
+            } catch (err) {
+              btn.disabled = false;
+              showToast(err.message, false);
+            }
+          });
+          act.appendChild(btn);
+          body.appendChild(act);
+        } else if (isSelfReported && u.achievement_id && u.verification_level === "self_reported") {
+          const act = el("div", null, "ach-actions");
+          const btn = el("button", "Undo", "btn btn-tiny");
+          btn.type = "button";
+          btn.title = "Revert this self-reported unlock back to Locked";
+          btn.addEventListener("click", async () => {
+            btn.disabled = true;
+            try {
+              await postAction("/api/actions/toggle-achievement", {
+                achievement_id: u.achievement_id,
+                unlocked: false,
+              });
+              showToast(`Reverted "${u.title}" back to Locked.`, true);
+              await refresh({ forceAchievements: true });
+            } catch (err) {
+              btn.disabled = false;
+              showToast(err.message, false);
+            }
+          });
+          act.appendChild(btn);
+          body.appendChild(act);
         }
         head.appendChild(body);
         card.appendChild(head);
@@ -922,8 +969,33 @@ async function loadPluginsStatus() {
 
 async function loadWatchers() {
   const wrap = document.getElementById("watcher-list");
-  if (!wrap) return;
+  const emuWrap = document.getElementById("emu-watch-dirs");
   const data = await getJson("/api/watchers");
+  if (emuWrap) {
+    const emuNodes = [];
+    for (const d of data.shadps4_dirs || []) {
+      const r = el("div", null, "plugin-row");
+      const left = el("div", null, "ach-body");
+      left.appendChild(el("span", "shadPS4 (PS4)", "badge plat-ps4"));
+      left.appendChild(el("div", d, "muted watcher-path"));
+      r.appendChild(left);
+      emuNodes.push(r);
+    }
+    for (const d of data.rpcs3_dirs || []) {
+      const r = el("div", null, "plugin-row");
+      const left = el("div", null, "ach-body");
+      left.appendChild(el("span", "RPCS3 (PS3)", "badge plat-ps3"));
+      left.appendChild(el("div", d, "muted watcher-path"));
+      r.appendChild(left);
+      emuNodes.push(r);
+    }
+    if (emuNodes.length > 0) {
+      emuWrap.replaceChildren(...emuNodes);
+    } else {
+      emuWrap.replaceChildren();
+    }
+  }
+  if (!wrap) return;
   const watchers = data.file_watchers || [];
   if (watchers.length === 0) {
     wrap.replaceChildren(el("p", "No local achievement files watched yet.", "muted small"));
@@ -1385,6 +1457,73 @@ function wireEvents() {
     } catch (err) {
       info.textContent = err.message;
       showToast(err.message, false);
+    }
+  });
+
+  document.getElementById("form-shadps4").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const info = document.getElementById("emu-info");
+    const dir = String(document.getElementById("shadps4-dir").value || "").trim();
+    info.textContent = "Scanning shadPS4 trophy folders...";
+    try {
+      const res = await postAction("/api/actions/import-shadps4", {
+        directory: dir || null,
+        watch: Boolean(dir),
+      });
+      const msg =
+        res.catalogs_found > 0
+          ? `shadPS4: ${res.catalogs_found} game(s) synced, ${res.total_newly_unlocked} newly unlocked${res.watching ? " (live watch enabled)" : ""}.`
+          : `shadPS4: no TROP.XML catalogs found${res.watching ? " yet (folder saved for live watching)" : ""}.`;
+      info.textContent = msg;
+      showToast(msg, true);
+      await loadWatchers();
+      await refresh({ forceAchievements: true });
+    } catch (err) {
+      info.textContent = err.message;
+      showToast(err.message, false);
+    }
+  });
+
+  document.getElementById("form-rpcs3").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const info = document.getElementById("emu-info");
+    const dir = String(document.getElementById("rpcs3-dir").value || "").trim();
+    info.textContent = "Scanning RPCS3 trophy folders...";
+    try {
+      const res = await postAction("/api/actions/import-rpcs3", {
+        directory: dir,
+        watch: true,
+      });
+      const msg =
+        res.catalogs_found > 0
+          ? `RPCS3: ${res.catalogs_found} game(s) synced, ${res.total_newly_unlocked} newly unlocked (live watch enabled).`
+          : "RPCS3: no TROPCONF.SFM catalogs found yet (folder saved for live watching).";
+      info.textContent = msg;
+      showToast(msg, true);
+      await loadWatchers();
+      await refresh({ forceAchievements: true });
+    } catch (err) {
+      info.textContent = err.message;
+      showToast(err.message, false);
+    }
+  });
+
+  document.getElementById("btn-gog-local").addEventListener("click", async () => {
+    const btn = document.getElementById("btn-gog-local");
+    const info = document.getElementById("emu-info");
+    btn.disabled = true;
+    info.textContent = "Reading local GOG Galaxy database...";
+    try {
+      const res = await postAction("/api/actions/import-gog-local", {});
+      const msg = `GOG Galaxy: ${res.games_synced} game(s) (${res.games_created} new), ${res.definitions_seen} achievements, ${res.newly_unlocked} newly unlocked.`;
+      info.textContent = msg;
+      showToast(msg, true);
+      await refresh({ forceAchievements: true });
+    } catch (err) {
+      info.textContent = err.message;
+      showToast(err.message, false);
+    } finally {
+      btn.disabled = false;
     }
   });
 

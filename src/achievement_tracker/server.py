@@ -82,7 +82,7 @@ from .registry import (
 )
 from .rules import compute_rule_progress, load_default_rules
 from .rpcs3 import RPCS3Error, discover_rpcs3_trophy_dirs, sync_rpcs3_trophy_dir
-from .scoring import load_profile_score, xp_for_achievement
+from .scoring import is_xp_eligible, load_profile_score, xp_for_achievement
 from .shadps4 import (
     ShadPS4Error,
     default_shadps4_roots,
@@ -96,6 +96,7 @@ from .unlocks import (
     evaluate_database,
     list_unlocks,
     load_session_facts,
+    manual_toggle_achievement_unlock,
     record_imported_achievements,
     record_manual_achievement,
 )
@@ -155,6 +156,7 @@ ACTION_ROUTES = frozenset(
         "/api/actions/add-watch-file",
         "/api/actions/remove-watch-file",
         "/api/actions/sync-watch-file",
+        "/api/actions/toggle-achievement",
     }
 )
 MAX_HINT_IMPORT_BODY_BYTES = 256 * 1024
@@ -265,7 +267,11 @@ def build_summary(conn: sqlite3.Connection, clock: Clock = utc_now) -> dict[str,
                 "unlocked_platforms": r.get("unlocked_platforms", []),
                 "grade": r["grade"],
                 "rarity_percent": r.get("rarity_percent"),
-                "xp": xp_for_achievement(r["grade"], r.get("rarity_percent")),
+                "xp": (
+                    xp_for_achievement(r["grade"], r.get("rarity_percent"))
+                    if is_xp_eligible(str(r["source"]), r.get("verification_level"))
+                    else 0
+                ),
                 "icon": _local_icon_route(r.get("icon_path")),
                 "unlocked_at": r["unlocked_at"],
             }
@@ -650,7 +656,11 @@ def build_achievements(
                 "unlocked_platforms": r.get("unlocked_platforms", []),
                 "grade": r["grade"],
                 "rarity_percent": r.get("rarity_percent"),
-                "xp": xp_for_achievement(r["grade"], r.get("rarity_percent")),
+                "xp": (
+                    0
+                    if (is_unlocked and not is_xp_eligible(str(r["source"]), r.get("verification_level")))
+                    else xp_for_achievement(r["grade"], r.get("rarity_percent"))
+                ),
                 "icon": chosen_icon,
                 "is_hidden": bool(r["is_hidden"]),
                 "missable": bool(r["missable"]),
@@ -878,7 +888,11 @@ def build_v1_events(
                 "platforms": plats,
                 "grade": r["grade"],
                 "rarity_percent": r["rarity_percent"],
-                "xp": xp_for_achievement(r["grade"], r["rarity_percent"]),
+                "xp": (
+                    xp_for_achievement(r["grade"], r["rarity_percent"])
+                    if is_xp_eligible(str(r["source"]), r["verification_level"])
+                    else 0
+                ),
                 "icon": _local_icon_route(r["icon_path"]),
                 "unlocked_at": r["unlocked_at"],
                 "recorded_at": r["recorded_at"],
@@ -1617,6 +1631,24 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     return
                 if route == "/api/actions/import-shadps4":
                     raw_dir = _body_opt_str(body, "directory")
+                    watch = bool(body.get("watch", False))
+                    saved_watch = False
+                    if raw_dir and watch:
+                        resolved_dir = Path(raw_dir).expanduser().resolve()
+                        data_dir = self.server.db_path.parent
+                        cfg = load_watcher_config(data_dir)
+                        existing_dirs = list(cfg.shadps4_dirs)
+                        if all(str(p).casefold() != str(resolved_dir).casefold() for p in existing_dirs):
+                            existing_dirs.append(resolved_dir)
+                            save_watcher_config(
+                                data_dir,
+                                WatcherConfig(
+                                    shadps4_dirs=tuple(existing_dirs),
+                                    rpcs3_dirs=cfg.rpcs3_dirs,
+                                    file_watchers=cfg.file_watchers,
+                                ),
+                            )
+                        saved_watch = True
                     roots = [Path(raw_dir)] if raw_dir else default_shadps4_roots()
                     xmls = discover_shadps4_trophy_xmls(roots)
                     results = []
@@ -1644,11 +1676,30 @@ class DashboardHandler(BaseHTTPRequestHandler):
                             "catalogs_found": len(xmls),
                             "games": results,
                             "total_newly_unlocked": sum(r["newly_unlocked"] for r in results),
+                            "watching": saved_watch,
                         },
                     )
                     return
                 if route == "/api/actions/import-rpcs3":
                     raw_dir = _body_str(body, "directory")
+                    watch = bool(body.get("watch", False))
+                    saved_watch = False
+                    if watch:
+                        resolved_dir = Path(raw_dir).expanduser().resolve()
+                        data_dir = self.server.db_path.parent
+                        cfg = load_watcher_config(data_dir)
+                        existing_dirs = list(cfg.rpcs3_dirs)
+                        if all(str(p).casefold() != str(resolved_dir).casefold() for p in existing_dirs):
+                            existing_dirs.append(resolved_dir)
+                            save_watcher_config(
+                                data_dir,
+                                WatcherConfig(
+                                    shadps4_dirs=cfg.shadps4_dirs,
+                                    rpcs3_dirs=tuple(existing_dirs),
+                                    file_watchers=cfg.file_watchers,
+                                ),
+                            )
+                        saved_watch = True
                     tdirs = discover_rpcs3_trophy_dirs([Path(raw_dir)])
                     results = []
                     for tdir in tdirs:
@@ -1675,6 +1726,27 @@ class DashboardHandler(BaseHTTPRequestHandler):
                             "catalogs_found": len(tdirs),
                             "games": results,
                             "total_newly_unlocked": sum(r["newly_unlocked"] for r in results),
+                            "watching": saved_watch,
+                        },
+                    )
+                    return
+                if route == "/api/actions/toggle-achievement":
+                    aid = _body_int(body, "achievement_id")
+                    if not isinstance(body.get("unlocked"), bool):
+                        raise ValueError("unlocked must be a boolean")
+                    changed, title, vlevel = manual_toggle_achievement_unlock(
+                        conn, aid, unlocked=bool(body["unlocked"]), clock=self.server.clock
+                    )
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "achievement_id": aid,
+                            "title": title,
+                            "unlocked": bool(body["unlocked"]),
+                            "changed": changed,
+                            "verification_level": vlevel,
+                            "xp_awarded": 0,
                         },
                     )
                     return
