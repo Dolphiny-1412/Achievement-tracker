@@ -129,22 +129,29 @@ def test_cross_platform_psn_and_steam_deduplicated_across_summary_catalog_and_sc
         by_title_src = {(a["title"], a["source"]): a for a in unified["catalog"]}
         margit_official = by_title_src[("Margit, the Fell Omen", "platform_import")]
         assert margit_official["unlocked"] is True
+        assert margit_official["platform"] == "psn"
         assert margit_official["grade"] == "bronze"
-        assert margit_official["platforms"] == ["steam", "psn"]
+        assert margit_official["platforms"] == ["psn", "steam"]
         assert margit_official["unlocked_platforms"] == ["steam"]
         assert ("Margit, the Fell Omen", "tracker_manual") in by_title_src
+
+        # Live event feed also borrows PSN trophy grade when Steam unlocks Margit!
+        evts_er = build_v1_events(conn)["events"]
+        margit_evt = next(e for e in evts_er if e["title"] == "Margit, the Fell Omen" and e["platform"] == "steam")
+        assert margit_evt["grade"] == "bronze"
+        assert margit_evt["platforms"] == ["psn", "steam"]
 
         # Filtering to one specific platform still returns exact raw platform rows (lossless!),
         # while retaining cross-platform tags so you know where else the achievement exists.
         steam_only = build_achievements(conn, game_id=gid, platform="steam")
         assert steam_only["catalog_total"] == 3
         assert sum(1 for a in steam_only["catalog"] if a["unlocked"]) == 1
-        assert all(a["platforms"] == ["steam", "psn"] for a in steam_only["catalog"])
+        assert all(a["platforms"] == ["psn", "steam"] for a in steam_only["catalog"])
 
         psn_only = build_achievements(conn, game_id=gid, platform="psn")
         assert psn_only["catalog_total"] == 3
         assert sum(1 for a in psn_only["catalog"] if a["unlocked"]) == 1
-        assert all(a["platforms"] == ["steam", "psn"] for a in psn_only["catalog"])
+        assert all(a["platforms"] == ["psn", "steam"] for a in psn_only["catalog"])
     finally:
         conn.close()
 
@@ -269,7 +276,8 @@ def test_four_platform_unified_tags_steam_psn_xbox_epic(tmp_path: Path) -> None:
         assert unified["catalog_total"] == 2
         by_grade = {a["grade"]: a for a in unified["catalog"]}
         shared = by_grade["gold"]
-        assert shared["platforms"] == ["steam", "psn", "xbox", "epic"]
+        assert shared["platform"] == "psn"
+        assert shared["platforms"] == ["psn", "steam", "xbox", "epic"]
         assert shared["unlocked_platforms"] == ["psn"]
         assert shared["unlocked"] is True
 
@@ -277,15 +285,15 @@ def test_four_platform_unified_tags_steam_psn_xbox_epic(tmp_path: Path) -> None:
         assert plat_only["platforms"] == ["psn"]
         assert plat_only["unlocked_platforms"] == []
 
-        # Summary & recent_unlocks & live events all carry the unified platform tags
+        # Summary & recent_unlocks & live events all carry the unified platform tags (PSN primary)
         summary = build_summary(conn)
-        assert summary["games"][0]["platforms"] == ["steam", "psn", "xbox", "epic"]
-        assert summary["recent_unlocks"][0]["platforms"] == ["steam", "psn", "xbox", "epic"]
+        assert summary["games"][0]["platforms"] == ["psn", "steam", "xbox", "epic"]
+        assert summary["recent_unlocks"][0]["platforms"] == ["psn", "steam", "xbox", "epic"]
         assert summary["recent_unlocks"][0]["unlocked_platforms"] == ["psn"]
 
         evts = build_v1_events(conn)["events"]
         assert len(evts) == 1
-        assert evts[0]["platforms"] == ["steam", "psn", "xbox", "epic"]
+        assert evts[0]["platforms"] == ["psn", "steam", "xbox", "epic"]
     finally:
         conn.close()
 

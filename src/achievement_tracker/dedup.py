@@ -27,8 +27,8 @@ from typing import Any, Mapping, Sequence
 _PUNCT_RE = re.compile(r"[^a-z0-9]+")
 _GRADE_RANK = {"platinum": 0, "gold": 1, "silver": 2, "bronze": 3}
 _PLATFORM_ORDER: Mapping[str, int] = {
-    "steam": 0,
-    "psn": 1,
+    "psn": 0,
+    "steam": 1,
     "xbox": 2,
     "epic": 3,
     "gog": 4,
@@ -36,6 +36,7 @@ _PLATFORM_ORDER: Mapping[str, int] = {
     "ps4": 6,
     "ps3": 7,
 }
+_LEADING_ARTICLE_RE = re.compile(r"^(?:the|a|an)\s+")
 
 
 def sort_platforms(platforms: Sequence[str]) -> list[str]:
@@ -62,14 +63,25 @@ def normalize_achievement_title(title: str | None) -> str:
     return _PUNCT_RE.sub(" ", s.casefold()).strip()
 
 
-def _pick_primary_rank(row: Mapping[str, Any]) -> tuple[int, int, int, int]:
-    """Lower tuple wins when selecting the canonical display row for a group."""
+def _strip_article(norm_title: str) -> str:
+    stripped = _LEADING_ARTICLE_RE.sub("", norm_title).strip()
+    return stripped or norm_title
+
+
+def _pick_primary_rank(row: Mapping[str, Any]) -> tuple[int, int, int, int, int]:
+    """Lower tuple wins when selecting the canonical display row for a group.
+
+    PSN is prioritized as primary on cross-platform games (e.g., PSN + Steam)
+    because PSN provides structured Platinum/Gold/Silver/Bronze trophy grades.
+    """
+    plat = (str(row.get("platform") or "").strip().lower())
+    is_psn = 0 if plat == "psn" else 1
     grade = (row.get("grade") or "").strip().lower()
     has_grade = 0 if grade in _GRADE_RANK else 1
     has_icon = 0 if row.get("icon_path") or row.get("icon") else 1
     is_unlocked = 0 if row.get("unlocked") else 1
     aid = int(row.get("achievement_id") or row.get("id") or 0)
-    return (has_grade, has_icon, is_unlocked, aid)
+    return (is_psn, has_grade, has_icon, is_unlocked, aid)
 
 
 def deduplicate_catalog_rows(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
@@ -82,9 +94,25 @@ def deduplicate_catalog_rows(rows: Sequence[Mapping[str, Any]]) -> list[dict[str
     groups: list[list[dict[str, Any]]] = []
     # Map (game_id, norm_title) -> list of group indices (only for platform_import)
     index_by_key: dict[tuple[int, str], list[int]] = {}
+    # Map (game_id, article_stripped_title) -> list of group indices
+    index_by_loose_title: dict[tuple[int, str], list[int]] = {}
+    # Map (game_id, norm_desc) -> list of group indices (for >=20-char descriptions)
+    index_by_desc: dict[tuple[int, str], list[int]] = {}
     # Map (game_id, ach_key.casefold()) -> group index (only for platform_import)
     index_by_ach_key: dict[tuple[int, str], int] = {}
     deferred_connectors: list[dict[str, Any]] = []
+
+    def _try_place(cand_indices: Sequence[int], plat: str, item: dict[str, Any]) -> int | None:
+        for gidx in cand_indices:
+            existing_plats = {
+                (str(x.get("platform") or "").strip().lower())
+                for x in groups[gidx]
+            }
+            # Only collapse across DIFFERENT platforms (never collapse two trophies on the same platform).
+            if plat not in existing_plats:
+                groups[gidx].append(item)
+                return gidx
+        return None
 
     for raw in rows:
         item = dict(raw)
@@ -98,29 +126,37 @@ def deduplicate_catalog_rows(rows: Sequence[Mapping[str, Any]]) -> list[dict[str
         source = str(item.get("source") or "")
         plat = (str(item.get("platform") or "").strip().lower()) or None
         norm_title = normalize_achievement_title(str(item.get("title") or ""))
+        loose_title = _strip_article(norm_title) if norm_title else ""
+        norm_desc = normalize_achievement_title(str(item.get("description") or ""))
+        if len(norm_desc) < 20:
+            norm_desc = ""
         raw_key = str(item.get("key") or "").strip().casefold()
 
-        placed = False
         if source == "platform_import" and gid is not None and plat and norm_title:
             gkey = (int(gid), norm_title)
-            for gidx in index_by_key.get(gkey, ()):
-                existing_plats = {
-                    (str(x.get("platform") or "").strip().lower())
-                    for x in groups[gidx]
-                }
-                # Only collapse across DIFFERENT platforms (never collapse two trophies on the same platform).
-                if plat not in existing_plats:
-                    groups[gidx].append(item)
-                    if raw_key:
-                        index_by_ach_key.setdefault((int(gid), raw_key), gidx)
-                    placed = True
-                    break
-            if not placed:
-                gidx = len(groups)
+            lkey = (int(gid), loose_title)
+            dkey = (int(gid), norm_desc) if norm_desc else None
+            placed_idx = _try_place(index_by_key.get(gkey, ()), plat, item)
+            if placed_idx is None and loose_title:
+                placed_idx = _try_place(index_by_loose_title.get(lkey, ()), plat, item)
+            if placed_idx is None and dkey is not None:
+                placed_idx = _try_place(index_by_desc.get(dkey, ()), plat, item)
+            if placed_idx is None:
+                placed_idx = len(groups)
                 groups.append([item])
-                index_by_key.setdefault(gkey, []).append(gidx)
-                if raw_key:
-                    index_by_ach_key.setdefault((int(gid), raw_key), gidx)
+            index_by_key.setdefault(gkey, [])
+            if placed_idx not in index_by_key[gkey]:
+                index_by_key[gkey].append(placed_idx)
+            if loose_title:
+                index_by_loose_title.setdefault(lkey, [])
+                if placed_idx not in index_by_loose_title[lkey]:
+                    index_by_loose_title[lkey].append(placed_idx)
+            if dkey is not None:
+                index_by_desc.setdefault(dkey, [])
+                if placed_idx not in index_by_desc[dkey]:
+                    index_by_desc[dkey].append(placed_idx)
+            if raw_key:
+                index_by_ach_key.setdefault((int(gid), raw_key), placed_idx)
         elif source == "game_connector" and gid is not None:
             deferred_connectors.append(item)
         else:

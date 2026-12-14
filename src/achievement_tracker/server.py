@@ -1021,14 +1021,20 @@ def build_v1_events(
         params,
     ).fetchall()
     event_gids = sorted(
-        {int(r["game_id"]) for r in rows if r["source"] == "platform_import" and r["game_id"] is not None}
+        {
+            int(r["game_id"])
+            for r in rows
+            if r["source"] in ("platform_import", "game_connector") and r["game_id"] is not None
+        }
     )
     event_plats_map: dict[tuple[int, str], set[str]] = {}
+    event_grade_map: dict[tuple[int, str], str] = {}
+    _ev_grade_rank = {"platinum": 0, "gold": 1, "silver": 2, "bronze": 3}
     if event_gids:
         placeholders = ",".join("?" for _ in event_gids)
         for prow in conn.execute(
             f"""
-            SELECT game_id, title, lower(platform) AS plat
+            SELECT game_id, title, lower(platform) AS plat, lower(grade) AS grade
             FROM achievements
             WHERE source = 'platform_import'
               AND platform IS NOT NULL AND trim(platform) != ''
@@ -1037,16 +1043,27 @@ def build_v1_events(
             event_gids,
         ):
             nt = normalize_achievement_title(str(prow["title"] or ""))
-            if nt:
-                event_plats_map.setdefault((int(prow["game_id"]), nt), set()).add(str(prow["plat"]))
+            if not nt:
+                continue
+            ekey = (int(prow["game_id"]), nt)
+            event_plats_map.setdefault(ekey, set()).add(str(prow["plat"]))
+            gr = str(prow["grade"] or "").strip().lower()
+            if gr in _ev_grade_rank:
+                prev = event_grade_map.get(ekey)
+                if prev is None or _ev_grade_rank[gr] < _ev_grade_rank[prev]:
+                    event_grade_map[ekey] = gr
 
     events = []
     for r in rows:
         plat = (str(r["platform"] or "").strip().lower()) or None
         gid = int(r["game_id"]) if r["game_id"] is not None else None
-        if r["source"] == "platform_import" and gid is not None and plat:
+        effective_grade = r["grade"]
+        if r["source"] in ("platform_import", "game_connector") and gid is not None:
             skey = (gid, normalize_achievement_title(str(r["title"] or "")))
-            plats = sort_platforms(list(event_plats_map.get(skey, {plat})))
+            raw_plats = event_plats_map.get(skey, {plat} if (plat and plat != "local") else set())
+            plats = sort_platforms(list(raw_plats))
+            if not effective_grade and skey in event_grade_map:
+                effective_grade = event_grade_map[skey]
         else:
             plats = [plat] if plat else []
         events.append(
@@ -1060,10 +1077,10 @@ def build_v1_events(
                 "source": r["source"],
                 "platform": r["platform"],
                 "platforms": plats,
-                "grade": r["grade"],
+                "grade": effective_grade,
                 "rarity_percent": r["rarity_percent"],
                 "xp": (
-                    xp_for_achievement(r["grade"], r["rarity_percent"])
+                    xp_for_achievement(effective_grade, r["rarity_percent"])
                     if is_xp_eligible(str(r["source"]), r["verification_level"])
                     else 0
                 ),
