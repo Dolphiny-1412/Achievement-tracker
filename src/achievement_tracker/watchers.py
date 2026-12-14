@@ -671,6 +671,7 @@ class LiveWatcherManager:
         self,
         *,
         config: WatcherConfig | None = None,
+        config_dir: Path | None = None,
         steam_root: Path | None = None,
         steam_id: str | None = None,
         stats_dir: Path | None = None,
@@ -678,7 +679,19 @@ class LiveWatcherManager:
         cache_root: Path | None = None,
         steam_reader: Callable[..., list[ImportedAchievement]] = read_local_steam_achievements,
     ) -> None:
-        self._config = config or WatcherConfig()
+        self._config_dir = config_dir
+        self._config_fp: tuple[int, int] | None = (
+            _file_fingerprint(watchers_config_path(config_dir)) if config_dir is not None else None
+        )
+        if config is not None:
+            self._config = config
+        elif config_dir is not None:
+            try:
+                self._config = load_watcher_config(config_dir)
+            except WatcherConfigError:
+                self._config = WatcherConfig()
+        else:
+            self._config = WatcherConfig()
         self._steam_root = steam_root
         self._steam_id = steam_id
         self._stats_dir = stats_dir
@@ -688,6 +701,18 @@ class LiveWatcherManager:
         self._fingerprints: dict[str, tuple[int, int]] = {}
         self._steam_acct_cache: str | None = None
         self._steam_stats_resolved: bool = False
+
+    def _reload_config_if_changed(self) -> None:
+        if self._config_dir is None:
+            return
+        fp = _file_fingerprint(watchers_config_path(self._config_dir))
+        if fp == self._config_fp:
+            return
+        self._config_fp = fp
+        try:
+            self._config = load_watcher_config(self._config_dir)
+        except WatcherConfigError:
+            pass
 
     def _resolve_steam_paths(self) -> tuple[Path | None, str | None]:
         if not self._steam_stats_resolved:
@@ -720,6 +745,7 @@ class LiveWatcherManager:
         clock: Clock = utc_now,
     ) -> list[LiveWatchHit]:
         """Check all configured live watchers and record any newly observed unlocks."""
+        self._reload_config_if_changed()
         hits: list[LiveWatchHit] = []
         hits.extend(self._poll_active_steam(conn, active_game_ids, clock=clock))
         hits.extend(self._poll_shadps4(conn, clock=clock))

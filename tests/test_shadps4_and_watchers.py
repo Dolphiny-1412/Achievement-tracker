@@ -658,3 +658,161 @@ def test_generic_json_map_and_ini_map_watchers_with_catalog_enrichment(tmp_path:
     assert cli.main(["--db", str(db_path), "watch-file", "remove", "--id", "sf_ini"]) == 0
     assert len(load_watcher_config(tmp_path).file_watchers) == 1
 
+
+def test_watch_file_dashboard_api_add_sync_remove_and_csrf(tmp_path: Path) -> None:
+    db_path = tmp_path / "tracker.db"
+    conn = open_database(db_path)
+    gid = add_game(conn, "Anomalous Coffee Machine")
+    conn.close()
+
+    ach_file = tmp_path / "achievements.json"
+    ach_file.write_text(
+        json.dumps({"ACH_ESPRESSO": {"earned": True, "earned_time": 1734200000}}),
+        encoding="utf-8",
+    )
+
+    srv = make_server(db_path, port=0)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    t.start()
+    try:
+        c = HTTPConnection("127.0.0.1", port, timeout=5)
+        host = f"127.0.0.1:{port}"
+        c.request("GET", "/api/csrf", headers={"Host": host})
+        csrf = json.loads(c.getresponse().read())["csrf_token"]
+
+        # Without CSRF token -> 403
+        bad_body = json.dumps({"game_id": gid, "file_path": str(ach_file)}).encode()
+        c.request(
+            "POST",
+            "/api/actions/add-watch-file",
+            body=bad_body,
+            headers={"Host": host, "Origin": f"http://{host}", "Content-Type": "application/json", "Content-Length": str(len(bad_body))},
+        )
+        assert c.getresponse().status == 403
+        c.close()
+
+        # Reopen after 403 and add watcher with auto format detection
+        c = HTTPConnection("127.0.0.1", port, timeout=5)
+        add_body = json.dumps({"game_id": gid, "file_path": str(ach_file), "format": "auto"}).encode()
+        c.request(
+            "POST",
+            "/api/actions/add-watch-file",
+            body=add_body,
+            headers={
+                "Host": host,
+                "Origin": f"http://{host}",
+                "Content-Type": "application/json",
+                "X-CSRF-Token": csrf,
+                "Content-Length": str(len(add_body)),
+            },
+        )
+        r_add = c.getresponse()
+        assert r_add.status == 200
+        added = json.loads(r_add.read())
+        assert added["ok"] is True
+        assert added["format"] == "json_map"
+        assert added["exists"] is True
+        assert added["newly_unlocked"] == 1
+        wid = added["id"]
+
+        # GET /api/watchers lists the saved watcher
+        c.request("GET", "/api/watchers", headers={"Host": host})
+        r_list = c.getresponse()
+        assert r_list.status == 200
+        listed = json.loads(r_list.read())
+        assert len(listed["file_watchers"]) == 1
+        assert listed["file_watchers"][0]["id"] == wid
+        assert listed["file_watchers"][0]["exists"] is True
+
+        # Update the watched file and hit POST /api/actions/sync-watch-file
+        ach_file.write_text(
+            json.dumps(
+                {
+                    "ACH_ESPRESSO": {"earned": True, "earned_time": 1734200000},
+                    "ACH_LATTE": {"earned": True, "earned_time": 1734200500},
+                }
+            ),
+            encoding="utf-8",
+        )
+        sync_body = json.dumps({"id": wid}).encode()
+        c.request(
+            "POST",
+            "/api/actions/sync-watch-file",
+            body=sync_body,
+            headers={
+                "Host": host,
+                "Origin": f"http://{host}",
+                "Content-Type": "application/json",
+                "X-CSRF-Token": csrf,
+                "Content-Length": str(len(sync_body)),
+            },
+        )
+        r_sync = c.getresponse()
+        assert r_sync.status == 200
+        synced = json.loads(r_sync.read())
+        assert synced["newly_unlocked"] == 1
+        assert synced["already_unlocked"] == 1
+
+        # Remove watcher via POST /api/actions/remove-watch-file
+        rm_body = json.dumps({"id": wid}).encode()
+        c.request(
+            "POST",
+            "/api/actions/remove-watch-file",
+            body=rm_body,
+            headers={
+                "Host": host,
+                "Origin": f"http://{host}",
+                "Content-Type": "application/json",
+                "X-CSRF-Token": csrf,
+                "Content-Length": str(len(rm_body)),
+            },
+        )
+        r_rm = c.getresponse()
+        assert r_rm.status == 200
+        assert json.loads(r_rm.read())["removed"] == wid
+
+        c.request("GET", "/api/watchers", headers={"Host": host})
+        r_empty = c.getresponse()
+        assert r_empty.status == 200
+        assert json.loads(r_empty.read())["file_watchers"] == []
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        t.join(timeout=3)
+
+
+def test_live_watcher_hot_reloads_watchers_json(tmp_path: Path) -> None:
+    db_path = tmp_path / "tracker.db"
+    conn = open_database(db_path)
+    try:
+        add_game(conn, "Drunken Goddess Reflux")
+        mgr = LiveWatcherManager(config_dir=tmp_path, include_default_shadps4=False)
+        assert mgr.poll(conn) == []
+
+        # Save a new watcher to watchers.json AFTER LiveWatcherManager started
+        ach_file = tmp_path / "achievements.ini"
+        ach_file.write_text("[ACH_FIRST_POUR]\nAchieved = 1\n", encoding="utf-8")
+        save_watcher_config(
+            tmp_path,
+            parse_watcher_config(
+                {
+                    "schema_version": 1,
+                    "file_watchers": [
+                        {
+                            "id": "dgr_ini",
+                            "game": "Drunken Goddess Reflux",
+                            "file_path": str(ach_file),
+                            "format": "ini_map",
+                        }
+                    ],
+                }
+            ),
+        )
+        hits = mgr.poll(conn)
+        assert len(hits) == 1
+        assert hits[0].source == "file_watcher"
+        assert hits[0].newly_unlocked == 1
+    finally:
+        conn.close()
+

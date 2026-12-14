@@ -783,6 +783,9 @@ tr:last-child td { border-bottom: none; }
 .progress-fill.done { background: linear-gradient(90deg, var(--good), var(--plat)); }
 
 .more-wrap { margin-top: 14px; text-align: center; }
+.watcher-list { margin-top: 12px; }
+.watcher-path { word-break: break-all; font-family: ui-monospace, Consolas, monospace; font-size: 0.74rem; }
+.watcher-actions { display: flex; gap: 6px; flex-shrink: 0; }
 
 /* --- Manage Grid & Controls --- */
 

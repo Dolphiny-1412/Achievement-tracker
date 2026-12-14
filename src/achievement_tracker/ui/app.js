@@ -662,6 +662,7 @@ function syncGameSelects() {
   populate("rename-game-select", false, false, true);
   populate("merge-source-select", false, false, true);
   populate("merge-target-select", false, false, true);
+  populate("watch-file-game", false, false, true);
 
   const achSel = document.getElementById("ach-game-filter");
   if (achSel && state.achGameFilter) {
@@ -859,6 +860,7 @@ function switchTab(target) {
   }
   if (target === "manage") {
     loadPluginsStatus().catch(() => {});
+    loadWatchers().catch(() => {});
   }
 }
 
@@ -914,6 +916,69 @@ async function loadPluginsStatus() {
       });
       item.appendChild(btn);
       return item;
+    })
+  );
+}
+
+async function loadWatchers() {
+  const wrap = document.getElementById("watcher-list");
+  if (!wrap) return;
+  const data = await getJson("/api/watchers");
+  const watchers = data.file_watchers || [];
+  if (watchers.length === 0) {
+    wrap.replaceChildren(el("p", "No local achievement files watched yet.", "muted small"));
+    return;
+  }
+  wrap.replaceChildren(
+    ...watchers.map((w) => {
+      const row = el("div", null, "plugin-row");
+      const left = el("div", null, "ach-body");
+      left.appendChild(el("div", w.game, "ach-title"));
+      const meta = el("div", null, "ach-meta");
+      meta.appendChild(el("span", w.format, "badge src-game_connector"));
+      meta.appendChild(
+        el("span", w.exists ? "File found" : "Waiting for file", `badge ${w.exists ? "src-platform_import" : "muted"}`)
+      );
+      left.appendChild(meta);
+      left.appendChild(el("div", w.file_path, "muted watcher-path"));
+      row.appendChild(left);
+
+      const actions = el("div", null, "watcher-actions");
+      const syncBtn = el("button", "Sync", "btn small-btn");
+      syncBtn.type = "button";
+      syncBtn.addEventListener("click", async () => {
+        syncBtn.disabled = true;
+        try {
+          const res = await postAction("/api/actions/sync-watch-file", { id: w.id });
+          const msg = res.exists
+            ? `${res.game}: ${res.definitions_seen} seen, ${res.newly_unlocked} newly unlocked, ${res.already_unlocked} already unlocked.`
+            : `${res.game}: file not found yet.`;
+          showToast(msg, res.exists);
+          await refresh({ forceAchievements: true });
+          await loadWatchers();
+        } catch (err) {
+          showToast(err.message, false);
+        } finally {
+          syncBtn.disabled = false;
+        }
+      });
+      const delBtn = el("button", "Remove", "btn small-btn");
+      delBtn.type = "button";
+      delBtn.addEventListener("click", async () => {
+        delBtn.disabled = true;
+        try {
+          await postAction("/api/actions/remove-watch-file", { id: w.id });
+          showToast(`Removed watcher for ${w.game}.`, true);
+          await loadWatchers();
+        } catch (err) {
+          delBtn.disabled = false;
+          showToast(err.message, false);
+        }
+      });
+      actions.appendChild(syncBtn);
+      actions.appendChild(delBtn);
+      row.appendChild(actions);
+      return row;
     })
   );
 }
@@ -1294,6 +1359,32 @@ function wireEvents() {
       showToast(err.message, false);
     } finally {
       btn.disabled = false;
+    }
+  });
+
+  document.getElementById("form-watch-file").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    const info = document.getElementById("watch-file-info");
+    info.textContent = "Saving watcher and syncing file...";
+    try {
+      const res = await postAction("/api/actions/add-watch-file", {
+        game_id: Number(fd.get("game_id")),
+        file_path: String(fd.get("file_path") || "").trim(),
+        format: String(fd.get("format") || "auto"),
+        sync: true,
+      });
+      document.getElementById("watch-file-path").value = "";
+      const msg = res.exists
+        ? `Watching ${res.game} (${res.format}): ${res.definitions_seen} seen, ${res.newly_unlocked} newly unlocked, ${res.already_unlocked} already unlocked.`
+        : `Watching ${res.game} (${res.format}) — file not created yet; will sync automatically as soon as it appears.`;
+      info.textContent = msg;
+      showToast(msg, true);
+      await loadWatchers();
+      await refresh({ forceAchievements: true });
+    } catch (err) {
+      info.textContent = err.message;
+      showToast(err.message, false);
     }
   });
 

@@ -289,6 +289,29 @@
           </section>
 
           <section class="panel">
+            <h2>Watch Local Achievement File</h2>
+            <p class="muted small">Point at any standalone game's local JSON or INI achievement file. Unlocks are detected live (no launcher needed) and matched to real icons &amp; rarity.</p>
+            <form id="form-watch-file" class="stack">
+              <label>Game
+                <select name="game_id" id="watch-file-game" class="input" required></select>
+              </label>
+              <label>Achievement file path (.json or .ini)
+                <input name="file_path" id="watch-file-path" class="input" required placeholder="e.g. C:\path\to\achievements.json">
+              </label>
+              <label>Format
+                <select name="format" id="watch-file-format" class="input">
+                  <option value="auto">Auto-detect (.json / .ini)</option>
+                  <option value="json_map">JSON map (json_map)</option>
+                  <option value="ini_map">INI sections (ini_map)</option>
+                </select>
+              </label>
+              <button type="submit" class="btn primary">Watch &amp; Sync Now</button>
+              <p id="watch-file-info" class="muted small"></p>
+            </form>
+            <div id="watcher-list" class="stack watcher-list"></div>
+          </section>
+
+          <section class="panel">
             <h2>Optional Plugins (Layer 3)</h2>
             <p class="muted small">Read-only platform adapters are disabled by default. Secrets stay in Windows Credential Manager (never stored here).</p>
             <div id="plugin-list" class="stack"></div>

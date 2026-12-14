@@ -756,6 +756,7 @@ def run_monitor(
             wcfg = WatcherConfig()
         live_watchers = LiveWatcherManager(
             config=wcfg,
+            config_dir=db_path.parent,
             cache_root=cache_root,
         )
     conn = open_database(db_path)

@@ -99,6 +99,15 @@ from .unlocks import (
     record_imported_achievements,
     record_manual_achievement,
 )
+from .watchers import (
+    BULK_MAP_FORMATS,
+    FileWatchSpec,
+    WatcherConfig,
+    WatcherConfigError,
+    load_watcher_config,
+    save_watcher_config,
+    sync_file_watch_spec,
+)
 
 UI_DIR = Path(__file__).parent / "ui"
 ALLOWED_BIND_HOSTS = {"127.0.0.1", "localhost"}
@@ -143,6 +152,9 @@ ACTION_ROUTES = frozenset(
         "/api/actions/merge-games",
         "/api/actions/set-hint",
         "/api/actions/import-hints",
+        "/api/actions/add-watch-file",
+        "/api/actions/remove-watch-file",
+        "/api/actions/sync-watch-file",
     }
 )
 MAX_HINT_IMPORT_BODY_BYTES = 256 * 1024
@@ -1114,6 +1126,37 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 )
             self._send_json(HTTPStatus.OK, {"plugins": items})
             return
+        if route == "/api/watchers":
+            data_dir = self.server.db_path.parent
+            try:
+                cfg = load_watcher_config(data_dir)
+            except WatcherConfigError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            fw_items = []
+            for fw in cfg.file_watchers:
+                try:
+                    exists = fw.file_path.is_file()
+                except OSError:
+                    exists = False
+                fw_items.append(
+                    {
+                        "id": fw.id,
+                        "game": fw.game,
+                        "file_path": str(fw.file_path),
+                        "format": fw.format,
+                        "exists": exists,
+                    }
+                )
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "file_watchers": fw_items,
+                    "shadps4_dirs": [str(p) for p in cfg.shadps4_dirs],
+                    "rpcs3_dirs": [str(p) for p in cfg.rpcs3_dirs],
+                },
+            )
+            return
         if route == "/api/running-suggestions":
             self._api_read(
                 lambda conn, q: build_running_suggestions(
@@ -1689,11 +1732,142 @@ class DashboardHandler(BaseHTTPRequestHandler):
                         },
                     )
                     return
+                if route == "/api/actions/add-watch-file":
+                    raw_fp = _body_str(body, "file_path")
+                    raw_gid = body.get("game_id")
+                    game_name: str | None = None
+                    if raw_gid is not None and not isinstance(raw_gid, bool):
+                        if not isinstance(raw_gid, int) or raw_gid <= 0:
+                            raise ValueError("game_id must be a positive integer")
+                        grow = conn.execute(
+                            "SELECT name FROM games WHERE id = ?", (raw_gid,)
+                        ).fetchone()
+                        if grow is None:
+                            raise UnknownGameError(f"no game with id {raw_gid}")
+                        game_name = str(grow["name"])
+                    else:
+                        g_query = _body_str(body, "game")
+                        g_obj = find_game(conn, g_query)
+                        if g_obj is None:
+                            raise UnknownGameError(f"no game named {g_query!r}")
+                        game_name = g_obj.name
+                    fpath = Path(raw_fp.strip()).expanduser().resolve()
+                    raw_fmt = (_body_opt_str(body, "format") or "auto").lower()
+                    if raw_fmt == "auto":
+                        ext = fpath.suffix.lower()
+                        fmt = "ini_map" if ext in (".ini", ".cfg", ".conf", ".txt") else "json_map"
+                    elif raw_fmt in BULK_MAP_FORMATS:
+                        fmt = raw_fmt
+                    else:
+                        raise ValueError("format must be auto, json_map, or ini_map")
+                    custom_id = _body_opt_str(body, "id")
+                    if custom_id:
+                        wid = custom_id
+                    else:
+                        slug = _SLUG_RE.sub("_", game_name.casefold()).strip("_")[:40] or "game"
+                        wid = f"{slug}_{fmt}"
+                    if not re.match(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$", wid):
+                        raise WatcherConfigError(f"invalid watcher id {wid!r}")
+                    do_sync = bool(body.get("sync", True))
+                    data_dir = self.server.db_path.parent
+                    cfg = load_watcher_config(data_dir)
+                    spec = FileWatchSpec(id=wid, game=game_name, file_path=fpath, format=fmt)
+                    updated = tuple(fw for fw in cfg.file_watchers if fw.id != spec.id) + (spec,)
+                    save_watcher_config(
+                        data_dir,
+                        WatcherConfig(
+                            shadps4_dirs=cfg.shadps4_dirs,
+                            rpcs3_dirs=cfg.rpcs3_dirs,
+                            file_watchers=updated,
+                        ),
+                    )
+                    try:
+                        exists = fpath.is_file()
+                    except OSError:
+                        exists = False
+                    defs_seen = 0
+                    newly = 0
+                    already = 0
+                    if do_sync and exists:
+                        synced = sync_file_watch_spec(conn, spec, clock=self.server.clock)
+                        if synced is not None:
+                            _gid, _gn, ssum = synced
+                            defs_seen = ssum.definitions_seen
+                            newly = ssum.newly_unlocked
+                            already = ssum.already_unlocked
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "id": spec.id,
+                            "game": spec.game,
+                            "file_path": str(spec.file_path),
+                            "format": spec.format,
+                            "exists": exists,
+                            "definitions_seen": defs_seen,
+                            "newly_unlocked": newly,
+                            "already_unlocked": already,
+                        },
+                    )
+                    return
+                if route == "/api/actions/remove-watch-file":
+                    wid = _body_str(body, "id")
+                    data_dir = self.server.db_path.parent
+                    cfg = load_watcher_config(data_dir)
+                    remaining = tuple(fw for fw in cfg.file_watchers if fw.id != wid)
+                    if len(remaining) == len(cfg.file_watchers):
+                        raise WatcherConfigError(f"no file watcher with id {wid!r}")
+                    save_watcher_config(
+                        data_dir,
+                        WatcherConfig(
+                            shadps4_dirs=cfg.shadps4_dirs,
+                            rpcs3_dirs=cfg.rpcs3_dirs,
+                            file_watchers=remaining,
+                        ),
+                    )
+                    self._send_json(HTTPStatus.OK, {"ok": True, "removed": wid})
+                    return
+                if route == "/api/actions/sync-watch-file":
+                    wid = _body_str(body, "id")
+                    data_dir = self.server.db_path.parent
+                    cfg = load_watcher_config(data_dir)
+                    target = next((fw for fw in cfg.file_watchers if fw.id == wid), None)
+                    if target is None:
+                        raise WatcherConfigError(f"no file watcher with id {wid!r}")
+                    synced = sync_file_watch_spec(conn, target, clock=self.server.clock)
+                    if synced is None:
+                        self._send_json(
+                            HTTPStatus.OK,
+                            {
+                                "ok": True,
+                                "id": target.id,
+                                "game": target.game,
+                                "definitions_seen": 0,
+                                "newly_unlocked": 0,
+                                "already_unlocked": 0,
+                                "exists": target.file_path.is_file(),
+                            },
+                        )
+                        return
+                    _gid, _gn, ssum = synced
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "id": target.id,
+                            "game": target.game,
+                            "definitions_seen": ssum.definitions_seen,
+                            "newly_unlocked": ssum.newly_unlocked,
+                            "already_unlocked": ssum.already_unlocked,
+                            "exists": True,
+                        },
+                    )
+                    return
             finally:
                 conn.close()
         except UnknownAchievementError as exc:
             self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
-        except (RegistryError, UnknownGameError, LocalSteamError, GogLocalError, ShadPS4Error, RPCS3Error, HintError, ValueError) as exc:
+        except (RegistryError, UnknownGameError, LocalSteamError, GogLocalError, ShadPS4Error, RPCS3Error, HintError, WatcherConfigError, ValueError) as exc:
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
         except BackupError as exc:
             self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
