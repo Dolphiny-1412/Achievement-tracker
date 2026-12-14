@@ -19,7 +19,12 @@ from typing import Callable, Sequence
 
 from . import __version__
 from .adapters import AdapterError, PrivacyBlockedError
-from .adapters.psn import import_psn_json_file, sync_psn_account, sync_psn_catalog_for_game
+from .adapters.psn import (
+    import_psn_json_file,
+    refresh_psn_game_icon_urls,
+    sync_psn_account,
+    sync_psn_catalog_for_game,
+)
 from .adapters.retroachievements import fetch_retroachievements
 from .adapters.steam import (
     auto_enrich_game_catalogs,
@@ -1447,6 +1452,13 @@ def _cmd_sync_game_icons(args, db_path: Path, _factory) -> int:
             if game is None:
                 raise RegistryError(f"no game named {args.game!r}")
             gid = game.id
+        if not args.offline:
+            npsso = resolve_secret("psn_npsso") or ""
+            if npsso:
+                try:
+                    refresh_psn_game_icon_urls(conn, npsso=npsso, data_dir=db_path.parent)
+                except (AdapterError, PluginDisabledError):
+                    pass
         summary = sync_game_icons(
             conn,
             cache_dir=_icons_dir_for_db(db_path),

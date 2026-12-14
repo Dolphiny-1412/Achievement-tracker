@@ -343,18 +343,21 @@ def sync_game_icons(
     from_trophy = 0
     already_set = 0
     failed = 0
-    updates: list[tuple[str, int]] = []
+    updates: list[tuple[str | None, int]] = []
 
     for g in games:
         gid = int(g["id"])
-        if g["icon_path"] and is_safe_cached_relpath(str(g["icon_path"])):
-            if (cache_dir / str(g["icon_path"])).is_file():
+        existing_rel = str(g["icon_path"]) if g["icon_path"] else None
+        # Real game icons live under "games/". Any non-"games/" path (e.g. legacy "psn/" or
+        # "steam/" achievement/trophy fallback icons) must be replaced with real game art or cleared.
+        if existing_rel and existing_rel.startswith("games/") and is_safe_cached_relpath(existing_rel):
+            if (cache_dir / existing_rel).is_file():
                 already_set += 1
                 continue
 
         chosen: str | None = None
 
-        # 1. Explicit remote icon_url (e.g. PSN trophyTitleIconUrl)
+        # 1. Explicit remote game cover icon_url (e.g. PSN trophyTitleIconUrl)
         if g["icon_url"] and download_remote:
             try:
                 rel, _ = download_icon(str(g["icon_url"]), platform="games", cache_dir=cache_dir, fetcher=fetcher)
@@ -401,16 +404,13 @@ def sync_game_icons(
                 except AdapterError:
                     pass
 
-        # 4. Fallback to cached Platinum / first trophy icon (instant for console-only games)
-        if chosen is None:
-            fb = _fallback_trophy_icon(conn, gid)
-            if fb is not None:
-                chosen = fb
-                from_trophy += 1
-
+        # Never reuse achievement/trophy icons as game icons — games without cover/exe art
+        # display a clean generated initials badge in the UI instead.
         if chosen is not None:
             updates.append((chosen, gid))
         else:
+            if existing_rel is not None:
+                updates.append((None, gid))
             failed += 1
 
     if updates:

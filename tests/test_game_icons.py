@@ -80,11 +80,13 @@ def test_sync_game_icons_uses_all_four_sources_and_exposes_routes(
     lc_dir.mkdir(parents=True)
     (lc_dir / "header.jpg").write_bytes(FAKE_JPG)
 
-    # 4. Console-only game falling back to cached Platinum trophy icon
+    # 4. Console-only game with ONLY a cached Platinum trophy icon (plus a legacy leaked
+    #    psn/... path on games.icon_path): must NOT reuse achievement icons as game icons!
     g_plat = add_game(conn, "Bloodborne", clock=clock)
     plat_rel = "psn/" + ("a" * 24) + ".png"
     (cache / "psn").mkdir(parents=True)
     (cache / plat_rel).write_bytes(FAKE_PNG)
+    conn.execute("UPDATE games SET icon_path = ? WHERE id = ?", (plat_rel, g_plat))
     conn.execute(
         """
         INSERT INTO achievements (game_id, source, key, title, platform, grade, icon_path, created_at)
@@ -105,19 +107,22 @@ def test_sync_game_icons_uses_all_four_sources_and_exposes_routes(
     assert res.downloaded == 1
     assert res.extracted_exe == 1
     assert res.from_steam_cache == 1
-    assert res.from_trophy_fallback == 1
-    assert res.failed == 0
+    assert res.from_trophy_fallback == 0
+    assert res.failed == 1
 
-    # Second run is idempotent (all 4 already set)
+    # Second run is idempotent (3 real game icons already set, Bloodborne stays None)
     res2 = sync_game_icons(conn, cache_dir=cache, fetcher=fetcher, steam_root=steam_root)
-    assert res2.already_set == 4 and res2.failed == 0
+    assert res2.already_set == 3 and res2.failed == 1
 
-    # Summary & /api/v1/games both expose local /api/icons/... routes
+    # Summary & /api/v1/games both expose local /api/icons/games/... routes for real game icons,
+    # and None (clean initials tile) for Bloodborne instead of leaking its Platinum trophy icon!
     summary_games = {g["id"]: g for g in build_summary(conn, clock=clock)["games"]}
     v1_games = {g["id"]: g for g in build_v1_games(conn, clock=clock)["games"]}
-    for gid in (g_psn, g_exe, g_steam, g_plat):
-        assert summary_games[gid]["icon"].startswith("/api/icons/")
+    for gid in (g_psn, g_exe, g_steam):
+        assert summary_games[gid]["icon"].startswith("/api/icons/games/")
         assert v1_games[gid]["icon"] == summary_games[gid]["icon"]
+    assert summary_games[g_plat]["icon"] is None
+    assert v1_games[g_plat]["icon"] is None
 
 
 def test_cli_sync_game_icons(conn, db_path: Path, capsys) -> None:

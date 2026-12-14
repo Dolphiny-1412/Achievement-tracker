@@ -33,7 +33,8 @@ from typing import Any, Callable, Mapping
 from urllib.parse import parse_qs, urlsplit
 
 from . import __version__
-from .adapters.psn import sync_psn_catalog_for_game
+from .adapters import AdapterError
+from .adapters.psn import refresh_psn_game_icon_urls, sync_psn_catalog_for_game
 from .adapters.steam import auto_enrich_game_catalogs, sync_steam_rarity_for_database
 from .backup import BackupError, backup_database
 from .credentials import KNOWN_SECRETS, resolve_secret
@@ -70,7 +71,12 @@ from .hints import (
 )
 from .icons import MIME_BY_EXT, cache_icons_for_database, is_safe_cached_relpath
 from .paths import is_portable
-from .plugins import BUILTIN_MANIFESTS, load_enabled_plugins, set_plugin_enabled
+from .plugins import (
+    BUILTIN_MANIFESTS,
+    PluginDisabledError,
+    load_enabled_plugins,
+    set_plugin_enabled,
+)
 from .processes import ProcessProvider, ProviderError, default_process_provider
 from .registry import (
     RegistryError,
@@ -150,6 +156,7 @@ ACTION_ROUTES = frozenset(
         "/api/actions/scan-library",
         "/api/actions/import-steam-local",
         "/api/actions/match-steam-catalog",
+        "/api/actions/fetch-psn-catalog",
         "/api/actions/sync-rarity",
         "/api/actions/import-gog-local",
         "/api/actions/import-shadps4",
@@ -1821,6 +1828,15 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
                 if route == "/api/actions/sync-game-icons":
                     offline_only = bool(body.get("offline", False))
+                    if not offline_only:
+                        npsso = resolve_secret("psn_npsso") or ""
+                        if npsso:
+                            try:
+                                refresh_psn_game_icon_urls(
+                                    conn, npsso=npsso, data_dir=self.server.db_path.parent
+                                )
+                            except (AdapterError, PluginDisabledError):
+                                pass
                     res = sync_game_icons(
                         conn,
                         cache_dir=self.server.db_path.parent / "cache" / "icons",
@@ -2381,7 +2397,19 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 conn.close()
         except UnknownAchievementError as exc:
             self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
-        except (RegistryError, UnknownGameError, LocalSteamError, GogLocalError, ShadPS4Error, RPCS3Error, HintError, WatcherConfigError, ValueError) as exc:
+        except (
+            AdapterError,
+            PluginDisabledError,
+            RegistryError,
+            UnknownGameError,
+            LocalSteamError,
+            GogLocalError,
+            ShadPS4Error,
+            RPCS3Error,
+            HintError,
+            WatcherConfigError,
+            ValueError,
+        ) as exc:
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
         except BackupError as exc:
             self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})

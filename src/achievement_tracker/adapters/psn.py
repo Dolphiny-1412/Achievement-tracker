@@ -540,6 +540,39 @@ def sync_psn_catalog_for_game(
     return np_id, resolved_svc, res.definitions_seen
 
 
+def refresh_psn_game_icon_urls(
+    conn: sqlite3.Connection,
+    *,
+    npsso: str,
+    data_dir: Path,
+    transport: PsnTransport | None = None,
+) -> int:
+    """Populate missing ``games.icon_url`` from Sony's official ``trophyTitleIconUrl``."""
+    require_plugin_enabled(
+        BUILTIN_MANIFESTS["psn"],
+        data_dir=data_dir,
+        required_permission="network:psn",
+    )
+    token = exchange_npsso_for_access_token(npsso, transport=transport)
+    titles = fetch_psn_titles(token, transport=transport)
+    updated = 0
+    with transaction(conn):
+        for title in titles:
+            if not title.icon_url:
+                continue
+            target = find_game_by_external_id(conn, "psn", title.np_communication_id) or find_game_loose(
+                conn, title.name
+            )
+            if target is None:
+                continue
+            cur = conn.execute(
+                "UPDATE games SET icon_url = ? WHERE id = ? AND (icon_url IS NULL OR trim(icon_url) = '')",
+                (title.icon_url, target.id),
+            )
+            updated += cur.rowcount
+    return updated
+
+
 # -- Database sync (unifies cross-progression + console-only games) -----------
 
 
