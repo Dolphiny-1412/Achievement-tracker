@@ -7,6 +7,7 @@ never attempts to award official platform or emulator achievements.
 
 from __future__ import annotations
 
+import http.client
 import json
 import urllib.error
 import urllib.request
@@ -70,6 +71,8 @@ class UrllibFetcher:
             return HttpResponse(status=int(exc.code), body=body)
         except urllib.error.URLError as exc:
             raise AdapterError(f"network request failed: {exc.reason}") from exc
+        except (TimeoutError, http.client.HTTPException, OSError) as exc:
+            raise AdapterError(f"network request failed: {exc}") from exc
 
 
 def parse_json_body(resp: HttpResponse) -> dict:

@@ -10,10 +10,13 @@ Why a local cache instead of remote image URLs in the dashboard:
 
 from __future__ import annotations
 
+import concurrent.futures
 import hashlib
 import os
 import re
 import sqlite3
+import threading
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -139,7 +142,11 @@ def download_icon(
     body: bytes | None = None
     ext: str | None = None
     for candidate in _candidate_icon_urls(clean_url):
-        resp = http.get(candidate, timeout=15.0)
+        try:
+            resp = http.get(candidate, timeout=15.0)
+        except AdapterError as exc:
+            last_err = str(exc)
+            continue
         if resp.status != 200:
             last_err = f"icon fetch failed (HTTP {resp.status})"
             continue
@@ -158,7 +165,7 @@ def download_icon(
 
     plat_dir.mkdir(parents=True, exist_ok=True)
     target = plat_dir / f"{digest}{ext}"
-    tmp = target.with_name(f".{target.name}.tmp-{os.getpid()}")
+    tmp = target.with_name(f".{target.name}.tmp-{os.getpid()}-{threading.get_ident()}")
     try:
         tmp.write_bytes(body)
         os.replace(tmp, target)
@@ -176,6 +183,8 @@ def cache_icons_for_database(
     game_id: int | None = None,
     platform: str | None = None,
     limit: int | None = None,
+    progress: Callable[[int, int, int, int, int], None] | None = None,
+    max_workers: int = 8,
 ) -> IconCacheSummary:
     """Download all uncached ``icon_url`` / ``icon_locked_url`` rows into ``cache_dir``."""
     sql = """
@@ -198,12 +207,9 @@ def cache_icons_for_database(
         params.append(max(1, limit))
 
     rows = conn.execute(sql, params).fetchall()
-    downloaded = 0
-    already = 0
-    failed = 0
-    sample_error: str | None = None
-    updates: list[tuple[str | None, str | None, int]] = []
-    clear_urls: list[tuple[str | None, str | None, int]] = []
+    total = len(rows)
+    if total == 0:
+        return IconCacheSummary(downloaded=0, already_cached=0, failed=0, sample_error=None)
 
     def _is_blank_dir_url(raw: str | None) -> bool:
         if not raw:
@@ -211,49 +217,90 @@ def cache_icons_for_database(
         path = urlsplit(raw.strip()).path
         return not path or path.endswith("/")
 
-    for r in rows:
-        plat = str(r["plat"] or "misc").lower()
-        new_path = r["icon_path"]
-        new_locked = r["icon_locked_path"]
-        url_main = r["icon_url"]
-        url_locked = r["icon_locked_url"]
+    shared_http = fetcher or UrllibFetcher(
+        ALLOWED_ICON_HOSTS, allowed_suffixes=ALLOWED_ICON_HOST_SUFFIXES
+    )
+    work_items = [
+        (
+            int(r["id"]),
+            str(r["plat"] or "misc").lower(),
+            r["icon_url"],
+            r["icon_path"],
+            r["icon_locked_url"],
+            r["icon_locked_path"],
+        )
+        for r in rows
+    ]
+
+    def _process_row(
+        item: tuple[int, str, str | None, str | None, str | None, str | None],
+    ) -> tuple[
+        int,
+        str | None,
+        str | None,
+        tuple[str | None, str | None, int] | None,
+        bool,
+        int,
+        int,
+        int,
+        str | None,
+    ]:
+        row_id, plat, url_main, orig_path, url_locked, orig_locked = item
+        new_path = orig_path
+        new_locked = orig_locked
+        dl = already = fail = 0
+        err: str | None = None
         cleaned_main = None if _is_blank_dir_url(url_main) else url_main
         cleaned_locked = None if _is_blank_dir_url(url_locked) else url_locked
-        if cleaned_main != url_main or cleaned_locked != url_locked:
-            clear_urls.append((cleaned_main, cleaned_locked, int(r["id"])))
+        clear_entry = (
+            (cleaned_main, cleaned_locked, row_id)
+            if (cleaned_main != url_main or cleaned_locked != url_locked)
+            else None
+        )
 
         if cleaned_main and not new_path:
             try:
-                rel, was_new = download_icon(cleaned_main, platform=plat, cache_dir=cache_dir, fetcher=fetcher)
+                rel, was_new = download_icon(
+                    cleaned_main, platform=plat, cache_dir=cache_dir, fetcher=shared_http
+                )
                 new_path = rel
                 if was_new:
-                    downloaded += 1
+                    dl += 1
                 else:
                     already += 1
             except AdapterError as exc:
-                failed += 1
-                if sample_error is None:
-                    sample_error = str(exc)
+                fail += 1
+                if err is None:
+                    err = str(exc)
 
         if cleaned_locked and not new_locked:
             try:
                 rel, was_new = download_icon(
-                    cleaned_locked, platform=plat, cache_dir=cache_dir, fetcher=fetcher
+                    cleaned_locked, platform=plat, cache_dir=cache_dir, fetcher=shared_http
                 )
                 new_locked = rel
                 if was_new:
-                    downloaded += 1
+                    dl += 1
                 else:
                     already += 1
             except AdapterError as exc:
-                failed += 1
-                if sample_error is None:
-                    sample_error = str(exc)
+                fail += 1
+                if err is None:
+                    err = str(exc)
 
-        if new_path != r["icon_path"] or new_locked != r["icon_locked_path"]:
-            updates.append((new_path, new_locked, int(r["id"])))
+        changed = new_path != orig_path or new_locked != orig_locked
+        return (row_id, new_path, new_locked, clear_entry, changed, dl, already, fail, err)
 
-    if updates or clear_urls:
+    downloaded = 0
+    already = 0
+    failed = 0
+    sample_error: str | None = None
+    updates: list[tuple[str | None, str | None, int]] = []
+    clear_urls: list[tuple[str | None, str | None, int]] = []
+
+    def _flush() -> None:
+        if not updates and not clear_urls:
+            return
         with transaction(conn):
             if clear_urls:
                 conn.executemany(
@@ -265,6 +312,43 @@ def cache_icons_for_database(
                     "UPDATE achievements SET icon_path = ?, icon_locked_path = ? WHERE id = ?",
                     updates,
                 )
+        updates.clear()
+        clear_urls.clear()
+
+    def _consume(res) -> None:
+        nonlocal downloaded, already, failed, sample_error
+        row_id, new_path, new_locked, clear_entry, changed, dl, al, fl, err = res
+        downloaded += dl
+        already += al
+        failed += fl
+        if err is not None and sample_error is None:
+            sample_error = err
+        if clear_entry is not None:
+            clear_urls.append(clear_entry)
+        if changed:
+            updates.append((new_path, new_locked, row_id))
+
+    use_pool = fetcher is None and total > 1 and max_workers > 1
+    done = 0
+    if use_pool:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(max_workers, total)) as pool:
+            for res in pool.map(_process_row, work_items):
+                _consume(res)
+                done += 1
+                if len(updates) + len(clear_urls) >= 50:
+                    _flush()
+                if progress is not None and (done % 100 == 0 or done == total):
+                    progress(done, total, downloaded, already, failed)
+    else:
+        for item in work_items:
+            _consume(_process_row(item))
+            done += 1
+            if len(updates) + len(clear_urls) >= 50:
+                _flush()
+            if progress is not None and (done % 100 == 0 or done == total):
+                progress(done, total, downloaded, already, failed)
+
+    _flush()
 
     return IconCacheSummary(
         downloaded=downloaded, already_cached=already, failed=failed, sample_error=sample_error

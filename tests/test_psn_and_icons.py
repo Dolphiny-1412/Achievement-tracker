@@ -445,3 +445,71 @@ def test_offline_psn_json_import_and_console_cli(db_path: Path, tmp_path: Path, 
     out = capsys.readouterr().out
     assert "1 newly unlocked" in out
     assert "1 linked to existing" in out
+
+
+def test_icon_download_survives_timeout_and_wraps_urllib_timeout(
+    conn: sqlite3.Connection, tmp_path: Path, monkeypatch, clock
+) -> None:
+    import urllib.request
+
+    from achievement_tracker.adapters import AdapterError, UrllibFetcher
+    from achievement_tracker.icons import cache_icons_for_database
+    from achievement_tracker.plugins import ImportedAchievement
+    from achievement_tracker.unlocks import record_imported_achievements
+
+    # 1. UrllibFetcher wraps raw socket TimeoutError into AdapterError (never leaks uncaught TimeoutError)
+    def fake_urlopen(_req, timeout=15.0):
+        raise TimeoutError("The read operation timed out")
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    fetcher = UrllibFetcher(frozenset(), allowed_suffixes=(".steamstatic.com",))
+    with pytest.raises(AdapterError, match="timed out"):
+        fetcher.get("https://shared.fastly.steamstatic.com/community_assets/images/apps/1/a.jpg")
+
+    # 2. cache_icons_for_database counts timed-out icons as failed without crashing and still saves good ones
+    gid = add_game(conn, "Timeout Test", clock=clock)
+    record_imported_achievements(
+        conn,
+        game_id=gid,
+        items=[
+            ImportedAchievement(
+                "BAD",
+                "Slow Icon",
+                None,
+                False,
+                platform="steam",
+                icon_url="https://shared.fastly.steamstatic.com/community_assets/images/apps/1/slow.jpg",
+            ),
+            ImportedAchievement(
+                "GOOD",
+                "Fast Icon",
+                None,
+                False,
+                platform="steam",
+                icon_url="https://shared.fastly.steamstatic.com/community_assets/images/apps/1/fast.jpg",
+            ),
+        ],
+        source="platform_import",
+        origin="platform_import",
+        verification_level="platform_verified",
+        adapter_id="steam",
+        clock=clock,
+    )
+
+    class FlakyFetcher:
+        def get(self, url: str, *, timeout: float = 15.0):
+            if "slow.jpg" in url:
+                raise AdapterError("network request failed: The read operation timed out")
+            return HttpResponse(status=200, body=b"\xff\xd8\xff\xe0" + b"\x00" * 32)
+
+    progress_ticks = []
+    summary = cache_icons_for_database(
+        conn,
+        cache_dir=tmp_path / "icons",
+        fetcher=FlakyFetcher(),
+        progress=lambda d, t, dl, al, fl: progress_ticks.append((d, t, dl, al, fl)),
+    )
+    assert summary.downloaded == 1
+    assert summary.failed == 1
+    assert "timed out" in (summary.sample_error or "")
+    assert progress_ticks[-1] == (2, 2, 1, 0, 1)

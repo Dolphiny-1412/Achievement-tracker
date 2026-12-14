@@ -1379,8 +1379,18 @@ def _cmd_sync_icons(args, db_path: Path, _factory) -> int:
             if game is None:
                 raise RegistryError(f"no game named {args.game!r}")
             gid = game.id
+        def _progress(done: int, total: int, dl: int, already: int, failed: int) -> None:
+            print(
+                f"  [{done}/{total}] {dl} downloaded, {already} already cached, {failed} failed",
+                flush=True,
+            )
+
         summary = cache_icons_for_database(
-            conn, cache_dir=_icons_dir_for_db(db_path), game_id=gid, limit=args.limit
+            conn,
+            cache_dir=_icons_dir_for_db(db_path),
+            game_id=gid,
+            limit=args.limit,
+            progress=_progress,
         )
     finally:
         conn.close()
