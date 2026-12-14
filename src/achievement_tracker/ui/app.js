@@ -1094,8 +1094,12 @@ function wireEvents() {
         add: doAdd,
         by_folder: true,
       });
+      const extraDef =
+        doAdd && res.definitions_imported > 0
+          ? ` Auto-loaded ${res.definitions_imported} achievement definitions.`
+          : "";
       const msg = doAdd
-        ? `Found ${res.found} game(s): registered ${res.added} new, ${res.already_registered} already tracked.`
+        ? `Found ${res.found} game(s): registered ${res.added} new, ${res.already_registered} already tracked.${extraDef}`
         : `Preview found ${res.found} game(s) (${res.skipped} skipped). Click "Scan & Register" to add them.`;
       info.textContent = msg;
       showToast(msg, true);
@@ -1119,6 +1123,31 @@ function wireEvents() {
     try {
       const res = await postAction("/api/actions/import-steam-local", {});
       const msg = `Local Steam sync: ${res.synced_games} game(s), ${res.definitions} achievements, ${res.newly_unlocked} newly unlocked (${res.already_unlocked} already unlocked).`;
+      info.textContent = msg;
+      showToast(msg, true);
+      await refresh({ forceAchievements: true });
+    } catch (err) {
+      info.textContent = err.message;
+      showToast(err.message, false);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  document.getElementById("btn-match-catalog").addEventListener("click", async (e) => {
+    const btn = e.currentTarget;
+    const info = document.getElementById("sync-info");
+    btn.disabled = true;
+    info.textContent = "Matching unlinked games to Steam achievement catalogs...";
+    try {
+      const res = await postAction("/api/actions/match-steam-catalog", {
+        limit: 30,
+        cache_icons: true,
+      });
+      const msg =
+        `Catalog match: checked ${res.checked} game(s), linked ${res.matched_appids}, ` +
+        `imported ${res.definitions_imported} achievement definitions, ` +
+        `${res.icons_downloaded} icons cached (${res.unmatched} unmatched).`;
       info.textContent = msg;
       showToast(msg, true);
       await refresh({ forceAchievements: true });

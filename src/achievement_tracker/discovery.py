@@ -867,6 +867,23 @@ def _read_gog_title(game_dir: Path) -> str | None:
     return None
 
 
+def _read_local_steam_appid(game_dir: Path, primary_exe: Path | None = None) -> str | None:
+    """Read a numeric Steam AppID from a local ``steam_appid.txt`` if shipped in the folder."""
+    candidates = [game_dir / "steam_appid.txt"]
+    if primary_exe is not None and primary_exe.parent != game_dir:
+        candidates.append(primary_exe.parent / "steam_appid.txt")
+    for path in candidates:
+        try:
+            if not path.is_file() or path.stat().st_size > 64:
+                continue
+            raw = path.read_text(encoding="utf-8", errors="ignore").strip()
+        except OSError:
+            continue
+        if raw.isdigit() and 1 <= len(raw) <= 10:
+            return raw
+    return None
+
+
 def scan_folder(
     folder: str | Path, *, label: str = "Folder", pe_reader=read_pe_version_strings
 ) -> ScanResult:
@@ -890,6 +907,7 @@ def scan_folder(
             continue
         primary = exes[0]
         gog_title = _read_gog_title(sub)
+        local_appid = _read_local_steam_appid(sub, primary)
         title, src = resolve_title(
             primary, manifest_title=gog_title, top_folder_name=sub.name, pe_reader=pe_reader
         )
@@ -901,6 +919,7 @@ def scan_folder(
                 install_dir=sub,
                 primary_exe=primary,
                 candidate_exes=tuple(exes[:6]),
+                steam_appid=local_appid,
             )
         )
     return result

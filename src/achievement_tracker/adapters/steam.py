@@ -94,6 +94,150 @@ def search_steam_app_by_title(
     return None
 
 
+@dataclass(frozen=True)
+class CatalogEnrichSummary:
+    checked: int
+    matched_appids: int
+    schemas_synced: int
+    definitions_imported: int
+    unmatched: int
+
+
+def auto_enrich_game_catalogs(
+    conn,
+    game_ids: list[int],
+    *,
+    data_dir: Path,
+    api_key: str | None = None,
+    delay: float = 0.15,
+    search_fn=None,
+    schema_fn=None,
+    local_reader=None,
+    clock=None,
+) -> CatalogEnrichSummary:
+    """Automatically attach real Steam achievement definitions to newly scanned/added games.
+
+    Offline-first & graceful:
+    1. Always tries Steam's local offline ``appcache/stats/*.bin`` first for any
+       game that already has a linked Steam AppID (including ``steam_appid.txt``).
+    2. Only if the optional ``steam`` plugin is enabled by the user: looks up
+       exact normalized title matches for unlinked games on Steam Store Search
+       and (when an API key is configured) fetches real schemas via
+       ``GetSchemaForGame/v2``.
+    3. Network/offline errors are swallowed per-game so scanning never fails offline.
+    """
+    import time
+
+    from ..plugins import PluginDisabledError, load_enabled_plugins
+    from ..registry import RegistryError, list_external_ids, list_games, set_external_id
+    from ..steam_local import LocalSteamError, read_local_steam_achievements
+    from ..timeutil import utc_now
+    from ..unlocks import record_imported_achievements
+
+    clk = clock or utc_now
+    do_search = search_fn or search_steam_app_by_title
+    do_schema = schema_fn or fetch_steam_schema_only
+    do_local = local_reader or read_local_steam_achievements
+
+    games_by_id = {g.id: g for g in list_games(conn)}
+    steam_enabled = "steam" in load_enabled_plugins(data_dir)
+    matched_appids = 0
+    schemas_synced = 0
+    definitions_imported = 0
+    unmatched = 0
+    checked = 0
+    online_lookups = 0
+
+    for gid in dict.fromkeys(game_ids):
+        game = games_by_id.get(gid)
+        if game is None:
+            continue
+        checked += 1
+
+        # Skip games that already have platform_import achievement definitions
+        existing_defs = int(
+            conn.execute(
+                "SELECT count(*) FROM achievements WHERE game_id = ? AND source = 'platform_import'",
+                (gid,),
+            ).fetchone()[0]
+        )
+        links = [e for e in list_external_ids(conn, game_id=gid) if e.platform == "steam"]
+        appid = links[0].external_id if links else None
+
+        # Step 1: Offline local Steam .bin check (zero network, zero key)
+        if appid and existing_defs == 0:
+            try:
+                local_items = do_local(appid)
+            except (LocalSteamError, OSError):
+                local_items = []
+            if local_items:
+                s = record_imported_achievements(
+                    conn,
+                    game_id=gid,
+                    items=local_items,
+                    source="platform_import",
+                    origin="platform_import",
+                    verification_level="platform_verified",
+                    adapter_id="steam",
+                    clock=clk,
+                )
+                schemas_synced += 1
+                definitions_imported += s.definitions_seen
+                existing_defs = s.definitions_seen
+
+        # Step 2: Optional online Store Search + GetSchemaForGame (only when steam plugin enabled)
+        if not steam_enabled:
+            if not appid:
+                unmatched += 1
+            continue
+
+        if not appid:
+            if online_lookups > 0 and delay > 0:
+                time.sleep(delay)
+            online_lookups += 1
+            try:
+                hit = do_search(game.name, data_dir=data_dir)
+            except (AdapterError, PluginDisabledError, OSError):
+                hit = None
+            if hit is None:
+                unmatched += 1
+                continue
+            try:
+                set_external_id(conn, gid, "steam", hit.app_id, clock=clk)
+                appid = hit.app_id
+                matched_appids += 1
+            except RegistryError:
+                unmatched += 1
+                continue
+
+        if appid and existing_defs == 0 and api_key:
+            try:
+                items = do_schema(api_key=api_key, app_id=appid, data_dir=data_dir)
+            except (AdapterError, PluginDisabledError, OSError):
+                items = []
+            if items:
+                s = record_imported_achievements(
+                    conn,
+                    game_id=gid,
+                    items=items,
+                    source="platform_import",
+                    origin="platform_import",
+                    verification_level="platform_verified",
+                    adapter_id="steam",
+                    clock=clk,
+                )
+                schemas_synced += 1
+                definitions_imported += s.definitions_seen
+
+    return CatalogEnrichSummary(
+        checked=checked,
+        matched_appids=matched_appids,
+        schemas_synced=schemas_synced,
+        definitions_imported=definitions_imported,
+        unmatched=unmatched,
+    )
+
+
 def _validate_id(value: str | int, label: str) -> str:
     clean = str(value).strip()
     if not clean.isdigit():

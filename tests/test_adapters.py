@@ -458,3 +458,73 @@ def test_search_steam_app_by_title_and_cli_match_steam_catalog(tmp_path: Path, m
     finally:
         conn.close()
 
+
+def test_folder_scan_reads_steam_appid_txt_and_auto_enrich_gracefully(tmp_path: Path) -> None:
+    from achievement_tracker.adapters.steam import SteamStoreMatch, auto_enrich_game_catalogs
+    from achievement_tracker.db import open_database
+    from achievement_tracker.discovery import register_discovered, scan_folder
+    from achievement_tracker.plugins import ImportedAchievement
+    from achievement_tracker.registry import list_external_ids
+
+    games_dir = tmp_path / "Games"
+    g1 = games_dir / "Drunken Goddess Reflux"
+    g1.mkdir(parents=True)
+    (g1 / "game.exe").write_bytes(b"MZ" + b"\x00" * 64)
+    (g1 / "steam_appid.txt").write_text("4150720\n", encoding="utf-8")
+
+    g2 = games_dir / "Anomalous Coffee Machine"
+    g2.mkdir(parents=True)
+    (g2 / "acm.exe").write_bytes(b"MZ" + b"\x00" * 64)
+
+    scanned = scan_folder(games_dir, pe_reader=lambda _p: {})
+    by_title = {g.title: g for g in scanned.games}
+    assert by_title["Drunken Goddess Reflux"].steam_appid == "4150720"
+    assert by_title["Anomalous Coffee Machine"].steam_appid is None
+
+    data_dir = tmp_path / "data"
+    conn = open_database(data_dir / "tracker.db")
+    try:
+        reg = register_discovered(conn, scanned.games)
+        gids = [gid for gid, _ in reg.added]
+
+        # With steam plugin disabled: still reads offline local .bin for g1 (4150720), makes zero online calls!
+        called_online = []
+        res_offline = auto_enrich_game_catalogs(
+            conn,
+            gids,
+            data_dir=data_dir,
+            api_key="x" * 32,
+            delay=0.0,
+            local_reader=lambda aid: (
+                [ImportedAchievement("DGR_1", "First Pour", None, False, platform="steam")]
+                if str(aid) == "4150720"
+                else []
+            ),
+            search_fn=lambda name, *, data_dir: called_online.append(name),
+        )
+        assert called_online == []
+        assert res_offline.definitions_imported == 1
+
+        # With steam plugin enabled: matches g2 by title and fetches its schema automatically!
+        set_plugin_enabled(data_dir, "steam", True)
+        res_online = auto_enrich_game_catalogs(
+            conn,
+            gids,
+            data_dir=data_dir,
+            api_key="x" * 32,
+            delay=0.0,
+            local_reader=lambda _aid: [],
+            search_fn=lambda name, *, data_dir: SteamStoreMatch("3210000", name),
+            schema_fn=lambda *, api_key, app_id, data_dir: [
+                ImportedAchievement("ACM_1", "Cup of Word", "Discover 1 word.", False, platform="steam")
+            ],
+        )
+        assert res_online.matched_appids == 1
+        assert res_online.definitions_imported == 1
+        all_links = {(e.platform, e.external_id) for e in list_external_ids(conn)}
+        assert ("steam", "4150720") in all_links
+        assert ("steam", "3210000") in all_links
+    finally:
+        conn.close()
+
+

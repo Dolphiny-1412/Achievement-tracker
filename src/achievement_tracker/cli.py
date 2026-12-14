@@ -21,6 +21,7 @@ from .adapters import AdapterError, PrivacyBlockedError
 from .adapters.psn import import_psn_json_file, sync_psn_account
 from .adapters.retroachievements import fetch_retroachievements
 from .adapters.steam import (
+    auto_enrich_game_catalogs,
     fetch_steam_achievements,
     fetch_steam_schema_only,
     search_steam_app_by_title,
@@ -614,6 +615,14 @@ def _cmd_scan(args, db_path: Path, factory: ProviderFactory) -> int:
         conn = open_database(db_path)
         try:
             summary = register_discovered(conn, combined.games, by_folder=args.by_folder)
+            enrich = None
+            if summary.added:
+                enrich = auto_enrich_game_catalogs(
+                    conn,
+                    [gid for gid, _title in summary.added],
+                    data_dir=db_path.parent,
+                    api_key=resolve_secret("steam_api_key"),
+                )
         finally:
             conn.close()
         print(
@@ -621,6 +630,11 @@ def _cmd_scan(args, db_path: Path, factory: ProviderFactory) -> int:
             f"{len(summary.already_registered)} already registered, "
             f"{len(summary.skipped)} skipped"
         )
+        if enrich is not None and (enrich.matched_appids or enrich.definitions_imported):
+            print(
+                f"auto-enriched catalogs: {enrich.matched_appids} AppID(s) matched, "
+                f"{enrich.definitions_imported} achievement definition(s) imported"
+            )
     return 0
 
 

@@ -33,11 +33,13 @@ from typing import Any, Callable
 from urllib.parse import parse_qs, urlsplit
 
 from . import __version__
+from .adapters.steam import auto_enrich_game_catalogs
 from .backup import BackupError, backup_database
 from .credentials import KNOWN_SECRETS, resolve_secret
 from .db import open_database, transaction
 from .discovery import (
     DEFAULT_FOLDER_EXCLUDED_PROCESSES,
+    _read_local_steam_appid,
     register_discovered,
     scan_epic,
     scan_folder,
@@ -124,6 +126,7 @@ ACTION_ROUTES = frozenset(
         "/api/actions/backup",
         "/api/actions/scan-library",
         "/api/actions/import-steam-local",
+        "/api/actions/match-steam-catalog",
         "/api/actions/import-gog-local",
         "/api/actions/import-shadps4",
         "/api/actions/import-rpcs3",
@@ -1069,7 +1072,30 @@ class DashboardHandler(BaseHTTPRequestHandler):
                                 )
                         if alias:
                             add_alias(conn, gid, alias)
-                    self._send_json(HTTPStatus.CREATED, {"ok": True, "game_id": gid, "name": name})
+                        if idir:
+                            local_aid = _read_local_steam_appid(Path(idir))
+                            if local_aid:
+                                try:
+                                    set_external_id(conn, gid, "steam", local_aid, clock=self.server.clock)
+                                except RegistryError:
+                                    pass
+                    enrich = auto_enrich_game_catalogs(
+                        conn,
+                        [gid],
+                        data_dir=self.server.db_path.parent,
+                        api_key=resolve_secret("steam_api_key"),
+                        delay=0.0,
+                        clock=self.server.clock,
+                    )
+                    self._send_json(
+                        HTTPStatus.CREATED,
+                        {
+                            "ok": True,
+                            "game_id": gid,
+                            "name": name,
+                            "definitions_imported": enrich.definitions_imported,
+                        },
+                    )
                     return
 
                 if route == "/api/actions/rename-game":
@@ -1156,6 +1182,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
                     added_count = 0
                     already_count = 0
+                    definitions_imported = 0
+                    matched_appids = 0
                     if do_add and discovered:
                         reg = register_discovered(
                             conn, discovered, by_folder=by_folder, clock=self.server.clock
@@ -1163,6 +1191,16 @@ class DashboardHandler(BaseHTTPRequestHandler):
                         added_count = len(reg.added)
                         already_count = len(reg.already_registered)
                         skipped_count += len(reg.skipped)
+                        if reg.added:
+                            enrich = auto_enrich_game_catalogs(
+                                conn,
+                                [gid for gid, _title in reg.added],
+                                data_dir=self.server.db_path.parent,
+                                api_key=resolve_secret("steam_api_key"),
+                                clock=self.server.clock,
+                            )
+                            definitions_imported = enrich.definitions_imported
+                            matched_appids = enrich.matched_appids
 
                     self._send_json(
                         HTTPStatus.OK,
@@ -1172,10 +1210,53 @@ class DashboardHandler(BaseHTTPRequestHandler):
                             "added": added_count,
                             "already_registered": already_count,
                             "skipped": skipped_count,
+                            "matched_appids": matched_appids,
+                            "definitions_imported": definitions_imported,
                             "sample": [
                                 {"title": g.title, "launcher": g.launcher}
                                 for g in discovered[:20]
                             ],
+                        },
+                    )
+                    return
+
+                if route == "/api/actions/match-steam-catalog":
+                    raw_limit = body.get("limit", 30)
+                    if isinstance(raw_limit, bool) or not isinstance(raw_limit, int) or not (1 <= raw_limit <= 200):
+                        raise ValueError("limit must be an integer between 1 and 200")
+                    cache_icons = bool(body.get("cache_icons", False))
+                    all_games = list_games(conn)
+                    # Prioritize games without any platform_import achievement definitions yet.
+                    have_defs = {
+                        int(r[0])
+                        for r in conn.execute(
+                            "SELECT DISTINCT game_id FROM achievements WHERE game_id IS NOT NULL AND source = 'platform_import'"
+                        )
+                    }
+                    target_ids = [g.id for g in all_games if g.id not in have_defs][:raw_limit]
+                    enrich = auto_enrich_game_catalogs(
+                        conn,
+                        target_ids,
+                        data_dir=self.server.db_path.parent,
+                        api_key=resolve_secret("steam_api_key"),
+                        clock=self.server.clock,
+                    )
+                    icons_dl = 0
+                    if cache_icons and enrich.definitions_imported > 0:
+                        ic = cache_icons_for_database(
+                            conn, self.server.db_path.parent / "cache" / "icons", platform="steam", limit=200
+                        )
+                        icons_dl = ic.downloaded
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "checked": enrich.checked,
+                            "matched_appids": enrich.matched_appids,
+                            "schemas_synced": enrich.schemas_synced,
+                            "definitions_imported": enrich.definitions_imported,
+                            "unmatched": enrich.unmatched,
+                            "icons_downloaded": icons_dl,
                         },
                     )
                     return
