@@ -1,0 +1,150 @@
+from __future__ import annotations
+
+import json
+import threading
+from datetime import datetime, timezone
+from http.client import HTTPConnection
+from pathlib import Path
+
+from achievement_tracker.db import open_database
+from achievement_tracker.dedup import deduplicate_catalog_rows, normalize_achievement_title
+from achievement_tracker.plugins import ImportedAchievement
+from achievement_tracker.registry import add_game
+from achievement_tracker.scoring import load_profile_score
+from achievement_tracker.server import build_achievements, build_summary, make_server
+from achievement_tracker.unlocks import record_imported_achievements, record_manual_achievement
+
+
+def test_normalize_title_handles_smart_quotes_and_trademarks() -> None:
+    assert normalize_achievement_title("Elden Lord’s Grace™") == normalize_achievement_title(
+        "Elden Lord's Grace"
+    )
+    assert normalize_achievement_title("Master of Rings.") == normalize_achievement_title(
+        "Master of Rings"
+    )
+
+
+def test_cross_platform_psn_and_steam_deduplicated_across_summary_catalog_and_score(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "tracker.db"
+    conn = open_database(db_path)
+    try:
+        gid = add_game(conn, "ELDEN RING")
+        # PSN has 3 trophies (2 unlocked, with grades)
+        record_imported_achievements(
+            conn,
+            game_id=gid,
+            items=[
+                ImportedAchievement(
+                    key="psn_0",
+                    title="Elden Ring",
+                    description="Obtained all trophies.",
+                    achieved=False,
+                    platform="psn",
+                    grade="platinum",
+                ),
+                ImportedAchievement(
+                    key="psn_1",
+                    title="Elden Lord’s Rise",
+                    description="Achieved the Elden Lord ending.",
+                    achieved=True,
+                    unlocked_at=datetime(2025, 6, 1, 12, 0, tzinfo=timezone.utc),
+                    platform="psn",
+                    grade="gold",
+                ),
+                ImportedAchievement(
+                    key="psn_2",
+                    title="Margit, the Fell Omen",
+                    description="Defeated Margit.",
+                    achieved=False,
+                    platform="psn",
+                    grade="bronze",
+                ),
+            ],
+            source="platform_import",
+            origin="platform_import",
+            verification_level="platform_verified",
+            adapter_id="psn",
+        )
+        # Steam has the SAME 3 achievements (ungraded; Margit unlocked on Steam, Elden Lord locked on Steam)
+        record_imported_achievements(
+            conn,
+            game_id=gid,
+            items=[
+                ImportedAchievement(
+                    key="steam_0",
+                    title="Elden Ring",
+                    description="Obtained all achievements.",
+                    achieved=False,
+                    platform="steam",
+                ),
+                ImportedAchievement(
+                    key="steam_1",
+                    title="Elden Lord's Rise",
+                    description="Achieved the Elden Lord ending.",
+                    achieved=False,
+                    platform="steam",
+                ),
+                ImportedAchievement(
+                    key="steam_2",
+                    title="Margit, the Fell Omen",
+                    description="Defeated Margit.",
+                    achieved=True,
+                    unlocked_at=datetime(2026, 1, 10, 18, 0, tzinfo=timezone.utc),
+                    platform="steam",
+                ),
+            ],
+            source="platform_import",
+            origin="platform_import",
+            verification_level="platform_verified",
+            adapter_id="steam",
+        )
+        # Plus 1 manual achievement with same title -> must NEVER merge with platform_import!
+        record_manual_achievement(conn, game_id=gid, key="man_margit", title="Margit, the Fell Omen")
+
+        # Unified summary: 3 deduplicated official + 1 manual = 4 total, 3 unlocked (not 7 total!)
+        summary = build_summary(conn)
+        game = summary["games"][0]
+        assert game["achievement_total"] == 4
+        assert game["unlock_count"] == 3
+        assert summary["total_definitions"] == 4
+        assert summary["total_unlocks"] == 3
+        # Grades preserved: Elden Lord (gold from PSN) + Margit (bronze from PSN, unlocked on Steam!)
+        assert summary["trophy_grades"]["gold"] == 1
+        assert summary["trophy_grades"]["bronze"] == 1
+
+        # Unified score counts Gold (90) + Bronze (15) + Manual (15) = 120 (never double-counted!)
+        score = load_profile_score(conn)
+        assert score.total_points == 90 + 15 + 15
+
+        # Unified /api/achievements shows 4 items (3 unified official + 1 manual)
+        unified = build_achievements(conn, game_id=gid)
+        assert unified["catalog_total"] == 4
+        by_title_src = {(a["title"], a["source"]): a for a in unified["catalog"]}
+        margit_official = by_title_src[("Margit, the Fell Omen", "platform_import")]
+        assert margit_official["unlocked"] is True
+        assert margit_official["grade"] == "bronze"
+        assert margit_official["platforms"] == ["psn", "steam"]
+        assert margit_official["unlocked_platforms"] == ["steam"]
+        assert ("Margit, the Fell Omen", "tracker_manual") in by_title_src
+
+        # Filtering to one specific platform still returns exact raw platform rows (lossless!)
+        steam_only = build_achievements(conn, game_id=gid, platform="steam")
+        assert steam_only["catalog_total"] == 3
+        assert sum(1 for a in steam_only["catalog"] if a["unlocked"]) == 1
+
+        psn_only = build_achievements(conn, game_id=gid, platform="psn")
+        assert psn_only["catalog_total"] == 3
+        assert sum(1 for a in psn_only["catalog"] if a["unlocked"]) == 1
+    finally:
+        conn.close()
+
+
+def test_same_platform_duplicate_titles_are_never_collapsed() -> None:
+    rows = [
+        {"achievement_id": 1, "game_id": 1, "source": "platform_import", "platform": "psn", "title": "Chapter Complete", "unlocked": True, "unlocked_at": "2026-01-01T00:00:00.000Z"},
+        {"achievement_id": 2, "game_id": 1, "source": "platform_import", "platform": "psn", "title": "Chapter Complete", "unlocked": False, "unlocked_at": None},
+    ]
+    out = deduplicate_catalog_rows(rows)
+    assert len(out) == 2

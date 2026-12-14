@@ -37,6 +37,7 @@ from .adapters.steam import auto_enrich_game_catalogs
 from .backup import BackupError, backup_database
 from .credentials import KNOWN_SECRETS, resolve_secret
 from .db import open_database, transaction
+from .dedup import deduplicate_catalog_rows, load_deduplicated_achievements
 from .discovery import (
     DEFAULT_FOLDER_EXCLUDED_PROCESSES,
     _read_local_steam_appid,
@@ -202,73 +203,49 @@ def build_summary(conn: sqlite3.Connection, clock: Clock = utc_now) -> dict[str,
     now = clock()
     stale_cutoff = to_iso(now - timedelta(seconds=STALE_AFTER_SECONDS))
 
+    # Deduplicate cross-platform official achievements (e.g., PSN + Steam on the same game)
+    # so counts, trophy grades, and profile score never double-count the same achievement.
+    deduped = load_deduplicated_achievements(conn)
     unlock_counts: dict[int | None, int] = {}
-    total_unlocks = 0
-    for row in conn.execute(
-        """
-        SELECT a.game_id, count(*) AS cnt
-        FROM achievement_unlocks u
-        JOIN achievements a ON a.id = u.achievement_id
-        GROUP BY a.game_id
-        """
-    ):
-        gid = int(row["game_id"]) if row["game_id"] is not None else None
-        cnt = int(row["cnt"])
-        unlock_counts[gid] = cnt
-        total_unlocks += cnt
-
     def_counts: dict[int | None, int] = {}
+    total_unlocks = 0
     total_definitions = 0
-    for row in conn.execute("SELECT game_id, count(*) AS cnt FROM achievements GROUP BY game_id"):
-        gid = int(row["game_id"]) if row["game_id"] is not None else None
-        cnt = int(row["cnt"])
-        def_counts[gid] = cnt
-        total_definitions += cnt
-
     trophy_grades: dict[str, int] = {"platinum": 0, "gold": 0, "silver": 0, "bronze": 0}
     grades_by_game: dict[int, dict[str, int]] = {}
-    for row in conn.execute(
-        """
-        SELECT a.game_id, lower(a.grade) AS g, count(*) AS cnt
-        FROM achievement_unlocks u
-        JOIN achievements a ON a.id = u.achievement_id
-        WHERE a.grade IS NOT NULL
-        GROUP BY a.game_id, lower(a.grade)
-        """
-    ):
-        g_key = str(row["g"])
-        cnt = int(row["cnt"])
-        if g_key in trophy_grades:
-            trophy_grades[g_key] += cnt
-            if row["game_id"] is not None:
-                gid_k = int(row["game_id"])
-                bucket = grades_by_game.setdefault(
-                    gid_k, {"platinum": 0, "gold": 0, "silver": 0, "bronze": 0}
-                )
-                bucket[g_key] += cnt
+
+    for item in deduped:
+        gid = int(item["game_id"]) if item.get("game_id") is not None else None
+        def_counts[gid] = def_counts.get(gid, 0) + 1
+        total_definitions += 1
+        if item["unlocked"]:
+            unlock_counts[gid] = unlock_counts.get(gid, 0) + 1
+            total_unlocks += 1
+            g_key = str(item["grade"]).lower() if item.get("grade") else ""
+            if g_key in trophy_grades:
+                trophy_grades[g_key] += 1
+                if gid is not None:
+                    bucket = grades_by_game.setdefault(
+                        gid, {"platinum": 0, "gold": 0, "silver": 0, "bronze": 0}
+                    )
+                    bucket[g_key] += 1
 
     recent_unlocks = []
-    for r in conn.execute(
-        """
-        SELECT a.id, a.game_id, g.name AS game_name, a.title, a.source, a.platform,
-               a.grade, a.icon_path, u.unlocked_at
-        FROM achievement_unlocks u
-        JOIN achievements a ON a.id = u.achievement_id
-        LEFT JOIN games g ON g.id = a.game_id
-        ORDER BY u.unlocked_at DESC, a.id DESC
-        LIMIT 8
-        """
-    ):
+    game_names_map = {int(r["id"]): str(r["name"]) for r in conn.execute("SELECT id, name FROM games")}
+    unlocked_recent = [x for x in deduped if x["unlocked"] and x.get("unlocked_at")]
+    unlocked_recent.sort(key=lambda x: (str(x["unlocked_at"]), int(x["achievement_id"])), reverse=True)
+    for r in unlocked_recent[:8]:
+        gid = int(r["game_id"]) if r.get("game_id") is not None else None
         recent_unlocks.append(
             {
-                "achievement_id": int(r["id"]),
-                "game_id": int(r["game_id"]) if r["game_id"] is not None else None,
-                "game_name": r["game_name"],
+                "achievement_id": int(r["achievement_id"]),
+                "game_id": gid,
+                "game_name": game_names_map.get(gid) if gid is not None else None,
                 "title": r["title"],
                 "source": r["source"],
                 "platform": r["platform"],
+                "platforms": r.get("platforms", []),
                 "grade": r["grade"],
-                "icon": _local_icon_route(r["icon_path"]),
+                "icon": _local_icon_route(r.get("icon_path")),
                 "unlocked_at": r["unlocked_at"],
             }
         )
@@ -412,7 +389,8 @@ def build_achievements(
         if u.grade and u.grade.lower() in counts_by_grade:
             counts_by_grade[u.grade.lower()] += 1
 
-    # Full achievement catalog (both unlocked and locked definitions with cached icons & grades)
+    # Full achievement catalog (deduplicated across platforms in unified view;
+    # exact raw rows when filtering to one specific platform).
     where_clauses: list[str] = []
     cat_params: list[Any] = []
     if global_only:
@@ -423,20 +401,10 @@ def build_achievements(
     if source and source != "all":
         where_clauses.append("a.source = ?")
         cat_params.append(source)
-    if platform and platform != "all":
+    single_platform = bool(platform and platform != "all")
+    if single_platform:
         where_clauses.append("lower(coalesce(a.platform, '')) = ?")
         cat_params.append(platform.strip().lower())
-    if status == "unlocked":
-        where_clauses.append("u.achievement_id IS NOT NULL")
-    elif status == "locked":
-        where_clauses.append("u.achievement_id IS NULL")
-    if search and search.strip():
-        pat = f"%{search.strip()}%"
-        where_clauses.append(
-            "(a.title LIKE ? COLLATE NOCASE OR coalesce(a.description, '') LIKE ? COLLATE NOCASE "
-            "OR coalesce(g.name, '') LIKE ? COLLATE NOCASE)"
-        )
-        cat_params.extend([pat, pat, pat])
 
     where_sql = (" WHERE " + " AND ".join(where_clauses)) if where_clauses else ""
     base_from = """
@@ -444,50 +412,24 @@ def build_achievements(
         LEFT JOIN games g ON g.id = a.game_id
         LEFT JOIN achievement_unlocks u ON u.achievement_id = a.id
     """
-    catalog_total = int(
-        conn.execute(f"SELECT count(*) {base_from}{where_sql}", cat_params).fetchone()[0]
-    )
-
-    order_clauses = {
-        "default": "(u.achievement_id IS NOT NULL) DESC, coalesce(u.unlocked_at, '') DESC, a.game_id, a.id",
-        "grade": (
-            "CASE lower(coalesce(a.grade, '')) "
-            "WHEN 'platinum' THEN 0 WHEN 'gold' THEN 1 WHEN 'silver' THEN 2 WHEN 'bronze' THEN 3 ELSE 4 END ASC, "
-            "(u.achievement_id IS NOT NULL) DESC, a.title COLLATE NOCASE ASC"
-        ),
-        "title": "a.title COLLATE NOCASE ASC, a.id ASC",
-        "locked": "(u.achievement_id IS NULL) DESC, a.title COLLATE NOCASE ASC, a.id ASC",
-    }
-    order_sql = order_clauses.get(sort, order_clauses["default"])
-
     cat_sql = (
         """
-        SELECT a.id, a.game_id, g.name AS game_name, a.key, a.title, a.description,
+        SELECT a.id AS achievement_id, a.game_id, g.name AS game_name, a.key, a.title, a.description,
                a.source, a.platform, a.grade, a.icon_path, a.icon_locked_path,
                a.is_hidden, a.missable, a.hint_tags,
                u.unlocked_at, u.verification_level, u.origin
         """
         + base_from
         + where_sql
-        + f" ORDER BY {order_sql}"
+        + " ORDER BY a.game_id, a.id"
     )
-    query_params = list(cat_params)
-    if limit is not None:
-        cat_sql += " LIMIT ? OFFSET ?"
-        query_params.extend([limit, offset])
+    raw_rows = conn.execute(cat_sql, cat_params).fetchall()
+    hint_tiers = available_hint_tiers_by_achievement(conn, [int(r["achievement_id"]) for r in raw_rows])
 
-    rows = conn.execute(cat_sql, query_params).fetchall()
-    hint_tiers = available_hint_tiers_by_achievement(conn, [int(r["id"]) for r in rows])
-
-    catalog = []
-    for r in rows:
-        aid = int(r["id"])
+    prepared: list[dict[str, Any]] = []
+    for r in raw_rows:
+        aid = int(r["achievement_id"])
         is_unlocked = r["unlocked_at"] is not None
-        chosen_icon = (
-            _local_icon_route(r["icon_path"])
-            if is_unlocked
-            else (_local_icon_route(r["icon_locked_path"]) or _local_icon_route(r["icon_path"]))
-        )
         try:
             tags = json.loads(r["hint_tags"]) if r["hint_tags"] else []
         except json.JSONDecodeError:
@@ -498,7 +440,7 @@ def build_achievements(
                 if bt not in tiers_avail:
                     tiers_avail.append(bt)
             tiers_avail.sort()
-        catalog.append(
+        prepared.append(
             {
                 "achievement_id": aid,
                 "game_id": int(r["game_id"]) if r["game_id"] is not None else None,
@@ -509,11 +451,122 @@ def build_achievements(
                 "source": r["source"],
                 "platform": r["platform"],
                 "grade": r["grade"],
-                "icon": chosen_icon,
+                "icon_path": r["icon_path"],
+                "icon_locked_path": r["icon_locked_path"],
                 "is_hidden": bool(r["is_hidden"]),
                 "missable": bool(r["missable"]),
                 "hint_tags": tags if isinstance(tags, list) else [],
                 "hint_tiers_available": tiers_avail,
+                "unlocked": is_unlocked,
+                "unlocked_at": r["unlocked_at"],
+                "verification_level": r["verification_level"],
+                "origin": r["origin"],
+            }
+        )
+
+    if single_platform:
+        for p_item in prepared:
+            plat = (str(p_item["platform"] or "").strip().lower()) or None
+            p_item["platforms"] = [plat] if plat else []
+            p_item["unlocked_platforms"] = [plat] if (plat and p_item["unlocked"]) else []
+        unified = prepared
+    else:
+        unified = deduplicate_catalog_rows(prepared)
+
+    # Recompute source/grade counts from the deduplicated view (consistent with summary!)
+    counts_by_source = {}
+    counts_by_grade = {"platinum": 0, "gold": 0, "silver": 0, "bronze": 0}
+    for u_item in unified:
+        if u_item["unlocked"]:
+            src_k = str(u_item["source"])
+            counts_by_source[src_k] = counts_by_source.get(src_k, 0) + 1
+            g_k = str(u_item["grade"]).lower() if u_item.get("grade") else ""
+            if g_k in counts_by_grade:
+                counts_by_grade[g_k] += 1
+
+    # Apply status & search filters AFTER cross-platform merge (so unlocking on PSN marks unified card unlocked!)
+    filtered = unified
+    if status == "unlocked":
+        filtered = [x for x in filtered if x["unlocked"]]
+    elif status == "locked":
+        filtered = [x for x in filtered if not x["unlocked"]]
+    if search and search.strip():
+        needle = search.strip().casefold()
+        filtered = [
+            x
+            for x in filtered
+            if needle in str(x["title"] or "").casefold()
+            or needle in str(x["description"] or "").casefold()
+            or needle in str(x["game_name"] or "").casefold()
+        ]
+
+    grade_rank = {"platinum": 0, "gold": 1, "silver": 2, "bronze": 3}
+    if sort == "grade":
+        filtered.sort(
+            key=lambda x: (
+                grade_rank.get(str(x["grade"] or "").lower(), 4),
+                0 if x["unlocked"] else 1,
+                str(x["title"] or "").casefold(),
+                int(x["achievement_id"]),
+            )
+        )
+    elif sort == "title":
+        filtered.sort(key=lambda x: (str(x["title"] or "").casefold(), int(x["achievement_id"])))
+    elif sort == "locked":
+        filtered.sort(
+            key=lambda x: (
+                0 if not x["unlocked"] else 1,
+                str(x["title"] or "").casefold(),
+                int(x["achievement_id"]),
+            )
+        )
+    else:
+        filtered.sort(
+            key=lambda x: (
+                0 if x["unlocked"] else 1,
+                "" if not x["unlocked_at"] else "",
+                int(x["game_id"]) if x["game_id"] is not None else -1,
+                int(x["achievement_id"]),
+            )
+        )
+        # Keep most recently unlocked first within unlocked group.
+        unlocked_part = [x for x in filtered if x["unlocked"]]
+        locked_part = [x for x in filtered if not x["unlocked"]]
+        unlocked_part.sort(
+            key=lambda x: (str(x["unlocked_at"] or ""), int(x["achievement_id"])),
+            reverse=True,
+        )
+        filtered = unlocked_part + locked_part
+
+    catalog_total = len(filtered)
+    sliced = filtered[offset : offset + limit] if limit is not None else filtered
+
+    catalog = []
+    for r in sliced:
+        is_unlocked = bool(r["unlocked"])
+        chosen_icon = (
+            _local_icon_route(r.get("icon_path"))
+            if is_unlocked
+            else (_local_icon_route(r.get("icon_locked_path")) or _local_icon_route(r.get("icon_path")))
+        )
+        catalog.append(
+            {
+                "achievement_id": int(r["achievement_id"]),
+                "game_id": r["game_id"],
+                "game_name": r["game_name"],
+                "key": r["key"],
+                "title": r["title"],
+                "description": r["description"],
+                "source": r["source"],
+                "platform": r["platform"],
+                "platforms": r.get("platforms", []),
+                "unlocked_platforms": r.get("unlocked_platforms", []),
+                "grade": r["grade"],
+                "icon": chosen_icon,
+                "is_hidden": bool(r["is_hidden"]),
+                "missable": bool(r["missable"]),
+                "hint_tags": r["hint_tags"],
+                "hint_tiers_available": r["hint_tiers_available"],
                 "unlocked": is_unlocked,
                 "unlocked_at": r["unlocked_at"],
                 "verification_level": r["verification_level"],

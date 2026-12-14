@@ -647,8 +647,16 @@ function renderAchievements() {
         meta.appendChild(
           el("span", SOURCE_LABELS[u.source] || u.source, `badge src-${u.source}`)
         );
-        if (u.platform && PLATFORM_LABELS[u.platform]) {
-          meta.appendChild(el("span", PLATFORM_LABELS[u.platform], `badge plat-${u.platform}`));
+        const plats =
+          Array.isArray(u.platforms) && u.platforms.length > 0
+            ? u.platforms
+            : u.platform
+              ? [u.platform]
+              : [];
+        for (const p of plats) {
+          if (PLATFORM_LABELS[p]) {
+            meta.appendChild(el("span", PLATFORM_LABELS[p], `badge plat-${p}`));
+          }
         }
         if (u.grade) {
           meta.appendChild(el("span", u.grade.toUpperCase(), `badge grade-${u.grade}`));

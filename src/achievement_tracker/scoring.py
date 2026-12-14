@@ -14,6 +14,8 @@ import sqlite3
 from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
 
+from .dedup import load_deduplicated_achievements
+
 GRADE_POINTS: Mapping[str, int] = {
     "platinum": 300,
     "gold": 90,
@@ -142,20 +144,15 @@ def compute_profile_score(
 def load_profile_score(
     conn: sqlite3.Connection, *, sources: Sequence[str] | None = None
 ) -> ProfileScore:
-    """Query unlocks from SQLite and compute :class:`ProfileScore`."""
-    rows = conn.execute(
-        """
-        SELECT a.game_id, a.source, a.grade
-        FROM achievement_unlocks u
-        JOIN achievements a ON a.id = u.achievement_id
-        """
-    ).fetchall()
+    """Query deduplicated unlocks from SQLite and compute :class:`ProfileScore`."""
+    deduped = load_deduplicated_achievements(conn)
     inputs = [
         UnlockScoreInput(
             source=str(r["source"]),
-            grade=str(r["grade"]) if r["grade"] else None,
-            game_id=int(r["game_id"]) if r["game_id"] is not None else None,
+            grade=str(r["grade"]) if r.get("grade") else None,
+            game_id=int(r["game_id"]) if r.get("game_id") is not None else None,
         )
-        for r in rows
+        for r in deduped
+        if r["unlocked"]
     ]
     return compute_profile_score(inputs, sources=sources)
