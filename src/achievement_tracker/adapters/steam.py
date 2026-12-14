@@ -25,6 +25,7 @@ STEAM_HOST = "api.steampowered.com"
 STEAM_STORE_HOST = "store.steampowered.com"
 _SCHEMA_URL = f"https://{STEAM_HOST}/ISteamUserStats/GetSchemaForGame/v2/"
 _PLAYER_URL = f"https://{STEAM_HOST}/ISteamUserStats/GetPlayerAchievements/v1/"
+_GLOBAL_PCT_URL = f"https://{STEAM_HOST}/ISteamUserStats/GetGlobalAchievementPercentagesForApp/v2/"
 _STORE_SEARCH_URL = f"https://{STEAM_STORE_HOST}/api/storesearch/"
 _VERSION_SUFFIX_RE = re.compile(r"\s+v?\d+(?:\.\d+)+$", re.IGNORECASE)
 _PUNCT_RE = re.compile(r"[^a-z0-9]+")
@@ -278,6 +279,95 @@ def _parse_schema(data: dict[str, Any]) -> dict[str, tuple[str, str | None, str 
     return result
 
 
+def fetch_steam_global_rarity(
+    app_id: int | str,
+    *,
+    data_dir: Path,
+    fetcher: HttpFetcher | None = None,
+) -> dict[str, float]:
+    """Fetch official global Steam unlock percentages (0.0..100.0) without an API key."""
+    require_plugin_enabled(
+        BUILTIN_MANIFESTS["steam"],
+        data_dir=data_dir,
+        required_permission="network:steam",
+    )
+    aid = _validate_id(app_id, "app_id")
+    http = fetcher or UrllibFetcher(frozenset({STEAM_HOST}))
+    url = f"{_GLOBAL_PCT_URL}?{urlencode({'gameid': aid})}"
+    resp = http.get(url)
+    if resp.status != 200:
+        return {}
+    try:
+        data = parse_json_body(resp)
+    except AdapterError:
+        return {}
+    container = data.get("achievementpercentages")
+    raw_list = container.get("achievements") if isinstance(container, dict) else None
+    if not isinstance(raw_list, list):
+        return {}
+    out: dict[str, float] = {}
+    for entry in raw_list:
+        if not isinstance(entry, dict):
+            continue
+        name = str(entry.get("name") or "").strip()
+        raw_pct = entry.get("percent")
+        if not name or raw_pct is None or isinstance(raw_pct, bool):
+            continue
+        try:
+            pct = round(float(raw_pct), 2)
+        except (TypeError, ValueError):
+            continue
+        if 0.0 <= pct <= 100.0:
+            out[name] = pct
+    return out
+
+
+def sync_steam_rarity_for_database(
+    conn,
+    *,
+    data_dir: Path,
+    game_id: int | None = None,
+    limit: int | None = None,
+    rarity_fn=None,
+) -> tuple[int, int]:
+    """Backfill ``rarity_percent`` for Steam-linked games. Returns ``(games_updated, rows_updated)``."""
+    from ..db import transaction
+    from ..registry import list_external_ids
+
+    fetch_fn = rarity_fn or fetch_steam_global_rarity
+    links = [
+        e
+        for e in list_external_ids(conn, game_id=game_id)
+        if e.platform == "steam"
+    ]
+    if limit is not None:
+        links = links[: max(0, limit)]
+
+    games_updated = 0
+    rows_updated = 0
+    for link in links:
+        pct_map = fetch_fn(link.external_id, data_dir=data_dir)
+        if not pct_map:
+            continue
+        changed_game = 0
+        with transaction(conn):
+            for apiname, pct in pct_map.items():
+                cur = conn.execute(
+                    """
+                    UPDATE achievements
+                    SET rarity_percent = ?
+                    WHERE game_id = ? AND source = 'platform_import' AND lower(coalesce(platform, '')) = 'steam'
+                      AND key = ?
+                    """,
+                    (pct, link.game_id, apiname),
+                )
+                changed_game += cur.rowcount
+        if changed_game > 0:
+            games_updated += 1
+            rows_updated += changed_game
+    return games_updated, rows_updated
+
+
 def fetch_steam_schema_only(
     *,
     api_key: str,
@@ -302,6 +392,10 @@ def fetch_steam_schema_only(
     if resp.status != 200:
         raise AdapterError(f"Steam GetSchemaForGame returned HTTP {resp.status}")
     schema_map = _parse_schema(parse_json_body(resp))
+    try:
+        rarity_map = fetch_steam_global_rarity(aid, data_dir=data_dir, fetcher=http)
+    except AdapterError:
+        rarity_map = {}
     return [
         ImportedAchievement(
             key=key,
@@ -314,6 +408,7 @@ def fetch_steam_schema_only(
             icon_url=icon,
             icon_locked_url=icongray,
             is_hidden=is_hidden,
+            rarity_percent=rarity_map.get(key),
         )
         for key, (title, desc, icon, icongray, is_hidden) in schema_map.items()
     ]
@@ -352,6 +447,10 @@ def fetch_steam_achievements(
     schema_map: dict[str, tuple[str, str | None, str | None, str | None, bool]] = {}
     if schema_resp.status == 200:
         schema_map = _parse_schema(parse_json_body(schema_resp))
+    try:
+        rarity_map = fetch_steam_global_rarity(aid, data_dir=data_dir, fetcher=http)
+    except AdapterError:
+        rarity_map = {}
 
     # 2. Player unlocks (subject to Steam profile + Game details privacy)
     player_url = f"{_PLAYER_URL}?{urlencode({'key': api_key.strip(), 'steamid': sid, 'appid': aid, 'l': 'english'})}"
@@ -412,6 +511,7 @@ def fetch_steam_achievements(
                 icon_url=icon_url,
                 icon_locked_url=icon_locked_url,
                 is_hidden=is_hidden,
+                rarity_percent=rarity_map.get(apiname),
             )
         )
     return imported

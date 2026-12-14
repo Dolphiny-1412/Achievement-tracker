@@ -365,6 +365,15 @@ def fetch_psn_trophies_for_title(
         achieved = bool(u.get("earned"))
         unlocked_at = _parse_psn_iso(u.get("earnedDateTime")) if achieved else None
         is_hidden = bool(d.get("trophyHidden") or u.get("trophyHidden"))
+        raw_rate = u.get("trophyEarnedRate")
+        rarity_percent: float | None = None
+        if raw_rate is not None and not isinstance(raw_rate, bool):
+            try:
+                parsed_rate = round(float(raw_rate), 2)
+                if 0.0 <= parsed_rate <= 100.0:
+                    rarity_percent = parsed_rate
+            except (TypeError, ValueError):
+                rarity_percent = None
         items.append(
             ImportedAchievement(
                 key=f"psn_{title.np_communication_id}_{tid}",
@@ -381,6 +390,7 @@ def fetch_psn_trophies_for_title(
                 grade=grade,
                 icon_url=icon_url,
                 is_hidden=is_hidden,
+                rarity_percent=rarity_percent,
             )
         )
     return items

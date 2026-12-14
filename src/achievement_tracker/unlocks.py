@@ -101,6 +101,18 @@ def load_session_facts(conn: sqlite3.Connection) -> list[SessionFact]:
     ]
 
 
+def _clean_rarity(val: float | None) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        f = round(float(val), 2)
+    except (TypeError, ValueError):
+        return None
+    if not (0.0 <= f <= 100.0):
+        return None
+    return f
+
+
 def _ensure_achievement(
     conn: sqlite3.Connection,
     *,
@@ -115,21 +127,23 @@ def _ensure_achievement(
     icon_url: str | None = None,
     icon_locked_url: str | None = None,
     is_hidden: bool = False,
+    rarity_percent: float | None = None,
 ) -> int:
     """Insert an achievement definition for ``(game_id, source, key)`` if missing.
 
     If it already exists, backfills any missing metadata (description, platform,
-    grade, icon URLs, hidden flag) without touching existing unlocks.
+    grade, icon URLs, hidden flag, rarity percentage) without touching existing unlocks.
     """
     row = conn.execute(
         """
-        SELECT id, description, platform, grade, icon_url, icon_locked_url, is_hidden
+        SELECT id, description, platform, grade, icon_url, icon_locked_url, is_hidden, rarity_percent
         FROM achievements
         WHERE ifnull(game_id, 0) = ifnull(?, 0) AND source = ? AND key = ?
         """,
         (game_id, source, key),
     ).fetchone()
     hidden_int = 1 if is_hidden else 0
+    clean_rarity = _clean_rarity(rarity_percent)
     if row is not None:
         aid = int(row["id"])
         new_desc = row["description"] or description
@@ -138,6 +152,7 @@ def _ensure_achievement(
         new_icon = row["icon_url"] or icon_url
         new_locked = row["icon_locked_url"] or icon_locked_url
         new_hidden = 1 if (int(row["is_hidden"]) or hidden_int) else 0
+        new_rarity = clean_rarity if clean_rarity is not None else row["rarity_percent"]
         if (
             new_desc != row["description"]
             or new_plat != row["platform"]
@@ -145,23 +160,24 @@ def _ensure_achievement(
             or new_icon != row["icon_url"]
             or new_locked != row["icon_locked_url"]
             or new_hidden != int(row["is_hidden"])
+            or new_rarity != row["rarity_percent"]
         ):
             conn.execute(
                 """
                 UPDATE achievements
                 SET description = ?, platform = ?, grade = ?, icon_url = ?,
-                    icon_locked_url = ?, is_hidden = ?
+                    icon_locked_url = ?, is_hidden = ?, rarity_percent = ?
                 WHERE id = ?
                 """,
-                (new_desc, new_plat, new_grade, new_icon, new_locked, new_hidden, aid),
+                (new_desc, new_plat, new_grade, new_icon, new_locked, new_hidden, new_rarity, aid),
             )
         return aid
     cur = conn.execute(
         """
         INSERT INTO achievements
             (game_id, key, title, description, source, platform, grade,
-             icon_url, icon_locked_url, is_hidden, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             icon_url, icon_locked_url, is_hidden, rarity_percent, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             game_id,
@@ -174,6 +190,7 @@ def _ensure_achievement(
             icon_url,
             icon_locked_url,
             hidden_int,
+            clean_rarity,
             now_iso,
         ),
     )
@@ -381,6 +398,7 @@ def record_imported_achievements(
                 icon_url=item.icon_url,
                 icon_locked_url=item.icon_locked_url,
                 is_hidden=item.is_hidden,
+                rarity_percent=item.rarity_percent,
             )
             if not item.achieved:
                 continue

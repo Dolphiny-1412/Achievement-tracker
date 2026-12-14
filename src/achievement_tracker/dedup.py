@@ -147,6 +147,15 @@ def deduplicate_catalog_rows(rows: Sequence[Mapping[str, Any]]) -> list[dict[str
         if graded:
             primary["grade"] = min(graded, key=lambda g: _GRADE_RANK[g])
 
+        # Rarest available global rarity percentage across linked platforms
+        rarities = [
+            float(x["rarity_percent"])
+            for x in grp
+            if x.get("rarity_percent") is not None
+        ]
+        if rarities:
+            primary["rarity_percent"] = round(min(rarities), 2)
+
         # Best non-empty description
         descs = [str(x["description"]).strip() for x in grp if x.get("description") and str(x["description"]).strip()]
         if descs and not primary.get("description"):
@@ -200,7 +209,7 @@ def load_deduplicated_achievements(
     rows = conn.execute(
         f"""
         SELECT a.id AS achievement_id, a.game_id, a.key, a.title, a.description,
-               a.source, a.platform, a.grade, a.icon_path, a.icon_locked_path,
+               a.source, a.platform, a.grade, a.rarity_percent, a.icon_path, a.icon_locked_path,
                a.is_hidden, a.missable, a.hint_tags,
                u.unlocked_at, u.verification_level, u.origin
         FROM achievements a

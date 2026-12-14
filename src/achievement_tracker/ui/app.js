@@ -661,6 +661,20 @@ function renderAchievements() {
         if (u.grade) {
           meta.appendChild(el("span", u.grade.toUpperCase(), `badge grade-${u.grade}`));
         }
+        if (typeof u.rarity_percent === "number") {
+          const pct = u.rarity_percent;
+          const tier =
+            pct < 5 ? "ultra" : pct < 15 ? "very-rare" : pct < 35 ? "rare" : "common";
+          const label =
+            pct < 5
+              ? `Ultra Rare · ${pct.toFixed(1)}%`
+              : pct < 15
+                ? `Very Rare · ${pct.toFixed(1)}%`
+                : pct < 35
+                  ? `Rare · ${pct.toFixed(1)}%`
+                  : `${pct.toFixed(1)}%`;
+          meta.appendChild(el("span", label, `badge rarity-${tier}`));
+        }
         if (isUnlocked && u.verification_level) {
           meta.appendChild(el("span", u.verification_level, "badge muted"));
         } else if (!isUnlocked) {
@@ -1156,6 +1170,25 @@ function wireEvents() {
         `Catalog match: checked ${res.checked} game(s), linked ${res.matched_appids}, ` +
         `imported ${res.definitions_imported} achievement definitions, ` +
         `${res.icons_downloaded} icons cached (${res.unmatched} unmatched).`;
+      info.textContent = msg;
+      showToast(msg, true);
+      await refresh({ forceAchievements: true });
+    } catch (err) {
+      info.textContent = err.message;
+      showToast(err.message, false);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  document.getElementById("btn-sync-rarity").addEventListener("click", async (e) => {
+    const btn = e.currentTarget;
+    const info = document.getElementById("sync-info");
+    btn.disabled = true;
+    info.textContent = "Fetching global Steam unlock percentages...";
+    try {
+      const res = await postAction("/api/actions/sync-rarity", {});
+      const msg = `Global rarity synced: ${res.games_updated} game(s), ${res.achievements_updated} achievement(s) updated.`;
       info.textContent = msg;
       showToast(msg, true);
       await refresh({ forceAchievements: true });

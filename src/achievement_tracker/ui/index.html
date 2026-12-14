@@ -204,6 +204,8 @@
             <label class="small muted">Sort
               <select id="ach-sort-filter" class="input">
                 <option value="default">Unlocked first (newest)</option>
+                <option value="rarity">Rarest first (% / Grade)</option>
+                <option value="common">Most common first</option>
                 <option value="grade">Trophy Grade (Plat → Bronze)</option>
                 <option value="title">Title (A–Z)</option>
                 <option value="locked">Locked first</option>
@@ -259,6 +261,7 @@
             <div class="stack">
               <button type="button" id="btn-steam-local" class="btn primary">Sync Local Steam Achievements (Keyless)</button>
               <button type="button" id="btn-match-catalog" class="btn">Find Missing Achievement Lists (Steam Catalog)</button>
+              <button type="button" id="btn-sync-rarity" class="btn">Sync Global Rarity (%)</button>
               <button type="button" id="btn-sync-game-icons" class="btn">Sync Game Icons (.exe / Steam / PSN)</button>
               <button type="button" id="btn-sync-icons" class="btn">Cache Missing Achievement Icons (up to 200)</button>
               <p id="sync-info" class="muted small"></p>

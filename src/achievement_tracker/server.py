@@ -33,7 +33,7 @@ from typing import Any, Callable
 from urllib.parse import parse_qs, urlsplit
 
 from . import __version__
-from .adapters.steam import auto_enrich_game_catalogs
+from .adapters.steam import auto_enrich_game_catalogs, sync_steam_rarity_for_database
 from .backup import BackupError, backup_database
 from .credentials import KNOWN_SECRETS, resolve_secret
 from .db import open_database, transaction
@@ -128,6 +128,7 @@ ACTION_ROUTES = frozenset(
         "/api/actions/scan-library",
         "/api/actions/import-steam-local",
         "/api/actions/match-steam-catalog",
+        "/api/actions/sync-rarity",
         "/api/actions/import-gog-local",
         "/api/actions/import-shadps4",
         "/api/actions/import-rpcs3",
@@ -415,7 +416,7 @@ def build_achievements(
     cat_sql = (
         """
         SELECT a.id AS achievement_id, a.game_id, g.name AS game_name, a.key, a.title, a.description,
-               a.source, a.platform, a.grade, a.icon_path, a.icon_locked_path,
+               a.source, a.platform, a.grade, a.rarity_percent, a.icon_path, a.icon_locked_path,
                a.is_hidden, a.missable, a.hint_tags,
                u.unlocked_at, u.verification_level, u.origin
         """
@@ -451,6 +452,7 @@ def build_achievements(
                 "source": r["source"],
                 "platform": r["platform"],
                 "grade": r["grade"],
+                "rarity_percent": r["rarity_percent"],
                 "icon_path": r["icon_path"],
                 "icon_locked_path": r["icon_locked_path"],
                 "is_hidden": bool(r["is_hidden"]),
@@ -501,7 +503,28 @@ def build_achievements(
         ]
 
     grade_rank = {"platinum": 0, "gold": 1, "silver": 2, "bronze": 3}
-    if sort == "grade":
+    if sort == "rarity":
+        filtered.sort(
+            key=lambda x: (
+                0 if x.get("rarity_percent") is not None else 1,
+                float(x["rarity_percent"]) if x.get("rarity_percent") is not None else 101.0,
+                grade_rank.get(str(x["grade"] or "").lower(), 4),
+                0 if x["unlocked"] else 1,
+                str(x["title"] or "").casefold(),
+                int(x["achievement_id"]),
+            )
+        )
+    elif sort == "common":
+        filtered.sort(
+            key=lambda x: (
+                0 if x.get("rarity_percent") is not None else 1,
+                -float(x["rarity_percent"]) if x.get("rarity_percent") is not None else 1.0,
+                -grade_rank.get(str(x["grade"] or "").lower(), -1),
+                str(x["title"] or "").casefold(),
+                int(x["achievement_id"]),
+            )
+        )
+    elif sort == "grade":
         filtered.sort(
             key=lambda x: (
                 grade_rank.get(str(x["grade"] or "").lower(), 4),
@@ -562,6 +585,7 @@ def build_achievements(
                 "platforms": r.get("platforms", []),
                 "unlocked_platforms": r.get("unlocked_platforms", []),
                 "grade": r["grade"],
+                "rarity_percent": r.get("rarity_percent"),
                 "icon": chosen_icon,
                 "is_hidden": bool(r["is_hidden"]),
                 "missable": bool(r["missable"]),
@@ -969,8 +993,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 if status not in ("all", "unlocked", "locked"):
                     raise ValueError("status must be all, unlocked, or locked")
                 sort = (q.get("sort") or ["default"])[-1].strip().lower()
-                if sort not in ("default", "grade", "title", "locked"):
-                    raise ValueError("sort must be default, grade, title, or locked")
+                if sort not in ("default", "rarity", "common", "grade", "title", "locked"):
+                    raise ValueError("sort must be default, rarity, common, grade, title, or locked")
                 return build_achievements(
                     conn,
                     game_id=gid,
@@ -1421,6 +1445,25 @@ class DashboardHandler(BaseHTTPRequestHandler):
                             "sessions_moved": res.sessions_moved,
                             "achievements_moved": res.achievements_moved,
                             "achievements_deduped": res.achievements_deduped,
+                        },
+                    )
+                    return
+                if route == "/api/actions/sync-rarity":
+                    raw_limit = body.get("limit")
+                    lim = None
+                    if raw_limit is not None:
+                        if isinstance(raw_limit, bool) or not isinstance(raw_limit, int) or not (1 <= raw_limit <= 500):
+                            raise ValueError("limit must be an integer between 1 and 500")
+                        lim = raw_limit
+                    games_upd, rows_upd = sync_steam_rarity_for_database(
+                        conn, data_dir=self.server.db_path.parent, limit=lim
+                    )
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "games_updated": games_upd,
+                            "achievements_updated": rows_upd,
                         },
                     )
                     return

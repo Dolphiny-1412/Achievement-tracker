@@ -148,3 +148,78 @@ def test_same_platform_duplicate_titles_are_never_collapsed() -> None:
     ]
     out = deduplicate_catalog_rows(rows)
     assert len(out) == 2
+
+
+def test_rarity_sorting_and_steam_global_rarity_sync(tmp_path: Path) -> None:
+    from achievement_tracker.adapters import HttpResponse
+    from achievement_tracker.adapters.steam import (
+        fetch_steam_global_rarity,
+        sync_steam_rarity_for_database,
+    )
+    from achievement_tracker.plugins import set_plugin_enabled
+    from achievement_tracker.registry import set_external_id
+
+    data_dir = tmp_path / "data"
+    set_plugin_enabled(data_dir, "steam", True)
+
+    class _MockHttp:
+        def get(self, url: str, *, timeout: float = 15.0) -> HttpResponse:
+            return HttpResponse(
+                status=200,
+                body=json.dumps(
+                    {
+                        "achievementpercentages": {
+                            "achievements": [
+                                {"name": "ACH_COMMON", "percent": 74.5},
+                                {"name": "ACH_ULTRA", "percent": 0.8},
+                                {"name": "ACH_RARE", "percent": 11.2},
+                            ]
+                        }
+                    }
+                ).encode("utf-8"),
+            )
+
+    pcts = fetch_steam_global_rarity("1245620", data_dir=data_dir, fetcher=_MockHttp())
+    assert pcts == {"ACH_COMMON": 74.5, "ACH_ULTRA": 0.8, "ACH_RARE": 11.2}
+
+    conn = open_database(data_dir / "tracker.db")
+    try:
+        gid = add_game(conn, "ELDEN RING")
+        set_external_id(conn, gid, "steam", "1245620")
+        record_imported_achievements(
+            conn,
+            game_id=gid,
+            items=[
+                ImportedAchievement("ACH_COMMON", "First Step", None, True, platform="steam"),
+                ImportedAchievement("ACH_RARE", "Shardbearer", None, False, platform="steam"),
+                ImportedAchievement("ACH_ULTRA", "True Mastery", None, False, platform="steam"),
+                ImportedAchievement("ACH_UNRATED", "Secret Plat", None, False, platform="psn", grade="platinum"),
+            ],
+            source="platform_import",
+            origin="platform_import",
+            verification_level="platform_verified",
+            adapter_id="steam",
+        )
+        g_upd, r_upd = sync_steam_rarity_for_database(
+            conn, data_dir=data_dir, rarity_fn=lambda aid, *, data_dir: pcts
+        )
+        assert (g_upd, r_upd) == (1, 3)
+
+        rarest = build_achievements(conn, game_id=gid, sort="rarity")["catalog"]
+        assert [a["title"] for a in rarest] == [
+            "True Mastery",   # 0.8%
+            "Shardbearer",    # 11.2%
+            "First Step",     # 74.5%
+            "Secret Plat",    # no %, falls back to grade platinum
+        ]
+        assert rarest[0]["rarity_percent"] == 0.8
+
+        common = build_achievements(conn, game_id=gid, sort="common")["catalog"]
+        assert [a["title"] for a in common[:3]] == [
+            "First Step",     # 74.5%
+            "Shardbearer",    # 11.2%
+            "True Mastery",   # 0.8%
+        ]
+    finally:
+        conn.close()
+

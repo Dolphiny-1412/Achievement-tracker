@@ -25,6 +25,7 @@ from .adapters.steam import (
     fetch_steam_achievements,
     fetch_steam_schema_only,
     search_steam_app_by_title,
+    sync_steam_rarity_for_database,
 )
 from .backup import BackupError, backup_database, restore_database, write_export_json
 from .credentials import KNOWN_SECRETS, CredentialError, default_credential_store, resolve_secret
@@ -260,6 +261,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--dry-run", action="store_true", help="print matches without linking or fetching schemas")
     p.add_argument("--sync-schemas", action="store_true", help="also fetch real Steam achievement titles, descriptions & hidden flags")
     p.add_argument("--cache-icons", action="store_true", help="also download achievement icons locally (with --sync-schemas)")
+
+    p = sub.add_parser(
+        "sync-rarity",
+        help="fetch official global Steam unlock percentages (0-100%) for rarity sorting (keyless; requires enabled steam plugin)",
+    )
+    p.add_argument("--game", help="only this game (name or alias)")
+    p.add_argument("--limit", type=int, default=None, help="maximum Steam-linked games to update")
 
     p = sub.add_parser("import-ra", help="read-only import of RetroAchievements (requires enabled retroachievements plugin)")
     p.add_argument("--game", required=True, help="registered game name or alias")
@@ -1982,6 +1990,24 @@ def _cmd_match_steam_catalog(args, db_path: Path, _factory) -> int:
     return 0
 
 
+def _cmd_sync_rarity(args, db_path: Path, _factory) -> int:
+    conn = open_database(db_path)
+    try:
+        gid = None
+        if args.game:
+            target = find_game(conn, args.game)
+            if target is None:
+                raise RegistryError(f"no game named {args.game!r}")
+            gid = target.id
+        games_upd, rows_upd = sync_steam_rarity_for_database(
+            conn, data_dir=db_path.parent, game_id=gid, limit=args.limit
+        )
+    finally:
+        conn.close()
+    print(f"synced global rarity: {games_upd} game(s), {rows_upd} achievement(s) updated")
+    return 0
+
+
 _COMMANDS = {
     "add-game": _cmd_add_game,
     "link-game": _cmd_link_game,
@@ -2008,6 +2034,7 @@ _COMMANDS = {
     "import-steam-local": _cmd_import_steam_local,
     "sync-steam-schemas": _cmd_sync_steam_schemas,
     "match-steam-catalog": _cmd_match_steam_catalog,
+    "sync-rarity": _cmd_sync_rarity,
     "import-ra": _cmd_import_ra,
     "import-psn": _cmd_import_psn,
     "import-shadps4": _cmd_import_shadps4,

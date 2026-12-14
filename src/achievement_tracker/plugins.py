@@ -96,6 +96,7 @@ class ImportedAchievement:
     icon_url: str | None = None
     icon_locked_url: str | None = None
     is_hidden: bool = False
+    rarity_percent: float | None = None
 
 
 # -- Built-in adapter manifests (disabled by default!) ------------------------
