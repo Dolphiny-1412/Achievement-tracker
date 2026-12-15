@@ -73,7 +73,7 @@ from .discovery import (
     steam_library_paths,
     suggest_running_games,
 )
-from .game_icons import save_custom_game_icon, sync_game_icons
+from .game_icons import cached_icon_aspect, save_custom_game_icon, sync_game_icons
 from .gog_local import GogLocalError, sync_gog_local_achievements
 from .guides import set_achievement_how_to_earn, sync_how_to_earn_for_game
 from .hints import (
@@ -268,9 +268,25 @@ def _duration(start: str, stop: str | None) -> float:
     return max(0.0, (from_iso(stop) - from_iso(start)).total_seconds())
 
 
-def build_summary(conn: sqlite3.Connection, clock: Clock = utc_now) -> dict[str, Any]:
+def _icons_cache_for_conn(conn: sqlite3.Connection) -> Path | None:
+    try:
+        row = conn.execute("PRAGMA database_list").fetchone()
+        if row and row[2]:
+            return Path(str(row[2])).parent / "cache" / "icons"
+    except sqlite3.Error:
+        pass
+    return None
+
+
+def build_summary(
+    conn: sqlite3.Connection,
+    clock: Clock = utc_now,
+    *,
+    cache_dir: Path | None = None,
+) -> dict[str, Any]:
     now = clock()
     stale_cutoff = to_iso(now - timedelta(seconds=STALE_AFTER_SECONDS))
+    icons_dir = cache_dir if cache_dir is not None else _icons_cache_for_conn(conn)
 
     # Separate real games from non-game apps/utilities ('app') so apps like Wallpaper Engine,
     # Desktop Mate, or launchers never inflate game counts, playtime, or XP.
@@ -454,7 +470,7 @@ def build_summary(conn: sqlite3.Connection, clock: Clock = utc_now) -> dict[str,
     game_count = 0
     app_count = 0
     for g in conn.execute(
-        "SELECT id, name, icon_path, status, category, devices FROM games ORDER BY name COLLATE NOCASE"
+        "SELECT id, name, icon_path, hero_path, status, category, devices FROM games ORDER BY name COLLATE NOCASE"
     ):
         gid = int(g["id"])
         cat = str(g["category"] or "game")
@@ -464,6 +480,12 @@ def build_summary(conn: sqlite3.Connection, clock: Clock = utc_now) -> dict[str,
         else:
             game_count += 1
         icon_route = _local_icon_route(g["icon_path"])
+        hero_route = _local_icon_route(g["hero_path"])
+        icon_aspect = (
+            cached_icon_aspect(icons_dir, g["icon_path"])
+            if (icons_dir is not None and g["icon_path"])
+            else "square"
+        )
         rows = sessions_by_game.get(gid, [])
         if rows:
             inferred_devices_sets.setdefault(gid, set()).add("pc")
@@ -494,6 +516,8 @@ def build_summary(conn: sqlite3.Connection, clock: Clock = utc_now) -> dict[str,
             "id": gid,
             "name": g["name"],
             "icon": icon_route,
+            "icon_aspect": icon_aspect,
+            "hero_icon": hero_route,
             "status": g["status"],
             "category": cat,
             "playtime_seconds": round(playtime, 3),
@@ -518,6 +542,7 @@ def build_summary(conn: sqlite3.Connection, clock: Clock = utc_now) -> dict[str,
                     "game_id": gid,
                     "name": g["name"],
                     "icon": icon_route,
+                    "icon_aspect": icon_aspect,
                     "started_at": open_row["started_at"],
                     "last_seen_at": open_row["last_seen_at"],
                 }
@@ -527,6 +552,7 @@ def build_summary(conn: sqlite3.Connection, clock: Clock = utc_now) -> dict[str,
             "id": g["id"],
             "name": g["name"],
             "icon": g["icon"],
+            "icon_aspect": g["icon_aspect"],
             "unlock_count": g["unlock_count"],
             "achievement_total": g["achievement_total"],
             "remaining": g["achievement_total"] - g["unlock_count"],
@@ -1364,7 +1390,14 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.OK, {"csrf_token": self.server.csrf_token})
             return
         if route == "/api/summary":
-            self._api_read(lambda conn, q: build_summary(conn, self.server.clock), parts.query)
+            self._api_read(
+                lambda conn, q: build_summary(
+                    conn,
+                    self.server.clock,
+                    cache_dir=self.server.db_path.parent / "cache" / "icons",
+                ),
+                parts.query,
+            )
             return
         if route == "/api/sessions":
             self._api_read(

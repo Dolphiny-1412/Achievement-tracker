@@ -539,17 +539,40 @@ function liveExtraSeconds() {
   return Math.max(0, Math.min(MAX_LOCAL_TICK_SECONDS, elapsed));
 }
 
-function makeGameIconNode(iconUrl, gameName, hero) {
+function classifyNaturalAspect(w, h) {
+  if (!w || !h) return "square";
+  const r = w / h;
+  if (r >= 1.25) return "wide";
+  if (r <= 0.8) return "tall";
+  return "square";
+}
+
+function makeGameIconNode(iconUrl, gameName, hero, aspect, wrapSlot = false) {
+  const cleanAspect = aspect === "wide" || aspect === "tall" || aspect === "square" ? aspect : "square";
+  let node;
   if (iconUrl) {
     const img = document.createElement("img");
     img.src = iconUrl;
     img.alt = "";
-    img.loading = "lazy";
-    img.className = hero ? "hero-game-icon" : "game-icon";
-    return img;
+    img.loading = hero ? "eager" : "lazy";
+    img.decoding = "async";
+    const base = hero ? "hero-game-icon" : "game-icon";
+    img.className = `${base} aspect-${cleanAspect}`;
+    img.addEventListener("load", () => {
+      const detected = classifyNaturalAspect(img.naturalWidth, img.naturalHeight);
+      img.className = `${base} aspect-${detected}`;
+    });
+    node = img;
+  } else {
+    const initial = (gameName || "?").trim().charAt(0).toUpperCase() || "?";
+    node = el("span", initial, hero ? "hero-game-icon-fallback" : "game-icon-fallback");
   }
-  const initial = (gameName || "?").trim().charAt(0).toUpperCase() || "?";
-  return el("span", initial, hero ? "hero-game-icon-fallback" : "game-icon-fallback");
+  if (!hero && wrapSlot) {
+    const slot = el("span", null, "game-icon-slot");
+    slot.appendChild(node);
+    return slot;
+  }
+  return node;
 }
 
 function makeAchIconNode(iconUrl, source, isUnlocked, small) {
@@ -689,7 +712,7 @@ function renderSidebarLibrary() {
         const isSelected = selectedId === String(g.id);
         const btn = el("button", null, `lib-item ${isSelected ? "selected" : ""}`);
         btn.type = "button";
-        btn.appendChild(makeGameIconNode(g.icon, g.name, false));
+        btn.appendChild(makeGameIconNode(g.icon, g.name, false, g.icon_aspect, true));
 
         const body = el("div", null, "lib-item-body");
         body.appendChild(el("div", g.name, "lib-item-name"));
@@ -789,7 +812,7 @@ function renderOverview() {
         const baseSec = (new Date(p.last_seen_at) - new Date(p.started_at)) / 1000;
         const item = el("button", null, "playing-hero-item");
         item.type = "button";
-        item.appendChild(makeGameIconNode(p.icon, p.name, false));
+        item.appendChild(makeGameIconNode(p.icon, p.name, false, p.icon_aspect, false));
         const info = el("div", null, "ach-body");
         info.appendChild(el("div", p.name, "playing-hero-name"));
         info.appendChild(el("div", fmtDuration(baseSec + extra), "playing-hero-timer"));
@@ -808,7 +831,7 @@ function renderOverview() {
       ...summary.playing_now.map((p) => {
         const baseSec = (new Date(p.last_seen_at) - new Date(p.started_at)) / 1000;
         const li = el("li", null, "playing playing-row");
-        li.appendChild(makeGameIconNode(p.icon, p.name, false));
+        li.appendChild(makeGameIconNode(p.icon, p.name, false, p.icon_aspect, false));
         li.appendChild(el("span", `${p.name} — ${fmtDuration(baseSec + extra)}`));
         return li;
       })
@@ -872,7 +895,7 @@ function renderOverview() {
         const card = el("button", null, "mastery-card");
         card.type = "button";
         const head = el("div", null, "mastery-head");
-        head.appendChild(makeGameIconNode(m.icon, m.name, false));
+        head.appendChild(makeGameIconNode(m.icon, m.name, false, m.icon_aspect, false));
         const info = el("div", null, "ach-body");
         info.appendChild(el("div", m.name, "recent-title"));
         info.appendChild(
@@ -958,9 +981,22 @@ function renderGameHero() {
   hero.classList.remove("hidden");
 
   const extra = game.playing_now ? liveExtraSeconds() : 0;
+  const backdrop = document.getElementById("game-hero-backdrop");
+  if (backdrop) {
+    if (game.hero_icon) {
+      backdrop.src = game.hero_icon;
+      backdrop.className = "game-hero-backdrop";
+    } else if (game.icon) {
+      backdrop.src = game.icon;
+      backdrop.className = "game-hero-backdrop backdrop-soft";
+    } else {
+      backdrop.removeAttribute("src");
+      backdrop.className = "game-hero-backdrop hidden";
+    }
+  }
   document
     .getElementById("game-hero-icon-wrap")
-    .replaceChildren(makeGameIconNode(game.icon, game.name, true));
+    .replaceChildren(makeGameIconNode(game.icon, game.name, true, game.icon_aspect, false));
   document.getElementById("game-hero-title").textContent = game.name;
 
   const platWrap = document.getElementById("game-hero-platforms");

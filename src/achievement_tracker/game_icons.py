@@ -45,6 +45,103 @@ _LOAD_LIBRARY_AS_DATAFILE = 0x00000002
 _RT_ICON = 3
 _RT_GROUP_ICON = 14
 _STEAM_STORE_HEADER = "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps"
+_MIN_LOCAL_GAME_ART_PX = 128
+
+_ASPECT_CACHE: dict[tuple[str, int, int], str] = {}
+_ASPECT_LOCK = threading.Lock()
+
+
+def read_image_dimensions(data: bytes) -> tuple[int, int]:
+    """Return ``(width, height)`` for PNG, JPEG, GIF, or WebP bytes (``(0, 0)`` if unknown)."""
+    if not data or len(data) < 12:
+        return (0, 0)
+    # PNG: width/height at IHDR bytes 16..24
+    if data[:8] == b"\x89PNG\r\n\x1a\n" and len(data) >= 24:
+        w, h = struct.unpack(">II", data[16:24])
+        return (w, h) if w > 0 and h > 0 else (0, 0)
+    # GIF: little-endian width/height at bytes 6..10
+    if data[:6] in (b"GIF87a", b"GIF89a") and len(data) >= 10:
+        w, h = struct.unpack("<HH", data[6:10])
+        return (w, h) if w > 0 and h > 0 else (0, 0)
+    # WebP: RIFF....WEBP (VP8 / VP8L / VP8X)
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP" and len(data) >= 30:
+        chunk = data[12:16]
+        if chunk == b"VP8X" and len(data) >= 30:
+            w = 1 + int.from_bytes(data[24:27], "little")
+            h = 1 + int.from_bytes(data[27:30], "little")
+            return (w, h)
+        if chunk == b"VP8 " and len(data) >= 30:
+            w, h = struct.unpack("<HH", data[26:30])
+            return (w & 0x3FFF, h & 0x3FFF)
+        if chunk == b"VP8L" and len(data) >= 25:
+            bits = struct.unpack("<I", data[21:25])[0]
+            return ((bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1)
+    # JPEG: scan SOF0/SOF1/SOF2 markers
+    if data[:2] == b"\xff\xd8":
+        i = 2
+        n = len(data)
+        while i < n - 9:
+            if data[i] != 0xFF:
+                i += 1
+                continue
+            while i < n and data[i] == 0xFF:
+                i += 1
+            if i >= n:
+                break
+            marker = data[i]
+            i += 1
+            if marker in (0xD8, 0xD9, 0x01) or 0xD0 <= marker <= 0xD7:
+                continue
+            if i + 2 > n:
+                break
+            seg_len = struct.unpack(">H", data[i : i + 2])[0]
+            if seg_len < 2:
+                break
+            if marker in (0xC0, 0xC1, 0xC2) and i + 7 <= n:
+                h, w = struct.unpack(">HH", data[i + 3 : i + 7])
+                return (w, h) if w > 0 and h > 0 else (0, 0)
+            i += seg_len
+    return (0, 0)
+
+
+def classify_aspect(width: int, height: int) -> str:
+    """Classify raster dimensions into ``'wide'``, ``'tall'``, or ``'square'``."""
+    if width <= 0 or height <= 0:
+        return "square"
+    ratio = width / height
+    if ratio >= 1.25:
+        return "wide"
+    if ratio <= 0.8:
+        return "tall"
+    return "square"
+
+
+def cached_icon_aspect(cache_dir: Path, relpath: str | None) -> str:
+    """Return ``'wide'``, ``'square'``, or ``'tall'`` for a locally cached icon (memoized)."""
+    if not relpath or not is_safe_cached_relpath(relpath):
+        return "square"
+    target = cache_dir / relpath
+    try:
+        st = target.stat()
+    except OSError:
+        return "square"
+    key = (relpath, st.st_size, st.st_mtime_ns)
+    with _ASPECT_LOCK:
+        hit = _ASPECT_CACHE.get(key)
+    if hit is not None:
+        return hit
+    try:
+        with target.open("rb") as fh:
+            head = fh.read(65536)
+        w, h = read_image_dimensions(head)
+        aspect = classify_aspect(w, h)
+    except OSError:
+        aspect = "square"
+    with _ASPECT_LOCK:
+        if len(_ASPECT_CACHE) > 2048:
+            _ASPECT_CACHE.clear()
+        _ASPECT_CACHE[key] = aspect
+    return aspect
 
 
 @dataclass(frozen=True)
@@ -255,8 +352,20 @@ def _save_icon_bytes(data: bytes, *, key: str, cache_dir: Path, subdir: str = "g
     return f"{subdir}/{target.name}"
 
 
+def _is_too_small_art(path: Path) -> bool:
+    """Return True if a readable image is a tiny shortcut icon (<128px on both sides)."""
+    try:
+        with path.open("rb") as fh:
+            w, h = read_image_dimensions(fh.read(65536))
+    except OSError:
+        return True
+    if w == 0 or h == 0:
+        return False  # Unparseable/test stub — let caller decide
+    return max(w, h) < _MIN_LOCAL_GAME_ART_PX
+
+
 def find_local_steam_game_art(app_id: str, steam_root: Path | None = None) -> Path | None:
-    """Locate an offline cached Steam icon/header under ``<Steam>/appcache/librarycache``."""
+    """Locate high-res offline cached Steam art under ``<Steam>/appcache/librarycache``."""
     root = steam_root or find_steam_root()
     if root is None:
         return None
@@ -265,22 +374,49 @@ def find_local_steam_game_art(app_id: str, steam_root: Path | None = None) -> Pa
         return None
     app_dir = lc / str(app_id)
     if app_dir.is_dir():
-        # Prefer square/capsule/header images in deterministic order
-        for preferred in ("header.jpg", "library_600x900.jpg", "library_capsule.jpg"):
+        # Prefer crisp HD landscape capsules/headers and 2x covers; never grab 32x32 shortcut icons
+        for preferred in (
+            "capsule_616x353.jpg",
+            "header.jpg",
+            "library_600x900_2x.jpg",
+            "library_600x900.jpg",
+            "library_capsule.jpg",
+        ):
             p = app_dir / preferred
-            if p.is_file():
+            if p.is_file() and not _is_too_small_art(p):
                 return p
-        # Top-level hashed .jpg is typically Steam's square app icon
         for p in sorted(app_dir.glob("*.jpg")):
-            if "hero" not in p.name.lower() and "blur" not in p.name.lower():
+            low = p.name.lower()
+            if "hero" not in low and "blur" not in low and not _is_too_small_art(p):
                 return p
         for p in sorted(app_dir.glob("*.png")):
-            if "logo" not in p.name.lower():
+            if "logo" not in p.name.lower() and not _is_too_small_art(p):
                 return p
-    for flat in (f"{app_id}_icon.jpg", f"{app_id}_header.jpg", f"{app_id}_library_600x900.jpg"):
+    for flat in (
+        f"{app_id}_header.jpg",
+        f"{app_id}_library_600x900.jpg",
+        f"{app_id}_icon.jpg",
+    ):
         p = lc / flat
-        if p.is_file():
+        if p.is_file() and not _is_too_small_art(p):
             return p
+    return None
+
+
+def find_local_steam_hero_art(app_id: str, steam_root: Path | None = None) -> Path | None:
+    """Locate official wide Steam ``library_hero.jpg`` (1920x620) in offline ``librarycache``."""
+    root = steam_root or find_steam_root()
+    if root is None:
+        return None
+    lc = root / "appcache" / "librarycache"
+    if not lc.is_dir():
+        return None
+    for candidate in (
+        lc / str(app_id) / "library_hero.jpg",
+        lc / f"{app_id}_library_hero.jpg",
+    ):
+        if candidate.is_file() and not _is_too_small_art(candidate):
+            return candidate
     return None
 
 
@@ -337,8 +473,8 @@ def sync_game_icons(
     exe_extractor=extract_exe_icon_png,
     max_workers: int = 8,
 ) -> GameIconSummary:
-    """Populate ``games.icon_path`` using official art first (PSN -> Steam -> .exe fallback)."""
-    sql = "SELECT id, name, icon_url, icon_path FROM games"
+    """Populate ``games.icon_path`` (and ``games.hero_path`` for Steam) using highest-res official art."""
+    sql = "SELECT id, name, icon_url, icon_path, hero_path FROM games"
     params: tuple = ()
     if game_id is not None:
         sql += " WHERE id = ?"
@@ -358,86 +494,156 @@ def sync_game_icons(
     already_set = 0
     failed = 0
     updates: list[tuple[str | None, int]] = []
+    hero_updates: list[tuple[str | None, int]] = []
 
-    work_items: list[tuple[int, str | None, str | None, str | None, Path | None]] = []
+    work_items: list[tuple[int, str | None, str | None, str | None, Path | None, bool, bool]] = []
     for g in games:
         gid = int(g["id"])
         existing_rel = str(g["icon_path"]) if g["icon_path"] else None
-        # Real game icons live under "games/". Any non-"games/" path (e.g. legacy "psn/" or
-        # "steam/" achievement/trophy fallback icons) must be replaced with real game art or cleared.
-        if (
+        existing_hero = str(g["hero_path"]) if g["hero_path"] else None
+        aid = steam_links.get(gid)
+
+        icon_ok = (
             not force
-            and existing_rel
+            and existing_rel is not None
             and existing_rel.startswith("games/")
             and is_safe_cached_relpath(existing_rel)
-        ):
-            if (cache_dir / existing_rel).is_file():
-                already_set += 1
-                continue
+            and (cache_dir / existing_rel).is_file()
+        )
+        hero_ok = (
+            aid is None
+            or (
+                not force
+                and existing_hero is not None
+                and existing_hero.startswith("games/")
+                and is_safe_cached_relpath(existing_hero)
+                and (cache_dir / existing_hero).is_file()
+            )
+        )
+        if icon_ok and hero_ok:
+            already_set += 1
+            continue
         icon_url = str(g["icon_url"]) if g["icon_url"] else None
-        aid = steam_links.get(gid)
-        # Pre-resolve exe path on the main thread (SQLite connection stays single-threaded)
-        exe_path = _locate_game_exe(conn, gid)
-        work_items.append((gid, icon_url, existing_rel, aid, exe_path))
+        exe_path = None if icon_ok else _locate_game_exe(conn, gid)
+        work_items.append((gid, icon_url, existing_rel, aid, exe_path, icon_ok, hero_ok))
 
     shared_http = fetcher or UrllibFetcher(
         ALLOWED_ICON_HOSTS, allowed_suffixes=ALLOWED_ICON_HOST_SUFFIXES
     )
 
-    def _resolve_one(
-        item: tuple[int, str | None, str | None, str | None, Path | None],
-    ) -> tuple[int, str | None, str | None, str]:
-        gid, icon_url, existing_rel, aid, exe_path = item
-        chosen: str | None = None
-        kind = "failed"
-
-        # 1. Official PSN / explicit game cover icon_url
-        if icon_url and download_remote:
+    def _download_steam_hd_cover(aid: str) -> str | None:
+        if not download_remote:
+            return None
+        for suffix in ("capsule_616x353.jpg", "header.jpg", "library_600x900_2x.jpg", "library_600x900.jpg"):
             try:
-                rel, _ = download_icon(icon_url, platform="games", cache_dir=cache_dir, fetcher=shared_http)
-                chosen = rel
-                kind = "downloaded"
+                rel, _ = download_icon(
+                    f"{_STEAM_STORE_HEADER}/{aid}/{suffix}",
+                    platform="games",
+                    cache_dir=cache_dir,
+                    fetcher=shared_http,
+                )
+                return rel
+            except AdapterError:
+                continue
+        return None
+
+    def _resolve_hero(aid: str | None) -> str | None:
+        if aid is None:
+            return None
+        local_hero = find_local_steam_hero_art(aid, steam_root=steam_root)
+        if local_hero is not None:
+            try:
+                rel = _save_icon_bytes(
+                    local_hero.read_bytes(), key=f"steam_hero:{aid}", cache_dir=cache_dir
+                )
+                if rel:
+                    return rel
+            except OSError:
+                pass
+        if download_remote:
+            try:
+                rel, _ = download_icon(
+                    f"{_STEAM_STORE_HEADER}/{aid}/library_hero.jpg",
+                    platform="games",
+                    cache_dir=cache_dir,
+                    fetcher=shared_http,
+                )
+                return rel
             except AdapterError:
                 pass
+        return None
 
-        # 2. Official Steam game art (local librarycache first, then official Steam CDN)
-        if chosen is None and aid is not None:
-            local_art = find_local_steam_game_art(aid, steam_root=steam_root)
-            if local_art is not None:
+    def _resolve_one(
+        item: tuple[int, str | None, str | None, str | None, Path | None, bool, bool],
+    ) -> tuple[int, str | None, str | None, str, str | None, bool]:
+        gid, icon_url, existing_rel, aid, exe_path, icon_ok, hero_ok = item
+        chosen: str | None = existing_rel if icon_ok else None
+        kind = "already_set" if icon_ok else "failed"
+
+        if not icon_ok:
+            psn_fallback: str | None = None
+            # 1. Official PSN / explicit game cover icon_url
+            if icon_url and download_remote:
                 try:
-                    rel = _save_icon_bytes(
-                        local_art.read_bytes(), key=f"steam_local:{aid}:{local_art.name}", cache_dir=cache_dir
-                    )
-                    if rel:
-                        chosen = rel
-                        kind = "steam_cache"
-                except OSError:
-                    pass
-            if chosen is None and download_remote:
-                for suffix in ("header.jpg", "library_600x900.jpg"):
+                    rel, _ = download_icon(icon_url, platform="games", cache_dir=cache_dir, fetcher=shared_http)
+                    # Check pixel dimensions: crisp PS5 (512x512) wins immediately;
+                    # smaller PS4 (320x176) yields to HD Steam 616x353 when also linked on Steam.
+                    pw, ph = (0, 0)
                     try:
-                        rel, _ = download_icon(
-                            f"{_STEAM_STORE_HEADER}/{aid}/{suffix}",
-                            platform="games",
-                            cache_dir=cache_dir,
-                            fetcher=shared_http,
-                        )
+                        with (cache_dir / rel).open("rb") as fh:
+                            pw, ph = read_image_dimensions(fh.read(65536))
+                    except OSError:
+                        pass
+                    if aid is not None and pw > 0 and max(pw, ph) < 400:
+                        psn_fallback = rel
+                    else:
                         chosen = rel
                         kind = "downloaded"
-                        break
-                    except AdapterError:
-                        continue
+                except AdapterError:
+                    pass
 
-        # 3. Fallback for manually added / non-PSN / non-Steam games: local Windows .exe icon
-        if chosen is None and exe_path is not None:
-            png = exe_extractor(exe_path)
-            if png:
-                rel = _save_icon_bytes(png, key=f"exe:{gid}:{exe_path}", cache_dir=cache_dir)
-                if rel:
-                    chosen = rel
-                    kind = "exe"
+            # 2. Official Steam HD game art (remote 616x353 HD capsule preferred when online,
+            #    local librarycache >= 128px offline)
+            if chosen is None and aid is not None:
+                if download_remote:
+                    hd_rel = _download_steam_hd_cover(aid)
+                    if hd_rel is not None:
+                        chosen = hd_rel
+                        kind = "downloaded"
+                if chosen is None:
+                    local_art = find_local_steam_game_art(aid, steam_root=steam_root)
+                    if local_art is not None:
+                        try:
+                            rel = _save_icon_bytes(
+                                local_art.read_bytes(),
+                                key=f"steam_local:{aid}:{local_art.name}",
+                                cache_dir=cache_dir,
+                            )
+                            if rel:
+                                chosen = rel
+                                kind = "steam_cache"
+                        except OSError:
+                            pass
 
-        return gid, chosen, existing_rel, kind
+            # 2b. Keep PS4 320x176 official PSN art if Steam HD wasn't available
+            if chosen is None and psn_fallback is not None:
+                chosen = psn_fallback
+                kind = "downloaded"
+
+            # 3. Fallback for manually added / non-PSN / non-Steam games: local Windows .exe icon
+            if chosen is None and exe_path is not None:
+                png = exe_extractor(exe_path)
+                if png:
+                    rel = _save_icon_bytes(png, key=f"exe:{gid}:{exe_path}", cache_dir=cache_dir)
+                    if rel:
+                        chosen = rel
+                        kind = "exe"
+
+        hero_rel: str | None = None
+        if not hero_ok:
+            hero_rel = _resolve_hero(aid)
+
+        return gid, chosen, existing_rel, kind, hero_rel, hero_ok
 
     use_pool = fetcher is None and len(work_items) > 1 and max_workers > 1
     if use_pool:
@@ -446,8 +652,10 @@ def sync_game_icons(
     else:
         results = [_resolve_one(it) for it in work_items]
 
-    for gid, chosen, existing_rel, kind in results:
-        if chosen is not None:
+    for gid, chosen, existing_rel, kind, hero_rel, hero_ok in results:
+        if kind == "already_set":
+            already_set += 1
+        elif chosen is not None:
             updates.append((chosen, gid))
             if kind == "downloaded":
                 downloaded += 1
@@ -459,10 +667,15 @@ def sync_game_icons(
             if existing_rel is not None:
                 updates.append((None, gid))
             failed += 1
+        if not hero_ok and hero_rel is not None:
+            hero_updates.append((hero_rel, gid))
 
-    if updates:
+    if updates or hero_updates:
         with transaction(conn):
-            conn.executemany("UPDATE games SET icon_path = ? WHERE id = ?", updates)
+            if updates:
+                conn.executemany("UPDATE games SET icon_path = ? WHERE id = ?", updates)
+            if hero_updates:
+                conn.executemany("UPDATE games SET hero_path = ? WHERE id = ?", hero_updates)
 
     return GameIconSummary(
         extracted_exe=extracted_exe,

@@ -150,3 +150,59 @@ def test_save_custom_game_icon_validates_and_saves(conn, tmp_path: Path) -> None
         save_custom_game_icon(conn, gid, b"<svg><script>alert(1)</script></svg>", cache_dir=cache)
     with pytest.raises(ValueError, match="empty"):
         save_custom_game_icon(conn, gid, b"", cache_dir=cache)
+
+
+def test_hd_game_art_skips_32x32_and_caches_hero_banner_with_aspect(conn, tmp_path: Path, clock) -> None:
+    import struct
+
+    from achievement_tracker.game_icons import (
+        cached_icon_aspect,
+        classify_aspect,
+        find_local_steam_game_art,
+        read_image_dimensions,
+    )
+
+    def make_png_with_dims(w: int, h: int) -> bytes:
+        return b"\x89PNG\r\n\x1a\n" + struct.pack(">I", 13) + b"IHDR" + struct.pack(">II", w, h) + b"\x00" * 16
+
+    tiny_32 = make_png_with_dims(32, 32)
+    hd_wide = make_png_with_dims(616, 353)
+    hero_wide = make_png_with_dims(1920, 620)
+    ps5_sq = make_png_with_dims(512, 512)
+
+    assert read_image_dimensions(hd_wide) == (616, 353)
+    assert classify_aspect(616, 353) == "wide"
+    assert classify_aspect(512, 512) == "square"
+    assert classify_aspect(600, 900) == "tall"
+
+    steam_root = tmp_path / "Steam"
+    app_dir = steam_root / "appcache" / "librarycache" / "2358720"
+    app_dir.mkdir(parents=True)
+    # Only a tiny 32x32 shortcut icon exists locally -> must be skipped!
+    (app_dir / "deadbeef.png").write_bytes(tiny_32)
+    assert find_local_steam_game_art("2358720", steam_root=steam_root) is None
+
+    gid_steam = add_game(conn, "Black Myth: Wukong", clock=clock)
+    set_external_id(conn, gid_steam, "steam", "2358720", clock=clock)
+    gid_ps5 = add_game(conn, "Astro Bot", clock=clock)
+    conn.execute("UPDATE games SET icon_url = ? WHERE id = ?", ("https://image.api.playstation.com/astro512.png", gid_ps5))
+    conn.commit()
+
+    cache = tmp_path / "icons"
+    fetcher = FakeFetcher(
+        {
+            "2358720/capsule_616x353.jpg": HttpResponse(200, hd_wide),
+            "2358720/library_hero.jpg": HttpResponse(200, hero_wide),
+            "astro512.png": HttpResponse(200, ps5_sq),
+        }
+    )
+    res = sync_game_icons(conn, cache_dir=cache, fetcher=fetcher, steam_root=steam_root)
+    assert res.downloaded == 2
+
+    summary = build_summary(conn, clock=clock, cache_dir=cache)
+    by_id = {g["id"]: g for g in summary["games"]}
+    assert by_id[gid_steam]["icon_aspect"] == "wide"
+    assert by_id[gid_steam]["hero_icon"].startswith("/api/icons/games/")
+    assert by_id[gid_ps5]["icon_aspect"] == "square"
+    assert by_id[gid_ps5]["hero_icon"] is None
+    assert cached_icon_aspect(cache, conn.execute("SELECT icon_path FROM games WHERE id = ?", (gid_steam,)).fetchone()[0]) == "wide"

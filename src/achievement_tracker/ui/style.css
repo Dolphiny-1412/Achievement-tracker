@@ -584,13 +584,15 @@ p { margin: 4px 0; }
 /* --- Game Detail Hero Banner --- */
 
 .game-hero {
+  position: relative;
+  overflow: hidden;
   background:
     radial-gradient(500px 220px at 0% 0%, rgba(79, 163, 255, 0.18), transparent 70%),
     radial-gradient(460px 220px at 100% 100%, rgba(124, 138, 255, 0.14), transparent 70%),
     var(--panel);
   border: 1px solid var(--line-bright);
   border-radius: 16px;
-  padding: 20px 22px;
+  padding: 22px 24px;
   display: flex;
   justify-content: space-between;
   align-items: flex-start;
@@ -599,34 +601,77 @@ p { margin: 4px 0; }
   margin-bottom: 16px;
   box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
 }
+.game-hero-backdrop {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: center 25%;
+  opacity: 0.36;
+  pointer-events: none;
+  z-index: 0;
+}
+.game-hero-backdrop.backdrop-soft {
+  filter: blur(20px) saturate(1.25);
+  transform: scale(1.12);
+  opacity: 0.24;
+}
+.game-hero-scrim {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    90deg,
+    color-mix(in srgb, var(--panel) 84%, transparent) 0%,
+    color-mix(in srgb, var(--panel) 62%, transparent) 55%,
+    color-mix(in srgb, var(--panel) 88%, transparent) 100%
+  );
+  pointer-events: none;
+  z-index: 0;
+}
 .game-hero-main {
+  position: relative;
+  z-index: 1;
   display: flex;
   align-items: flex-start;
-  gap: 18px;
+  gap: 20px;
   flex: 1;
   min-width: 280px;
 }
 .hero-icon-wrap { flex-shrink: 0; }
 .hero-game-icon {
-  width: 80px;
-  height: 80px;
-  border-radius: 14px;
+  display: block;
+  width: 136px;
+  height: 136px;
+  border-radius: 12px;
   border: 1px solid var(--line-bright);
   object-fit: cover;
   background: var(--panel-alt);
-  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.45);
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.48);
+}
+.hero-game-icon.aspect-wide {
+  width: 240px;
+  height: 136px;
+}
+.hero-game-icon.aspect-square {
+  width: 136px;
+  height: 136px;
+}
+.hero-game-icon.aspect-tall {
+  width: 104px;
+  height: 156px;
 }
 .hero-game-icon-fallback {
-  width: 80px;
-  height: 80px;
-  border-radius: 14px;
+  width: 136px;
+  height: 136px;
+  border-radius: 12px;
   border: 1px solid var(--line-bright);
   background: linear-gradient(135deg, var(--panel-alt), #24334d);
   color: var(--accent);
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  font-size: 2rem;
+  font-size: 2.4rem;
   font-weight: 800;
 }
 .game-hero-info {
@@ -669,6 +714,8 @@ p { margin: 4px 0; }
   font-variant-numeric: tabular-nums;
 }
 .game-hero-actions {
+  position: relative;
+  z-index: 1;
   display: flex;
   gap: 8px;
   flex-wrap: wrap;
@@ -748,26 +795,47 @@ tr:last-child td { border-bottom: none; }
 
 /* --- Achievements & Icons --- */
 
+.game-icon-slot {
+  width: 58px;
+  height: 34px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
 .game-icon {
-  width: 30px;
-  height: 30px;
-  border-radius: 7px;
+  display: block;
+  width: 34px;
+  height: 34px;
+  border-radius: 6px;
   border: 1px solid var(--line);
   object-fit: cover;
   flex-shrink: 0;
   background: var(--panel-alt);
 }
+.game-icon.aspect-wide {
+  width: 58px;
+  height: 33px;
+}
+.game-icon.aspect-square {
+  width: 34px;
+  height: 34px;
+}
+.game-icon.aspect-tall {
+  width: 24px;
+  height: 35px;
+}
 .game-icon-fallback {
-  width: 30px;
-  height: 30px;
-  border-radius: 7px;
+  width: 34px;
+  height: 34px;
+  border-radius: 6px;
   border: 1px solid var(--line);
   background: var(--panel-alt);
   color: var(--muted);
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  font-size: 0.78rem;
+  font-size: 0.82rem;
   font-weight: 700;
   flex-shrink: 0;
 }
