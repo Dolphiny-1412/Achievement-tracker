@@ -23,6 +23,7 @@ KNOWN_SECRETS: dict[str, str] = {
     "steam_api_key": "STEAM_API_KEY",
     "ra_api_key": "RA_API_KEY",
     "psn_npsso": "PSN_NPSSO",
+    "valorant_api_key": "VALORANT_API_KEY",
 }
 
 

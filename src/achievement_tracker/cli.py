@@ -37,6 +37,7 @@ from .adapters.steam import (
     sync_steam_descriptions_and_hidden,
     sync_steam_rarity_for_database,
 )
+from .adapters.valorant import load_valorant_state, sync_valorant_matches
 from .backup import BackupError, backup_database, restore_database, write_export_json
 from .credentials import KNOWN_SECRETS, CredentialError, default_credential_store, resolve_secret
 from .db import SchemaTooNewError, open_database, schema_version, transaction
@@ -312,6 +313,12 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("import-gog-local", help="offline keyless GOG Galaxy achievement import (read-only local SQLite cache)")
     p.add_argument("--gog-db", type=Path, default=None, help="optional path to galaxy-2.0.db (auto-detected if omitted)")
     p.add_argument("--filter", default="", help="only sync GOG games whose title contains this text")
+
+    p = sub.add_parser("import-valorant", help="Vanguard-safe read-only VALORANT PC match stats sync via HenrikDev API")
+    p.add_argument("--name", default=None, help="Riot ID game name (saved locally after first run)")
+    p.add_argument("--tag", default=None, help="Riot ID tagline without # (saved locally after first run)")
+    p.add_argument("--region", default=None, choices=["na", "eu", "ap", "kr", "latam", "br"], help="VALORANT region shard (default: eu)")
+    p.add_argument("--size", type=int, default=10, help="recent matches to inspect (1..20, default: 10)")
 
     p = sub.add_parser("watch-file", help="manage user-configured read-only local JSON/INI achievement file watchers")
     wsub = p.add_subparsers(dest="watch_action", required=True)
@@ -811,7 +818,9 @@ def run_monitor(
                         flush=True,
                     )
             if sync_steam_on_exit and not poll_result.error and poll_result.ended:
-                _sync_ended_steam_games(conn, [gid for gid, _sid in poll_result.ended])
+                ended_gids = [gid for gid, _sid in poll_result.ended]
+                _sync_ended_steam_games(conn, ended_gids)
+                _sync_ended_valorant_if_configured(conn, db_path.parent, ended_gids)
             if active_notifier is not None and not poll_result.error:
                 _, notify_cursor = dispatch_unlock_notifications(
                     conn,
@@ -2192,6 +2201,67 @@ def _cmd_sync_metadata(args, db_path: Path, _factory) -> int:
     return 0
 
 
+def _sync_ended_valorant_if_configured(
+    conn: sqlite3.Connection, data_dir: Path, ended_game_ids: Sequence[int]
+) -> int:
+    """Best-effort post-session VALORANT match sync (only if enabled, key set, and Riot ID saved)."""
+    if not ended_game_ids:
+        return 0
+    if "valorant" not in load_enabled_plugins(data_dir):
+        return 0
+    api_key = resolve_secret("valorant_api_key")
+    if not api_key:
+        return 0
+    vstate = load_valorant_state(data_dir)
+    if not vstate.get("name") or not vstate.get("tag"):
+        return 0
+    names = {g.id: g.name for g in list_games(conn)}
+    if not any("valorant" in names.get(gid, "").casefold() for gid in ended_game_ids):
+        return 0
+    try:
+        res = sync_valorant_matches(conn, api_key=api_key, data_dir=data_dir)
+        if res.newly_unlocked > 0:
+            print(
+                f"synced VALORANT matches ({res.riot_id}): "
+                f"{res.new_matches_processed} new match(es), {res.newly_unlocked} trophy unlocked",
+                flush=True,
+            )
+        return res.newly_unlocked
+    except (AdapterError, PluginDisabledError):
+        return 0
+
+
+def _cmd_import_valorant(args, db_path: Path, _factory) -> int:
+    api_key = resolve_secret("valorant_api_key") or ""
+    conn = open_database(db_path)
+    try:
+        res = sync_valorant_matches(
+            conn,
+            api_key=api_key,
+            data_dir=db_path.parent,
+            name=args.name,
+            tag=args.tag,
+            region=args.region,
+            size=args.size,
+        )
+    finally:
+        conn.close()
+    st = res.stats
+    print(
+        f"VALORANT sync ({res.riot_id}, {res.region.upper()}): "
+        f"{res.new_matches_processed} new match(es) processed ({res.matches_fetched} fetched), "
+        f"{res.newly_unlocked} newly unlocked, {res.already_unlocked} already unlocked"
+    )
+    print(
+        f"  tracked totals ({st['matches']} matches): "
+        f"{st['kills']} kills | {st['wins']} wins | {st['headshots']} HS | "
+        f"{st['damage']:,} dmg | {st['ability_casts']} abilities | {st['ultimate_casts']} ults"
+    )
+    if res.unlocked_titles:
+        print("  unlocked: " + ", ".join(res.unlocked_titles))
+    return 0
+
+
 _COMMANDS = {
     "add-game": _cmd_add_game,
     "link-game": _cmd_link_game,
@@ -2225,6 +2295,7 @@ _COMMANDS = {
     "import-shadps4": _cmd_import_shadps4,
     "import-rpcs3": _cmd_import_rpcs3,
     "import-gog-local": _cmd_import_gog_local,
+    "import-valorant": _cmd_import_valorant,
     "watch-file": _cmd_watch_file,
     "hints": _cmd_hints,
     "sync-icons": _cmd_sync_icons,

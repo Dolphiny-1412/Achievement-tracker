@@ -1805,6 +1805,7 @@ function switchTab(target) {
     loadPluginsStatus().catch(() => {});
     loadWatchers().catch(() => {});
     loadPsnLookupConfig().catch(() => {});
+    loadValorantStatus().catch(() => {});
     loadStartupStatus().catch(() => {});
   }
 }
@@ -1833,6 +1834,36 @@ async function loadPsnLookupConfig() {
     }
   } catch {
     // Ignore when offline or unavailable
+  }
+}
+
+async function loadValorantStatus() {
+  const nameIn = document.getElementById("val-name");
+  const tagIn = document.getElementById("val-tag");
+  const regSel = document.getElementById("val-region");
+  const info = document.getElementById("valorant-info");
+  if (!nameIn) return;
+  try {
+    const data = await getJson("/api/valorant-status");
+    if (data.name && !nameIn.value) nameIn.value = data.name;
+    if (data.tag && !tagIn.value) tagIn.value = data.tag;
+    if (data.region && regSel) regSel.value = data.region;
+    const st = data.stats || {};
+    if (info) {
+      if ((st.matches || 0) > 0) {
+        info.textContent =
+          `Tracked ${st.matches} match(es): ${st.kills || 0} kills · ${st.headshots || 0} HS · ` +
+          `${(st.damage || 0).toLocaleString()} dmg · ${st.ability_casts || 0} abilities · ` +
+          `${st.ultimate_casts || 0} ults.`;
+      } else if (!data.enabled || !data.secret_configured) {
+        info.textContent =
+          "Enable the VALORANT plugin above and set valorant_api_key to auto-track PC match trophies.";
+      } else {
+        info.textContent = "Ready — enter your Riot Name, Tag, and Region and click Sync VALORANT Matches.";
+      }
+    }
+  } catch {
+    // Ignore when unavailable
   }
 }
 
@@ -3263,6 +3294,40 @@ function wireEvents() {
     } finally {
       btn.disabled = false;
       btn.textContent = "Auto-Match PSN Trophies (Played Games)";
+    }
+  });
+
+  document.getElementById("form-valorant-sync").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const btn = document.getElementById("btn-sync-valorant");
+    const info = document.getElementById("valorant-info");
+    const name = String(document.getElementById("val-name").value || "").trim();
+    const tag = String(document.getElementById("val-tag").value || "").trim().replace(/^#/, "");
+    const region = String(document.getElementById("val-region").value || "eu").trim().toLowerCase();
+    btn.disabled = true;
+    btn.textContent = "Syncing VALORANT...";
+    if (info) info.textContent = "Fetching recent VALORANT matches...";
+    try {
+      const res = await postAction("/api/actions/sync-valorant", {
+        name: name || null,
+        tag: tag || null,
+        region,
+        size: 10,
+      });
+      const st = res.stats || {};
+      const msg =
+        `VALORANT (${res.riot_id}): ${res.new_matches_processed} new match(es), ` +
+        `${res.newly_unlocked} trophy unlocked (${st.matches || 0} matches tracked: ` +
+        `${st.headshots || 0} HS, ${(st.damage || 0).toLocaleString()} dmg).`;
+      if (info) info.textContent = msg;
+      showToast(msg, true);
+      await refresh({ forceAchievements: true });
+    } catch (err) {
+      if (info) info.textContent = err.message;
+      showToast(err.message, false);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "Sync VALORANT Matches";
     }
   });
 

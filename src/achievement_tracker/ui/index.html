@@ -477,6 +477,26 @@
               </div>
               <p id="psn-lookup-info" class="muted small"></p>
             </form>
+            <form id="form-valorant-sync" class="stack sub-form">
+              <div class="small"><strong>VALORANT PC Match Stats (Vanguard-Safe)</strong></div>
+              <p class="muted small">Enable the <code>valorant</code> plugin above and save a free HenrikDev key via <code>achievement-tracker secret set valorant_api_key</code>.</p>
+              <div class="filters">
+                <input id="val-name" name="name" class="input" placeholder="Riot Name" aria-label="VALORANT Riot Name">
+                <input id="val-tag" name="tag" class="input" placeholder="Tag (no #)" aria-label="VALORANT Riot Tag">
+                <select id="val-region" name="region" class="input compact-select" aria-label="VALORANT Region">
+                  <option value="eu">EU</option>
+                  <option value="na">NA</option>
+                  <option value="ap">AP</option>
+                  <option value="kr">KR</option>
+                  <option value="latam">LATAM</option>
+                  <option value="br">BR</option>
+                </select>
+              </div>
+              <div class="btn-row">
+                <button type="submit" id="btn-sync-valorant" class="btn primary">Sync VALORANT Matches</button>
+              </div>
+              <p id="valorant-info" class="muted small"></p>
+            </form>
           </section>
 
           <section class="panel">

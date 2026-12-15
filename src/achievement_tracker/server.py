@@ -52,6 +52,7 @@ from .adapters.steam import (
     sync_steam_descriptions_and_hidden,
     sync_steam_rarity_for_database,
 )
+from .adapters.valorant import load_valorant_state, sync_valorant_matches
 from .backup import BackupError, backup_database
 from .credentials import KNOWN_SECRETS, resolve_secret
 from .db import open_database, transaction
@@ -180,6 +181,7 @@ ACTION_ROUTES = frozenset(
         "/api/actions/sync-rarity",
         "/api/actions/sync-metadata",
         "/api/actions/import-gog-local",
+        "/api/actions/sync-valorant",
         "/api/actions/import-shadps4",
         "/api/actions/import-rpcs3",
         "/api/actions/sync-icons",
@@ -213,6 +215,7 @@ _PLUGIN_SECRETS = {
     "steam": "steam_api_key",
     "psn": "psn_npsso",
     "retroachievements": "ra_api_key",
+    "valorant": "valorant_api_key",
 }
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
 
@@ -1473,6 +1476,24 @@ class DashboardHandler(BaseHTTPRequestHandler):
             handles = load_psn_lookup_handles(self.server.db_path.parent)
             self._send_json(HTTPStatus.OK, {"lookup_handles": handles})
             return
+        if route == "/api/valorant-status":
+            data_dir = self.server.db_path.parent
+            vstate = load_valorant_state(data_dir)
+            enabled = "valorant" in load_enabled_plugins(data_dir)
+            secret_ok = resolve_secret("valorant_api_key") is not None
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "name": vstate["name"],
+                    "tag": vstate["tag"],
+                    "region": vstate["region"],
+                    "stats": vstate["stats"],
+                    "last_synced_at": vstate["last_synced_at"],
+                    "enabled": enabled,
+                    "secret_configured": secret_ok,
+                },
+            )
+            return
         if route == "/api/startup-status":
             supported = sys.platform == "win32"
             cmd = None
@@ -2207,6 +2228,40 @@ class DashboardHandler(BaseHTTPRequestHandler):
                             "definitions_seen": gs.definitions_seen,
                             "newly_unlocked": gs.newly_unlocked,
                             "already_unlocked": gs.already_unlocked,
+                        },
+                    )
+                    return
+                if route == "/api/actions/sync-valorant":
+                    raw_name = _body_opt_str(body, "name")
+                    raw_tag = _body_opt_str(body, "tag")
+                    raw_reg = _body_opt_str(body, "region")
+                    raw_size = body.get("size", 10)
+                    if isinstance(raw_size, bool) or not isinstance(raw_size, int) or not (1 <= raw_size <= 20):
+                        raise ValueError("size must be an integer between 1 and 20")
+                    api_key = resolve_secret("valorant_api_key") or ""
+                    vs = sync_valorant_matches(
+                        conn,
+                        api_key=api_key,
+                        data_dir=self.server.db_path.parent,
+                        name=raw_name,
+                        tag=raw_tag,
+                        region=raw_reg,
+                        size=raw_size,
+                        clock=self.server.clock,
+                    )
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "game_id": vs.game_id,
+                            "riot_id": vs.riot_id,
+                            "region": vs.region,
+                            "matches_fetched": vs.matches_fetched,
+                            "new_matches_processed": vs.new_matches_processed,
+                            "newly_unlocked": vs.newly_unlocked,
+                            "already_unlocked": vs.already_unlocked,
+                            "unlocked_titles": list(vs.unlocked_titles),
+                            "stats": vs.stats,
                         },
                     )
                     return

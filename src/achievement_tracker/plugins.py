@@ -35,6 +35,7 @@ VALID_PERMISSIONS = frozenset(
         "network:steam",
         "network:retroachievements",
         "network:psn",
+        "network:valorant",
         "read_files",
     }
 )
@@ -127,6 +128,15 @@ BUILTIN_MANIFESTS: dict[str, PluginManifest] = {
         description="Read-only import of PS3/PS4/PS5 trophies, grades, and icons using a user-supplied NPSSO token.",
         source="platform_import",
         permissions=frozenset({"network:psn"}),
+        trust="builtin",
+    ),
+    "valorant": PluginManifest(
+        id="valorant",
+        name="VALORANT Match Stats (Read-Only, HenrikDev API)",
+        version="1.0.0",
+        description="100% Vanguard-safe read-only web sync of VALORANT PC match stats to track VALORANT's trophies locally.",
+        source="platform_import",
+        permissions=frozenset({"network:valorant"}),
         trust="builtin",
     ),
 }
