@@ -39,7 +39,7 @@ Last updated: 2026-12-15
 
 ## Step 0: Windows Verification Results
 
-Environment: Windows (win32), Python 3.13.5 (`C:\Users\youss\AppData\Local\Programs\Python\Python313\python.exe`), SQLite 3.49.1, `psutil` 7.2.2, `pytest` 9.2.0.
+Environment: Windows (win32), Python 3.13.5 (`%LOCALAPPDATA%\Programs\Python\Python313\python.exe`), SQLite 3.49.1, `psutil` 7.2.2, `pytest` 9.2.0.
 
 | Check | Status | Details |
 |---|---|---|
@@ -47,7 +47,7 @@ Environment: Windows (win32), Python 3.13.5 (`C:\Users\youss\AppData\Local\Progr
 | 2a. `serve --with-monitor` end-to-end with stand-in process (`cmd.exe`) | **VERIFIED** | Registered `cmd.exe`, ran `achievement-tracker serve --with-monitor --no-browser --port 8799 --interval 1 --grace 4`. Confirmed `/` → 200, `playing_now: true` while running (`playtime_seconds: 3.069`), still open 2s after exit (inside 4s grace), closed as `process_exit` after grace with `ended_at` equal to `last_seen_at` (`17:48:42.371Z`), `POST` → 405, foreign `Host` → 403. |
 | 2b. `serve --with-monitor` with a real game (Zenless Zone Zero) | **VERIFIED** | Registered `ZenlessZoneZero.exe` and ran `achievement-tracker serve --with-monitor` in a normal `cmd` shell. Verified full lifecycle in browser (`http://127.0.0.1:8765/`): live session start (`18:34:18Z` / `8:34:18 PM` local), session adoption across a `serve` restart (`recover()` adopted the running session instead of splitting it), "Playing now" indicator while playing, and clean shutdown after closing ZZZ ("Playing now" cleared to `Nothing detected`, session recorded as `process_exit` ending at `8:43:42 PM`, total playtime stayed accurately at `9m 24s`, 14-day bar updated for today). |
 | 3. `psutil` `exe_path` visibility on Windows (real game + protected processes) | **VERIFIED** | In normal Windows execution (`380` total processes while ZZZ + HoYoPlay + Vanguard `vgtray.exe` were running): `psutil` returned full `exe_path` for `ZenlessZoneZero.exe` (`F:\HoYoPlay\games\ZenlessZoneZero Game\ZenlessZoneZero.exe`), `HYP.exe`, `HYPHelper.exe`, `vgtray.exe`, `svchost.exe`, `lsass.exe`, `explorer.exe`. Only `2`–`3` kernel/system processes (such as `System`, PID 4) had hidden `exe_path`, and `Registry` returned a non-drive name. Active Vanguard/VALORANT game process remains **NOT RUN** (test last). |
-| 4. Zenless Zone Zero vs HoYoPlay launcher process separation | **VERIFIED** | Completely distinct. HoYoPlay runs `HYP.exe` + `HYPHelper.exe` (`D:\New folder\HoYoPlay\1.20.1.392\`). ZZZ runs `ZenlessZoneZero.exe` (`F:\HoYoPlay\games\ZenlessZoneZero Game\ZenlessZoneZero.exe`) alongside `UnityCrashHandler64.exe` and `ZFGameBrowser.exe`. Matching on `process_name="ZenlessZoneZero.exe"` does **not** match HoYoPlay or helper processes, so **no exclusion rule is needed** for process-name matching. (Note: if folder-based matching is added later, `UnityCrashHandler64.exe` and `ZFGameBrowser.exe` should be excluded.) |
+| 4. Zenless Zone Zero vs HoYoPlay launcher process separation | **VERIFIED** | Completely distinct. HoYoPlay runs `HYP.exe` + `HYPHelper.exe` (`D:\HoYoPlay\1.20.1.392\`). ZZZ runs `ZenlessZoneZero.exe` (`F:\HoYoPlay\games\ZenlessZoneZero Game\ZenlessZoneZero.exe`) alongside `UnityCrashHandler64.exe` and `ZFGameBrowser.exe`. Matching on `process_name="ZenlessZoneZero.exe"` does **not** match HoYoPlay or helper processes, so **no exclusion rule is needed** for process-name matching. (Note: if folder-based matching is added later, `UnityCrashHandler64.exe` and `ZFGameBrowser.exe` should be excluded.) |
 
 ## Known Limitations & Open Questions
 
@@ -67,7 +67,7 @@ Environment: Windows (win32), Python 3.13.5 (`C:\Users\youss\AppData\Local\Progr
 | Check | Status | Details |
 |---|---|---|
 | Full automated test suite (`pytest`) | **VERIFIED** | `136 passed in 6.72s` (121 existing + 15 new tests covering schema v2→v3 live upgrade preservation, strict `install_dir` boundary matching + helper exclusions, `rename_game()`, Steam/Epic/GOG/folder scanners, PE placeholder filtering, title waterfall, `--running` suggestions, and CLI `scan` / `rename-game`). |
-| Real-machine dry-run (`achievement-tracker scan --steam` / `--epic` / `--folder "D:\New folder\Games"` / `--running`) | **VERIFIED** | `scan --steam` found `62` games (`7` skipped); `scan --folder "D:\New folder\Games"` found `133 / 133`; `scan --epic` upgraded for Epic Games Launcher v2 (`com.epicgames.eglv2/installations.jsonl` + `catalog-cache.json`) and detected **Fortnite** (`D:\New folder\Epic Games\Fortnite`); `scan --running` live-detected **Phantom Blade Zero** (`PBZ.exe`). |
+| Real-machine dry-run (`achievement-tracker scan --steam` / `--epic` / `--folder "D:\Games"` / `--running`) | **VERIFIED** | `scan --steam` found `62` games (`7` skipped); `scan --folder "D:\Games"` found `133 / 133`; `scan --epic` upgraded for Epic Games Launcher v2 (`com.epicgames.eglv2/installations.jsonl` + `catalog-cache.json`) and detected **Fortnite** (`D:\Epic Games\Fortnite`); `scan --running` live-detected **Phantom Blade Zero** (`PBZ.exe`). |
 
 ## Milestone 2: Connector Protocol & Test Game Results
 
