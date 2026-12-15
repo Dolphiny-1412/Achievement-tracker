@@ -114,7 +114,7 @@ achievement-tracker build-portable dist\AchievementTracker-Portable --include-da
 
 | Path | Purpose |
 |---|---|
-| `src/achievement_tracker/` | Core package (pure Python stdlib runtime on 64-bit Windows, SQLite schema v13) |
+| `src/achievement_tracker/` | Core package (pure Python stdlib runtime on 64-bit Windows, SQLite schema v14) |
 | `tests/` | Automated test suite (`279` tests via `pytest`) |
 | `integrations/` | Playnite bridge & Heroic/custom launcher hooks |
 | `sdk/` | Layer 2 connector client SDK & external plugin example |

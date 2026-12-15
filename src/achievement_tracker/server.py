@@ -470,7 +470,7 @@ def build_summary(
     game_count = 0
     app_count = 0
     for g in conn.execute(
-        "SELECT id, name, icon_path, hero_path, status, category, devices FROM games ORDER BY name COLLATE NOCASE"
+        "SELECT id, name, icon_path, hero_path, sidebar_icon_path, status, category, devices FROM games ORDER BY name COLLATE NOCASE"
     ):
         gid = int(g["id"])
         cat = str(g["category"] or "game")
@@ -481,6 +481,7 @@ def build_summary(
             game_count += 1
         icon_route = _local_icon_route(g["icon_path"])
         hero_route = _local_icon_route(g["hero_path"])
+        sidebar_icon_route = _local_icon_route(g["sidebar_icon_path"]) or icon_route
         icon_aspect = (
             cached_icon_aspect(icons_dir, g["icon_path"])
             if (icons_dir is not None and g["icon_path"])
@@ -516,6 +517,7 @@ def build_summary(
             "id": gid,
             "name": g["name"],
             "icon": icon_route,
+            "sidebar_icon": sidebar_icon_route,
             "icon_aspect": icon_aspect,
             "hero_icon": hero_route,
             "status": g["status"],
@@ -541,8 +543,8 @@ def build_summary(
                 {
                     "game_id": gid,
                     "name": g["name"],
-                    "icon": icon_route,
-                    "icon_aspect": icon_aspect,
+                    "icon": sidebar_icon_route,
+                    "icon_aspect": "square",
                     "started_at": open_row["started_at"],
                     "last_seen_at": open_row["last_seen_at"],
                 }
@@ -551,8 +553,8 @@ def build_summary(
         {
             "id": g["id"],
             "name": g["name"],
-            "icon": g["icon"],
-            "icon_aspect": g["icon_aspect"],
+            "icon": g["sidebar_icon"],
+            "icon_aspect": "square",
             "unlock_count": g["unlock_count"],
             "achievement_total": g["achievement_total"],
             "remaining": g["achievement_total"] - g["unlock_count"],

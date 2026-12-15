@@ -68,7 +68,7 @@ def test_online_backup_while_wal_connection_is_open(conn: sqlite3.Connection, db
     res = backup_database(db_path, backup_file)
     assert res.destination == backup_file.resolve()
     assert res.size_bytes > 0
-    assert res.schema_version == 13
+    assert res.schema_version == 14
 
     # Verify the standalone backup contains all live WAL writes without needing -wal files
     check = db.open_database(backup_file)
@@ -106,7 +106,7 @@ def test_restore_replaces_database_and_writes_safety_backup(db_path: Path, tmp_p
 
     res = restore_database(snap, db_path, safety_backup=True, clock=clock)
     assert res.safety_backup is not None and res.safety_backup.is_file()
-    assert res.schema_version == 13
+    assert res.schema_version == 14
 
     # Live DB is back to 1 game, while the safety backup kept both!
     conn = db.open_database(db_path)
@@ -159,7 +159,7 @@ def test_restore_auto_migrates_older_v2_backup(tmp_path: Path, clock) -> None:
 
     target = tmp_path / "restored.db"
     res = restore_database(old_backup, target, safety_backup=False, clock=clock)
-    assert res.schema_version == 13
+    assert res.schema_version == 14
     restored = db.open_database(target)
     try:
         assert [g.name for g in list_games(restored)] == ["Old Game"]
@@ -187,7 +187,7 @@ def test_versioned_json_export_contains_all_tables(conn: sqlite3.Connection, tmp
     out = write_export_json(conn, tmp_path / "export.json", clock=clock)
     data = json.loads(out.read_text(encoding="utf-8"))
     assert data["export_version"] == EXPORT_VERSION == 1
-    assert data["schema_version"] == 13
+    assert data["schema_version"] == 14
     assert data["games"][0]["name"] == "Zenless Zone Zero"
     assert data["games"][0]["aliases"] == ["ZZZ"]
     assert data["games"][0]["executables"][0]["install_dir"] == r"F:\HoYoPlay\games\ZenlessZoneZero Game"

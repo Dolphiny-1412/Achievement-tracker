@@ -203,6 +203,10 @@ def test_hd_game_art_skips_32x32_and_caches_hero_banner_with_aspect(conn, tmp_pa
     by_id = {g["id"]: g for g in summary["games"]}
     assert by_id[gid_steam]["icon_aspect"] == "wide"
     assert by_id[gid_steam]["hero_icon"].startswith("/api/icons/games/")
+    # Sidebar uses the compact 32x32 square shortcut icon, separate from the 616x353 Game Page cover!
+    assert by_id[gid_steam]["sidebar_icon"].startswith("/api/icons/games/")
+    assert by_id[gid_steam]["sidebar_icon"] != by_id[gid_steam]["icon"]
     assert by_id[gid_ps5]["icon_aspect"] == "square"
+    assert by_id[gid_ps5]["sidebar_icon"] == by_id[gid_ps5]["icon"]
     assert by_id[gid_ps5]["hero_icon"] is None
     assert cached_icon_aspect(cache, conn.execute("SELECT icon_path FROM games WHERE id = ?", (gid_steam,)).fetchone()[0]) == "wide"

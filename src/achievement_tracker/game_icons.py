@@ -420,6 +420,36 @@ def find_local_steam_hero_art(app_id: str, steam_root: Path | None = None) -> Pa
     return None
 
 
+def find_local_steam_square_icon(app_id: str, steam_root: Path | None = None) -> Path | None:
+    """Locate Steam's official small square shortcut icon under ``appcache/librarycache``."""
+    root = steam_root or find_steam_root()
+    if root is None:
+        return None
+    lc = root / "appcache" / "librarycache"
+    if not lc.is_dir():
+        return None
+    flat_icon = lc / f"{app_id}_icon.jpg"
+    if flat_icon.is_file():
+        return flat_icon
+    app_dir = lc / str(app_id)
+    if not app_dir.is_dir():
+        return None
+    skip_tokens = ("header", "library_", "capsule", "hero", "blur", "logo")
+    for pattern in ("*.jpg", "*.png"):
+        for p in sorted(app_dir.glob(pattern)):
+            low = p.name.lower()
+            if any(tok in low for tok in skip_tokens):
+                continue
+            try:
+                with p.open("rb") as fh:
+                    w, h = read_image_dimensions(fh.read(65536))
+            except OSError:
+                continue
+            if w > 0 and h > 0 and abs(w - h) <= max(w, h) * 0.15:
+                return p
+    return None
+
+
 def _locate_game_exe(conn: sqlite3.Connection, game_id: int) -> Path | None:
     rows = conn.execute(
         "SELECT exe_path, install_dir FROM game_executables WHERE game_id = ? AND excluded = 0 ORDER BY id",
@@ -474,7 +504,7 @@ def sync_game_icons(
     max_workers: int = 8,
 ) -> GameIconSummary:
     """Populate ``games.icon_path`` (and ``games.hero_path`` for Steam) using highest-res official art."""
-    sql = "SELECT id, name, icon_url, icon_path, hero_path FROM games"
+    sql = "SELECT id, name, icon_url, icon_path, hero_path, sidebar_icon_path FROM games"
     params: tuple = ()
     if game_id is not None:
         sql += " WHERE id = ?"
@@ -495,12 +525,14 @@ def sync_game_icons(
     failed = 0
     updates: list[tuple[str | None, int]] = []
     hero_updates: list[tuple[str | None, int]] = []
+    sidebar_updates: list[tuple[str | None, int]] = []
 
-    work_items: list[tuple[int, str | None, str | None, str | None, Path | None, bool, bool]] = []
+    work_items: list[tuple[int, str | None, str | None, str | None, Path | None, bool, bool, bool]] = []
     for g in games:
         gid = int(g["id"])
         existing_rel = str(g["icon_path"]) if g["icon_path"] else None
         existing_hero = str(g["hero_path"]) if g["hero_path"] else None
+        existing_side = str(g["sidebar_icon_path"]) if g["sidebar_icon_path"] else None
         aid = steam_links.get(gid)
 
         icon_ok = (
@@ -520,12 +552,19 @@ def sync_game_icons(
                 and (cache_dir / existing_hero).is_file()
             )
         )
-        if icon_ok and hero_ok:
+        side_ok = (
+            not force
+            and existing_side is not None
+            and existing_side.startswith("games/")
+            and is_safe_cached_relpath(existing_side)
+            and (cache_dir / existing_side).is_file()
+        )
+        if icon_ok and hero_ok and side_ok:
             already_set += 1
             continue
         icon_url = str(g["icon_url"]) if g["icon_url"] else None
-        exe_path = None if icon_ok else _locate_game_exe(conn, gid)
-        work_items.append((gid, icon_url, existing_rel, aid, exe_path, icon_ok, hero_ok))
+        exe_path = None if (icon_ok and side_ok) else _locate_game_exe(conn, gid)
+        work_items.append((gid, icon_url, existing_rel, aid, exe_path, icon_ok, hero_ok, side_ok))
 
     shared_http = fetcher or UrllibFetcher(
         ALLOWED_ICON_HOSTS, allowed_suffixes=ALLOWED_ICON_HOST_SUFFIXES
@@ -573,10 +612,43 @@ def sync_game_icons(
                 pass
         return None
 
+    def _resolve_sidebar_icon(
+        gid: int, aid: str | None, chosen_cover: str | None, exe_path: Path | None
+    ) -> str | None:
+        # 1. Steam's official small square shortcut icon from local librarycache
+        if aid is not None:
+            sq = find_local_steam_square_icon(aid, steam_root=steam_root)
+            if sq is not None:
+                try:
+                    rel = _save_icon_bytes(
+                        sq.read_bytes(), key=f"steam_sq:{aid}:{sq.name}", cache_dir=cache_dir
+                    )
+                    if rel:
+                        return rel
+                except OSError:
+                    pass
+        # 2. If the official cover is already a crisp square (e.g. PS5 512x512), reuse it
+        if chosen_cover is not None:
+            try:
+                with (cache_dir / chosen_cover).open("rb") as fh:
+                    cw, ch = read_image_dimensions(fh.read(65536))
+                if cw >= 256 and ch >= 256 and abs(cw - ch) <= max(cw, ch) * 0.15:
+                    return chosen_cover
+            except OSError:
+                pass
+        # 3. Local Windows .exe shortcut icon (transparent PNG extracted read-only)
+        if exe_path is not None:
+            png = exe_extractor(exe_path)
+            if png:
+                rel = _save_icon_bytes(png, key=f"exe:{gid}:{exe_path}", cache_dir=cache_dir)
+                if rel:
+                    return rel
+        return None
+
     def _resolve_one(
-        item: tuple[int, str | None, str | None, str | None, Path | None, bool, bool],
-    ) -> tuple[int, str | None, str | None, str, str | None, bool]:
-        gid, icon_url, existing_rel, aid, exe_path, icon_ok, hero_ok = item
+        item: tuple[int, str | None, str | None, str | None, Path | None, bool, bool, bool],
+    ) -> tuple[int, str | None, str | None, str, str | None, bool, str | None, bool]:
+        gid, icon_url, existing_rel, aid, exe_path, icon_ok, hero_ok, side_ok = item
         chosen: str | None = existing_rel if icon_ok else None
         kind = "already_set" if icon_ok else "failed"
 
@@ -643,7 +715,11 @@ def sync_game_icons(
         if not hero_ok:
             hero_rel = _resolve_hero(aid)
 
-        return gid, chosen, existing_rel, kind, hero_rel, hero_ok
+        side_rel: str | None = None
+        if not side_ok:
+            side_rel = _resolve_sidebar_icon(gid, aid, chosen, exe_path)
+
+        return gid, chosen, existing_rel, kind, hero_rel, hero_ok, side_rel, side_ok
 
     use_pool = fetcher is None and len(work_items) > 1 and max_workers > 1
     if use_pool:
@@ -652,7 +728,7 @@ def sync_game_icons(
     else:
         results = [_resolve_one(it) for it in work_items]
 
-    for gid, chosen, existing_rel, kind, hero_rel, hero_ok in results:
+    for gid, chosen, existing_rel, kind, hero_rel, hero_ok, side_rel, side_ok in results:
         if kind == "already_set":
             already_set += 1
         elif chosen is not None:
@@ -669,13 +745,17 @@ def sync_game_icons(
             failed += 1
         if not hero_ok and hero_rel is not None:
             hero_updates.append((hero_rel, gid))
+        if not side_ok and side_rel is not None:
+            sidebar_updates.append((side_rel, gid))
 
-    if updates or hero_updates:
+    if updates or hero_updates or sidebar_updates:
         with transaction(conn):
             if updates:
                 conn.executemany("UPDATE games SET icon_path = ? WHERE id = ?", updates)
             if hero_updates:
                 conn.executemany("UPDATE games SET hero_path = ? WHERE id = ?", hero_updates)
+            if sidebar_updates:
+                conn.executemany("UPDATE games SET sidebar_icon_path = ? WHERE id = ?", sidebar_updates)
 
     return GameIconSummary(
         extracted_exe=extracted_exe,

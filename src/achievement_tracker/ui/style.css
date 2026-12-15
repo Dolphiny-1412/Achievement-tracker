@@ -800,39 +800,19 @@ tr:last-child td { border-bottom: none; }
 
 /* --- Achievements & Icons --- */
 
-.game-icon-slot {
-  width: 58px;
-  height: 34px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-}
 .game-icon {
   display: block;
-  width: 34px;
-  height: 34px;
+  width: 30px;
+  height: 30px;
   border-radius: 6px;
   border: 1px solid var(--line);
   object-fit: cover;
   flex-shrink: 0;
   background: var(--panel-alt);
 }
-.game-icon.aspect-wide {
-  width: 58px;
-  height: 33px;
-}
-.game-icon.aspect-square {
-  width: 34px;
-  height: 34px;
-}
-.game-icon.aspect-tall {
-  width: 24px;
-  height: 35px;
-}
 .game-icon-fallback {
-  width: 34px;
-  height: 34px;
+  width: 30px;
+  height: 30px;
   border-radius: 6px;
   border: 1px solid var(--line);
   background: var(--panel-alt);
@@ -840,7 +820,7 @@ tr:last-child td { border-bottom: none; }
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  font-size: 0.82rem;
+  font-size: 0.78rem;
   font-weight: 700;
   flex-shrink: 0;
 }
