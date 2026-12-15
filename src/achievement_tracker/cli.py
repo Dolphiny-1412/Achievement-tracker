@@ -20,6 +20,7 @@ from typing import Callable, Sequence
 from . import __version__
 from .adapters import AdapterError, PrivacyBlockedError
 from .adapters.psn import (
+    auto_sync_psn_catalog_for_game,
     import_psn_json_file,
     refresh_psn_game_icon_urls,
     sync_psn_account,
@@ -1358,21 +1359,28 @@ def _cmd_import_ra(args, db_path: Path, _factory) -> int:
 def _cmd_import_psn(args, db_path: Path, _factory) -> int:
     conn = open_database(db_path)
     try:
-        if args.np_id:
+        if args.np_id or args.game:
             if not args.game:
                 raise RegistryError("--np-id requires --game <name>")
             target = find_game(conn, args.game)
             if target is None:
                 raise RegistryError(f"no game named {args.game!r}")
             npsso = resolve_secret("psn_npsso") or ""
-            np_id, svc, defs_seen = sync_psn_catalog_for_game(
+            np_id, svc, defs_seen = auto_sync_psn_catalog_for_game(
                 conn,
                 game_id=target.id,
-                np_communication_id=args.np_id,
+                game_name=target.name,
                 npsso=npsso,
                 data_dir=db_path.parent,
+                np_communication_id=args.np_id,
                 np_service_name=args.service,
             )
+            if np_id is None:
+                print(
+                    f"PSN catalog not matched automatically for {target.name!r} "
+                    "(pass --np-id NPWRxxxxx_00 or add a public lookup PSN handle in Manage & Sync)"
+                )
+                return 0
             icon_summary = (
                 cache_icons_for_database(
                     conn,

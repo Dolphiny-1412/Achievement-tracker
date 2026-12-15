@@ -445,6 +445,16 @@
             <h2>Optional Plugins (Layer 3)</h2>
             <p class="muted small">Read-only platform adapters are disabled by default. Secrets stay in Windows Credential Manager (never stored here).</p>
             <div id="plugin-list" class="stack"></div>
+            <form id="form-psn-lookup" class="stack sub-form">
+              <label>PSN Auto-Lookup Profiles (optional, comma-separated Online IDs)
+                <input id="psn-lookup-handles" name="handles" class="input" placeholder="e.g. Optinooby, PowerPyx">
+              </label>
+              <p class="muted small">Used alongside your own PSN account &amp; friends list when auto-resolving PSN trophies for games you played on PC.</p>
+              <div class="btn-row">
+                <button type="submit" class="btn">Save PSN Lookup Profiles</button>
+              </div>
+              <p id="psn-lookup-info" class="muted small"></p>
+            </form>
           </section>
 
           <section class="panel">

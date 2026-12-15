@@ -511,6 +511,7 @@ def test_match_steam_catalog_uncapped_and_single_game_manual_appid(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from achievement_tracker import server as server_mod
+    from achievement_tracker.db import open_database
     from achievement_tracker.adapters.steam import CatalogEnrichSummary
     from achievement_tracker.db import open_database
     from achievement_tracker.registry import list_external_ids, set_game_category
@@ -566,3 +567,58 @@ def test_match_steam_catalog_uncapped_and_single_game_manual_appid(
         assert ("steam", "4150720") in [(e.platform, e.external_id) for e in links]
     finally:
         conn.close()
+
+
+def test_psn_lookup_config_and_auto_fetch_psn_catalog_endpoint(
+    server: DashboardServer,
+    db_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from achievement_tracker import server as server_mod
+    from achievement_tracker.db import open_database
+
+    csrf = json.loads(request(server, path="/api/csrf")[2])["csrf_token"]
+
+    st, _, body = request(server, path="/api/psn-lookup-config")
+    assert st == 200 and json.loads(body)["lookup_handles"] == []
+
+    st, _, body = post_json(
+        server,
+        "/api/actions/set-psn-lookup-handles",
+        {"handles": "Optinooby, PowerPyx"},
+        token=csrf,
+    )
+    assert st == 200
+    assert json.loads(body)["lookup_handles"] == ["Optinooby", "PowerPyx"]
+
+    st_bad, _, _ = post_json(
+        server,
+        "/api/actions/set-psn-lookup-handles",
+        {"handles": "bad handle!"},
+        token=csrf,
+    )
+    assert st_bad == 400
+
+    conn = open_database(db_path)
+    try:
+        gid = add_game(conn, "Phantom Blade Zero")
+    finally:
+        conn.close()
+
+    monkeypatch.setattr(
+        server_mod,
+        "auto_sync_psn_catalog_for_game",
+        lambda *_a, **_kw: ("NPWR62534_00", "trophy2", 36),
+    )
+    st, _, body = post_json(
+        server,
+        "/api/actions/fetch-psn-catalog",
+        {"game_id": gid, "cache_icons": False},
+        token=csrf,
+    )
+    assert st == 200
+    payload = json.loads(body)
+    assert payload["ok"] is True
+    assert payload["matched"] is True
+    assert payload["np_communication_id"] == "NPWR62534_00"
+    assert payload["definitions_imported"] == 36

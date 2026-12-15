@@ -1650,6 +1650,7 @@ function switchTab(target) {
   if (target === "manage") {
     loadPluginsStatus().catch(() => {});
     loadWatchers().catch(() => {});
+    loadPsnLookupConfig().catch(() => {});
   }
 }
 
@@ -1659,6 +1660,25 @@ function openGameAchievements(gameId) {
   if (sel) sel.value = String(gameId);
   switchTab("achievements");
   fetchAchievements().catch((err) => showToast(err.message, false));
+}
+
+async function loadPsnLookupConfig() {
+  const input = document.getElementById("psn-lookup-handles");
+  const info = document.getElementById("psn-lookup-info");
+  if (!input) return;
+  try {
+    const data = await getJson("/api/psn-lookup-config");
+    const handles = Array.isArray(data.lookup_handles) ? data.lookup_handles : [];
+    input.value = handles.join(", ");
+    if (info) {
+      info.textContent =
+        handles.length > 0
+          ? `Active auto-lookup handles: ${handles.join(", ")} (plus your PSN account & friends).`
+          : "Using your own PSN account & friends list (add optional public PSN Online IDs above to expand coverage).";
+    }
+  } catch {
+    // Ignore when offline or unavailable
+  }
 }
 
 async function loadPluginsStatus() {
@@ -2178,24 +2198,39 @@ function wireEvents() {
   document.getElementById("btn-hero-sync-psn").addEventListener("click", async (e) => {
     if (!/^\d+$/.test(state.achGameFilter)) return;
     const gid = Number(state.achGameFilter);
-    const npId = window.prompt(
-      "Paste this game's PSN Trophy ID (npCommunicationId, e.g. NPWR15587_00) to fetch official PSN Platinum/Gold/Silver/Bronze trophies & icons:"
-    );
-    if (!npId || !npId.trim()) return;
     const btn = e.currentTarget;
     btn.disabled = true;
-    btn.textContent = "Fetching PSN...";
+    btn.textContent = "Searching PSN...";
     try {
-      const res = await postAction("/api/actions/fetch-psn-catalog", {
+      let res = await postAction("/api/actions/fetch-psn-catalog", {
         game_id: gid,
-        np_communication_id: npId.trim(),
         cache_icons: true,
       });
-      showToast(
-        `Loaded ${res.definitions_imported} PSN trophies (${res.np_communication_id}, ${res.icons_downloaded} icons cached).`,
-        res.definitions_imported > 0
-      );
-      await refresh({ forceAchievements: true });
+      if (!res.matched) {
+        const manualNp = window.prompt(
+          "Could not auto-resolve a PSN Trophy ID from PlayStation Store + your account/friends/lookup profiles. Paste an NPWR ID (e.g. NPWR15587_00) to link manually:"
+        );
+        if (manualNp && manualNp.trim()) {
+          btn.textContent = "Fetching PSN...";
+          res = await postAction("/api/actions/fetch-psn-catalog", {
+            game_id: gid,
+            np_communication_id: manualNp.trim(),
+            cache_icons: true,
+          });
+        }
+      }
+      if (res.matched) {
+        showToast(
+          `Loaded ${res.definitions_imported} PSN trophies (${res.np_communication_id}, ${res.icons_downloaded} icons cached).`,
+          res.definitions_imported > 0
+        );
+        await refresh({ forceAchievements: true });
+      } else {
+        showToast(
+          "Could not match PSN trophies automatically. Add optional PSN lookup handles in Manage & Sync or paste an NPWR ID.",
+          false
+        );
+      }
     } catch (err) {
       showToast(err.message, false);
     } finally {
@@ -2822,6 +2857,28 @@ function wireEvents() {
       showToast(`Saved Tier ${tier} hint.`, true);
       await loadModalHints(state.modalAch.achievement_id, Math.max(state.modalHintsMaxTier, tier));
     } catch (err) {
+      showToast(err.message, false);
+    }
+  });
+
+  document.getElementById("form-psn-lookup").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const input = document.getElementById("psn-lookup-handles");
+    const info = document.getElementById("psn-lookup-info");
+    try {
+      const res = await postAction("/api/actions/set-psn-lookup-handles", {
+        handles: String(input.value || ""),
+      });
+      const list = res.lookup_handles || [];
+      input.value = list.join(", ");
+      const msg =
+        list.length > 0
+          ? `Saved ${list.length} PSN auto-lookup handle(s): ${list.join(", ")}.`
+          : "Cleared custom PSN auto-lookup handles (using your PSN account & friends only).";
+      if (info) info.textContent = msg;
+      showToast(msg, true);
+    } catch (err) {
+      if (info) info.textContent = err.message;
       showToast(err.message, false);
     }
   });

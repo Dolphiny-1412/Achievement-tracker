@@ -25,10 +25,13 @@ Cross-progression & console-only games:
 from __future__ import annotations
 
 import concurrent.futures
+import difflib
 import gzip
 import json
+import os
 import re
 import sqlite3
+import unicodedata
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -56,6 +59,13 @@ PSN_ALLOWED_HOSTS = frozenset({PSN_AUTH_HOST, PSN_TROPHY_HOST})
 _AUTHORIZE_URL = f"https://{PSN_AUTH_HOST}/api/authz/v3/oauth/authorize"
 _TOKEN_URL = f"https://{PSN_AUTH_HOST}/api/authz/v3/oauth/token"
 _TROPHY_BASE = f"https://{PSN_TROPHY_HOST}/api/trophy/v1"
+_SEARCH_URL = f"https://{PSN_TROPHY_HOST}/api/search/v1/universalSearch"
+_FRIENDS_URL = f"https://{PSN_TROPHY_HOST}/api/userProfile/v1/internal/users/me/friends"
+PSN_LOOKUP_CONFIG_FILE = "psn_lookup.json"
+_PSN_HANDLE_RE = re.compile(r"^[A-Za-z0-9_-]{3,16}$")
+_PSN_TITLE_ID_RE = re.compile(r"(?:PPSA|CUSA)\d{5}_\d{2}")
+_PSN_PUNCT_RE = re.compile(r"[^a-z0-9]+")
+_PSN_SEQUEL_RE = re.compile(r"\b(?:\d+|ii|iii|iv|v|vi|vii|viii|ix|x)\b")
 
 # Public PlayStation mobile client OAuth parameters (same as psn-api / PSNAWP).
 _PSN_CLIENT_ID = "09515159-7237-4370-9b40-3806e67c0891"
@@ -539,6 +549,355 @@ def sync_psn_catalog_for_game(
             clock=clock,
         )
     return np_id, resolved_svc, res.definitions_seen
+
+
+def _norm_psn_title(raw: str) -> str:
+    s = (
+        raw.replace("™", "")
+        .replace("®", "")
+        .replace("©", "")
+        .replace("\u2019", "")
+        .replace("\u2018", "")
+        .replace("'", "")
+        .strip()
+    )
+    s = unicodedata.normalize("NFKD", s).encode("ascii", "ignore").decode("ascii")
+    return _PSN_PUNCT_RE.sub(" ", s.casefold()).strip()
+
+
+def _psn_title_matches(want: str, cand: str) -> bool:
+    wn = _norm_psn_title(want)
+    cn = _norm_psn_title(cand)
+    if not wn or not cn:
+        return False
+    if wn == cn:
+        return True
+    if _PSN_SEQUEL_RE.findall(wn) != _PSN_SEQUEL_RE.findall(cn):
+        return False
+    if len(wn) >= 5 and (wn in cn or cn in wn):
+        return True
+    return len(wn) >= 5 and difflib.SequenceMatcher(None, wn, cn).ratio() >= 0.85
+
+
+def load_psn_lookup_handles(data_dir: Path) -> list[str]:
+    """Read optional user-configured public PSN Online IDs for automatic NPWR lookup."""
+    path = data_dir / PSN_LOOKUP_CONFIG_FILE
+    if not path.is_file():
+        return []
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    raw = doc.get("lookup_handles") if isinstance(doc, dict) else []
+    if not isinstance(raw, list):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, str):
+            continue
+        clean = item.strip()
+        if _PSN_HANDLE_RE.match(clean) and clean.casefold() not in seen:
+            seen.add(clean.casefold())
+            out.append(clean)
+    return out[:20]
+
+
+def save_psn_lookup_handles(data_dir: Path, handles: Sequence[str]) -> list[str]:
+    """Validate and atomically persist optional public PSN Online IDs in ``<data_dir>/psn_lookup.json``."""
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for item in handles:
+        if not isinstance(item, str):
+            continue
+        h = item.strip()
+        if not h:
+            continue
+        if not _PSN_HANDLE_RE.match(h):
+            raise ValueError(f"invalid PSN Online ID {h!r} (3-16 letters, numbers, '-' or '_')")
+        if h.casefold() not in seen:
+            seen.add(h.casefold())
+            cleaned.append(h)
+        if len(cleaned) >= 20:
+            break
+    data_dir.mkdir(parents=True, exist_ok=True)
+    target = data_dir / PSN_LOOKUP_CONFIG_FILE
+    tmp = target.with_name(f".{target.name}.tmp-{os.getpid()}")
+    tmp.write_text(json.dumps({"lookup_handles": cleaned}, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, target)
+    return cleaned
+
+
+def search_psn_store_title_ids(
+    access_token: str,
+    title: str,
+    *,
+    regions: Sequence[str] = ("US", "GB"),
+    transport: PsnTransport | None = None,
+) -> list[str]:
+    """Search Sony's PlayStation Store via ``universalSearch`` to find ``PPSA``/``CUSA`` IDs."""
+    http = transport or UrllibPsnTransport()
+    hdrs = {
+        "Authorization": f"Bearer {access_token}",
+        "Content-Type": "application/json",
+        "Accept-Language": "en-US",
+    }
+    clean_query = title.replace("™", "").replace("®", "").replace("©", "").strip()
+    if not clean_query:
+        return []
+    tids: list[str] = []
+    for cc in regions:
+        payload = json.dumps(
+            {
+                "age": 25,
+                "countryCode": cc,
+                "languageCode": "en",
+                "searchTerm": clean_query,
+                "domainRequests": [{"domain": "MobileGames", "pagination": {"pageSize": 5}}],
+            }
+        ).encode("utf-8")
+        try:
+            resp = http.request("POST", _SEARCH_URL, headers=hdrs, body=payload)
+        except AdapterError:
+            continue
+        if resp.status != 200:
+            continue
+        try:
+            data = _json_obj(resp)
+        except AdapterError:
+            continue
+        results = (data.get("domainResponses") or [{}])[0].get("results") or []
+        for entry in results:
+            if not isinstance(entry, dict):
+                continue
+            meta = entry.get("conceptMetadata") or {}
+            if not isinstance(meta, dict):
+                continue
+            cand_name = str(meta.get("nameEn") or meta.get("name") or "")
+            if not _psn_title_matches(clean_query, cand_name):
+                continue
+            for tid in _PSN_TITLE_ID_RE.findall(json.dumps(meta)):
+                if tid not in tids:
+                    tids.append(tid)
+            if tids:
+                break
+    return tids
+
+
+def fetch_psn_friend_account_ids(
+    access_token: str,
+    *,
+    limit: int = 30,
+    transport: PsnTransport | None = None,
+) -> list[str]:
+    """Fetch numeric PSN account IDs from the authenticated user's friends list."""
+    http = transport or UrllibPsnTransport()
+    hdrs = {"Authorization": f"Bearer {access_token}", "Accept-Language": "en-US"}
+    url = f"{_FRIENDS_URL}?{urlencode({'limit': max(1, min(limit, 100))})}"
+    try:
+        resp = http.request("GET", url, headers=hdrs)
+    except AdapterError:
+        return []
+    if resp.status != 200:
+        return []
+    try:
+        data = _json_obj(resp)
+    except AdapterError:
+        return []
+    friends = data.get("friends") or []
+    return [str(x).strip() for x in friends if isinstance(x, (str, int)) and str(x).strip()][:limit]
+
+
+def resolve_psn_online_id(
+    access_token: str,
+    online_id: str,
+    *,
+    transport: PsnTransport | None = None,
+) -> str | None:
+    """Resolve a public PSN Online ID handle to its numeric PSN ``accountId``."""
+    http = transport or UrllibPsnTransport()
+    hdrs = {
+        "Authorization": f"Bearer {access_token}",
+        "Content-Type": "application/json",
+        "Accept-Language": "en-US",
+    }
+    payload = json.dumps(
+        {
+            "age": 25,
+            "countryCode": "US",
+            "languageCode": "en",
+            "searchTerm": online_id.strip(),
+            "domainRequests": [{"domain": "SocialAllAccounts", "pagination": {"pageSize": 5}}],
+        }
+    ).encode("utf-8")
+    try:
+        resp = http.request("POST", _SEARCH_URL, headers=hdrs, body=payload)
+    except AdapterError:
+        return None
+    if resp.status != 200:
+        return None
+    try:
+        data = _json_obj(resp)
+    except AdapterError:
+        return None
+    results = (data.get("domainResponses") or [{}])[0].get("results") or []
+    for entry in results:
+        if not isinstance(entry, dict):
+            continue
+        sm = entry.get("socialMetadata") or {}
+        if str(sm.get("onlineId") or "").casefold() == online_id.strip().casefold():
+            aid = sm.get("accountId")
+            if aid is not None and str(aid).strip():
+                return str(aid).strip()
+    return None
+
+
+def resolve_np_communication_id_for_title(
+    access_token: str,
+    title: str,
+    *,
+    data_dir: Path,
+    extra_handles: Sequence[str] = (),
+    transport: PsnTransport | None = None,
+) -> tuple[str, str, str] | None:
+    """Auto-resolve a game title to ``(np_communication_id, np_service_name, psn_platform)``.
+
+    1. Searches Sony's PlayStation Store for ``PPSA``/``CUSA`` title IDs.
+    2. Translates those title IDs via Sony's ``trophyTitles?npTitleIds=...`` endpoint across:
+       - the user's own PSN account (``me``)
+       - optional user-configured public lookup handles from ``<data_dir>/psn_lookup.json``
+       - the user's PSN friends list (up to 30 friends)
+    """
+    http = transport or UrllibPsnTransport()
+    tids = search_psn_store_title_ids(access_token, title, transport=http)
+    if not tids:
+        return None
+
+    hdrs = {"Authorization": f"Bearer {access_token}", "Accept-Language": "en-US"}
+    # Sony accepts up to 5 npTitleIds per query
+    chunks = [tids[i : i + 5] for i in range(0, min(len(tids), 15), 5)]
+
+    def _probe_account(account_id: str) -> tuple[str, str, str] | None:
+        for ch in chunks:
+            url = (
+                f"{_TROPHY_BASE}/users/{account_id}/titles/trophyTitles?"
+                + urlencode({"npTitleIds": ",".join(ch)})
+            )
+            try:
+                resp = http.request("GET", url, headers=hdrs)
+            except AdapterError:
+                continue
+            if resp.status != 200:
+                continue
+            try:
+                data = _json_obj(resp)
+            except AdapterError:
+                continue
+            for t in data.get("titles") or []:
+                if not isinstance(t, dict):
+                    continue
+                for tt in t.get("trophyTitles") or []:
+                    if not isinstance(tt, dict):
+                        continue
+                    np_id = str(tt.get("npCommunicationId") or "").strip()
+                    if not np_id:
+                        continue
+                    svc = str(tt.get("npServiceName") or "").strip() or "trophy2"
+                    plat = str(tt.get("trophyTitlePlatform") or "").strip() or (
+                        "PS5" if svc == "trophy2" else "PS4"
+                    )
+                    return np_id, svc, plat
+        return None
+
+    # 1. User's own PSN account
+    hit = _probe_account("me")
+    if hit is not None:
+        return hit
+
+    # 2. Optional user-configured public lookup handles (local config only, never hardcoded)
+    handles = list(dict.fromkeys([*load_psn_lookup_handles(data_dir), *extra_handles]))
+    seen_accounts: set[str] = {"me"}
+    for h in handles:
+        aid = resolve_psn_online_id(access_token, h, transport=http)
+        if aid and aid not in seen_accounts:
+            seen_accounts.add(aid)
+            hit = _probe_account(aid)
+            if hit is not None:
+                return hit
+
+    # 3. User's PSN friends list
+    for fid in fetch_psn_friend_account_ids(access_token, limit=30, transport=http):
+        if fid not in seen_accounts:
+            seen_accounts.add(fid)
+            hit = _probe_account(fid)
+            if hit is not None:
+                return hit
+
+    return None
+
+
+def auto_sync_psn_catalog_for_game(
+    conn: sqlite3.Connection,
+    *,
+    game_id: int,
+    game_name: str,
+    npsso: str,
+    data_dir: Path,
+    np_communication_id: str | None = None,
+    np_service_name: str | None = None,
+    psn_platform: str | None = None,
+    transport: PsnTransport | None = None,
+    clock: Clock = utc_now,
+) -> tuple[str | None, str | None, int]:
+    """Attach a global PSN trophy catalog to a game — auto-resolving ``NPWR`` when omitted."""
+    require_plugin_enabled(
+        BUILTIN_MANIFESTS["psn"],
+        data_dir=data_dir,
+        required_permission="network:psn",
+    )
+    http = transport or UrllibPsnTransport()
+    token = exchange_npsso_for_access_token(npsso, transport=http)
+
+    resolved_np = np_communication_id.strip() if np_communication_id and np_communication_id.strip() else None
+    resolved_svc = np_service_name
+    resolved_plat = psn_platform
+    if resolved_np is None:
+        hit = resolve_np_communication_id_for_title(
+            token, game_name, data_dir=data_dir, transport=http
+        )
+        if hit is None:
+            return None, None, 0
+        resolved_np, resolved_svc, resolved_plat = hit
+
+    np_id = normalize_np_communication_id(resolved_np)
+    final_svc, items = fetch_psn_trophy_catalog_only(
+        token,
+        np_id,
+        np_service_name=resolved_svc,
+        psn_platform=resolved_plat,
+        transport=http,
+    )
+    plat_label = (resolved_plat or ("PS5" if final_svc == "trophy2" else "PS4")).strip()
+    with transaction(conn):
+        set_external_id(
+            conn,
+            game_id,
+            "psn",
+            np_id,
+            extra={"psn_platform": plat_label, "np_service_name": final_svc},
+            clock=clock,
+        )
+        res = record_imported_achievements(
+            conn,
+            game_id=game_id,
+            items=items,
+            source="platform_import",
+            origin="platform_import",
+            verification_level="platform_verified",
+            adapter_id="psn",
+            clock=clock,
+        )
+    return np_id, final_svc, res.definitions_seen
 
 
 def refresh_psn_game_icon_urls(

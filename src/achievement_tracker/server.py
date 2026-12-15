@@ -35,7 +35,10 @@ from urllib.parse import parse_qs, urlsplit
 from . import __version__
 from .adapters import AdapterError
 from .adapters.psn import (
+    auto_sync_psn_catalog_for_game,
+    load_psn_lookup_handles,
     refresh_psn_game_icon_urls,
+    save_psn_lookup_handles,
     sync_psn_catalog_for_game,
     sync_psn_hidden_and_descriptions,
     sync_psn_rarity_for_database,
@@ -166,6 +169,7 @@ ACTION_ROUTES = frozenset(
         "/api/actions/import-steam-local",
         "/api/actions/match-steam-catalog",
         "/api/actions/fetch-psn-catalog",
+        "/api/actions/set-psn-lookup-handles",
         "/api/actions/sync-rarity",
         "/api/actions/sync-metadata",
         "/api/actions/import-gog-local",
@@ -1392,6 +1396,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 )
             self._send_json(HTTPStatus.OK, {"plugins": items})
             return
+        if route == "/api/psn-lookup-config":
+            handles = load_psn_lookup_handles(self.server.db_path.parent)
+            self._send_json(HTTPStatus.OK, {"lookup_handles": handles})
+            return
         if route == "/api/watchers":
             data_dir = self.server.db_path.parent
             try:
@@ -1770,19 +1778,20 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
                 if route == "/api/actions/fetch-psn-catalog":
                     raw_gid = _body_int(body, "game_id")
-                    np_comm_id = _body_str(body, "np_communication_id")
+                    np_comm_id = _body_opt_str(body, "np_communication_id")
                     svc_opt = _body_opt_str(body, "np_service_name")
                     cache_icons = bool(body.get("cache_icons", True))
-                    grow = conn.execute("SELECT id FROM games WHERE id = ?", (raw_gid,)).fetchone()
+                    grow = conn.execute("SELECT id, name FROM games WHERE id = ?", (raw_gid,)).fetchone()
                     if grow is None:
                         raise UnknownGameError(f"no game with id {raw_gid}")
                     npsso = resolve_secret("psn_npsso") or ""
-                    np_id, svc, defs_seen = sync_psn_catalog_for_game(
+                    np_id, svc, defs_seen = auto_sync_psn_catalog_for_game(
                         conn,
                         game_id=raw_gid,
-                        np_communication_id=np_comm_id,
+                        game_name=str(grow["name"]),
                         npsso=npsso,
                         data_dir=self.server.db_path.parent,
+                        np_communication_id=np_comm_id,
                         np_service_name=svc_opt,
                         clock=self.server.clock,
                     )
@@ -1800,12 +1809,25 @@ class DashboardHandler(BaseHTTPRequestHandler):
                         HTTPStatus.OK,
                         {
                             "ok": True,
+                            "matched": np_id is not None,
                             "np_communication_id": np_id,
                             "np_service_name": svc,
                             "definitions_imported": defs_seen,
                             "icons_downloaded": icons_dl,
                         },
                     )
+                    return
+
+                if route == "/api/actions/set-psn-lookup-handles":
+                    raw_handles = body.get("handles")
+                    if isinstance(raw_handles, str):
+                        parsed_handles = [x.strip() for x in raw_handles.replace("\n", ",").split(",") if x.strip()]
+                    elif isinstance(raw_handles, list) and all(isinstance(x, str) for x in raw_handles):
+                        parsed_handles = [x.strip() for x in raw_handles if x.strip()]
+                    else:
+                        raise ValueError("handles must be a list of PSN Online IDs or a comma-separated string")
+                    saved = save_psn_lookup_handles(self.server.db_path.parent, parsed_handles)
+                    self._send_json(HTTPStatus.OK, {"ok": True, "lookup_handles": saved})
                     return
 
                 if route == "/api/actions/import-steam-local":

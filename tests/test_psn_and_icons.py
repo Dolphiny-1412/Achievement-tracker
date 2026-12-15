@@ -736,3 +736,119 @@ def test_sync_psn_hidden_and_descriptions_backfills_trophy_hidden(
     row = conn.execute("SELECT is_hidden, description FROM achievements WHERE game_id = ?", (gid,)).fetchone()
     assert int(row["is_hidden"]) == 1
     assert row["description"] == "Defeat the hidden boss in the final galaxy."
+
+
+def test_auto_sync_psn_catalog_resolves_via_store_and_lookup_handle(
+    conn: sqlite3.Connection, tmp_path: Path, clock
+) -> None:
+    from achievement_tracker.adapters.psn import (
+        auto_sync_psn_catalog_for_game,
+        load_psn_lookup_handles,
+        save_psn_lookup_handles,
+    )
+
+    gid = add_game(conn, "Phantom Blade Zero", clock=clock)
+    set_plugin_enabled(tmp_path, "psn", True)
+
+    assert save_psn_lookup_handles(tmp_path, ["TrophyGuide", "trophyguide"]) == ["TrophyGuide"]
+    assert load_psn_lookup_handles(tmp_path) == ["TrophyGuide"]
+    with pytest.raises(ValueError):
+        save_psn_lookup_handles(tmp_path, ["bad handle!"])
+
+    class AutoPsnTransport:
+        def request(self, method, url, *, headers=None, body=None, follow_redirects=True, timeout=15.0):
+            if "/oauth/authorize" in url:
+                return PsnHttpResponse(
+                    302, {"location": "com.scee.psxandroid.scecompcall://redirect?code=v3.TESTCODE"}, b""
+                )
+            if "/oauth/token" in url:
+                return PsnHttpResponse(200, {}, json.dumps({"access_token": "tok"}).encode("utf-8"))
+            if "/universalSearch" in url:
+                req_doc = json.loads((body or b"{}").decode("utf-8"))
+                dom = req_doc["domainRequests"][0]["domain"]
+                if dom == "MobileGames":
+                    return PsnHttpResponse(
+                        200,
+                        {},
+                        json.dumps(
+                            {
+                                "domainResponses": [
+                                    {
+                                        "results": [
+                                            {
+                                                "conceptMetadata": {
+                                                    "nameEn": "Phantom Blade Zero",
+                                                    "products": ["UB2134-PPSA34579_00-0000000000000001"],
+                                                }
+                                            }
+                                        ]
+                                    }
+                                ]
+                            }
+                        ).encode("utf-8"),
+                    )
+                if dom == "SocialAllAccounts":
+                    return PsnHttpResponse(
+                        200,
+                        {},
+                        json.dumps(
+                            {
+                                "domainResponses": [
+                                    {
+                                        "results": [
+                                            {"socialMetadata": {"onlineId": "TrophyGuide", "accountId": "999001"}}
+                                        ]
+                                    }
+                                ]
+                            }
+                        ).encode("utf-8"),
+                    )
+            if "/users/me/titles/trophyTitles" in url:
+                return PsnHttpResponse(200, {}, json.dumps({"titles": [{"trophyTitles": []}]}).encode("utf-8"))
+            if "/users/999001/titles/trophyTitles" in url:
+                return PsnHttpResponse(
+                    200,
+                    {},
+                    json.dumps(
+                        {
+                            "titles": [
+                                {
+                                    "npTitleId": "PPSA34579_00",
+                                    "trophyTitles": [
+                                        {
+                                            "npCommunicationId": "NPWR62534_00",
+                                            "npServiceName": "trophy2",
+                                            "trophyTitlePlatform": "PS5",
+                                        }
+                                    ],
+                                }
+                            ]
+                        }
+                    ).encode("utf-8"),
+                )
+            if "/npCommunicationIds/NPWR62534_00/trophyGroups/all/trophies" in url:
+                return PsnHttpResponse(
+                    200,
+                    {},
+                    json.dumps(
+                        {
+                            "trophies": [
+                                {"trophyId": 0, "trophyName": "Defy Destiny", "trophyDetail": "Earn all trophies.", "trophyType": "platinum"},
+                                {"trophyId": 1, "trophyName": "The Hunt", "trophyDetail": "Defeat the Hunt.", "trophyType": "bronze"},
+                            ]
+                        }
+                    ).encode("utf-8"),
+                )
+            return PsnHttpResponse(404, {}, b"{}")
+
+    np_id, svc, defs = auto_sync_psn_catalog_for_game(
+        conn,
+        game_id=gid,
+        game_name="Phantom Blade Zero",
+        npsso="n" * 64,
+        data_dir=tmp_path,
+        transport=AutoPsnTransport(),
+        clock=clock,
+    )
+    assert (np_id, svc, defs) == ("NPWR62534_00", "trophy2", 2)
+    assert find_game_by_external_id(conn, "psn", "NPWR62534_00").id == gid
