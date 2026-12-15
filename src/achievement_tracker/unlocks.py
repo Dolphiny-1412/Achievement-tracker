@@ -280,10 +280,13 @@ def record_connector_event(
                 now_iso,
             ),
         )
+        was_unlocked = cur.rowcount == 1
+        if was_unlocked:
+            sync_derived_platinums(conn, game_id=game.id, clock=clock)
         return ConnectorRecordResult(
             event_id=event_id,
             created=created,
-            unlocked=(cur.rowcount == 1),
+            unlocked=was_unlocked,
             achievement_id=achievement_id,
         )
 
@@ -457,11 +460,97 @@ def record_imported_achievements(
                 else:
                     already += 1
 
+    if game_id is not None:
+        sync_derived_platinums(conn, game_id=game_id, clock=clock)
+
     return ImportRecordSummary(
         definitions_seen=len(items),
         newly_unlocked=newly,
         already_unlocked=already,
     )
+
+
+MIN_NON_PLATINUM_FOR_DERIVED_PLATINUM = 5
+
+
+def sync_derived_platinums(
+    conn: sqlite3.Connection,
+    *,
+    game_id: int | None = None,
+    clock: Clock = utc_now,
+) -> list[dict[str, object]]:
+    """Auto-unlock locked Platinum trophies when 100% of other game trophies are verified unlocked.
+
+    Strict anti-cheese rules:
+    * Only triggers on real games (``category = 'game'``) with at least
+      ``MIN_NON_PLATINUM_FOR_DERIVED_PLATINUM`` non-Platinum trophies.
+    * Every non-Platinum trophy in the unified view must be unlocked via a
+      verified source (``platform_import``, ``game_connector``, or ``emulator``
+      — never ``self_reported`` / ``tracker_manual``).
+    * Recorded honestly with ``verification_level='rule_derived'`` and
+      ``origin='rules_engine'``, firing a real Platinum event in ``/api/v1/events``.
+    """
+    from .dedup import load_deduplicated_achievements
+
+    sql = """
+        SELECT DISTINCT a.game_id
+        FROM achievements a
+        JOIN games g ON g.id = a.game_id
+        LEFT JOIN achievement_unlocks u ON u.achievement_id = a.id
+        WHERE g.category = 'game'
+          AND lower(coalesce(a.grade, '')) = 'platinum'
+          AND u.achievement_id IS NULL
+    """
+    params: tuple = ()
+    if game_id is not None:
+        sql += " AND a.game_id = ?"
+        params = (game_id,)
+    candidate_gids = [int(r[0]) for r in conn.execute(sql, params).fetchall()]
+    if not candidate_gids:
+        return []
+
+    now_iso = to_iso(clock())
+    awarded: list[dict[str, object]] = []
+
+    with transaction(conn):
+        for gid in candidate_gids:
+            unified = load_deduplicated_achievements(conn, game_id=gid)
+            platinums = [x for x in unified if str(x.get("grade") or "").lower() == "platinum"]
+            non_plats = [
+                x
+                for x in unified
+                if str(x.get("grade") or "").lower() != "platinum"
+                and str(x.get("source") or "") in ("platform_import", "game_connector", "emulator")
+            ]
+            if not platinums or len(non_plats) < MIN_NON_PLATINUM_FOR_DERIVED_PLATINUM:
+                continue
+            if not all(
+                bool(x.get("unlocked"))
+                and str(x.get("source") or "") != "tracker_manual"
+                and str(x.get("verification_level") or "") != "self_reported"
+                for x in non_plats
+            ):
+                continue
+            # Use the latest verified unlock timestamp among non-Platinum trophies (or now)
+            dated = [str(x["unlocked_at"]) for x in non_plats if x.get("unlocked_at")]
+            plat_unlocked_at = max(dated) if dated else now_iso
+
+            for p in platinums:
+                if p.get("unlocked"):
+                    continue
+                aid = int(p["achievement_id"])
+                cur = conn.execute(
+                    """
+                    INSERT INTO achievement_unlocks
+                        (achievement_id, unlocked_at, verification_level, origin, event_id, recorded_at)
+                    VALUES (?, ?, ?, ?, NULL, ?)
+                    ON CONFLICT (achievement_id) DO NOTHING
+                    """,
+                    (aid, plat_unlocked_at, RULE_VERIFICATION_LEVEL, RULE_ORIGIN, now_iso),
+                )
+                if cur.rowcount == 1:
+                    awarded.append({"achievement_id": aid, "game_id": gid, "title": str(p.get("title") or "Platinum")})
+    return awarded
 
 
 def record_rule_matches(

@@ -622,3 +622,130 @@ def test_psn_lookup_config_and_auto_fetch_psn_catalog_endpoint(
     assert payload["matched"] is True
     assert payload["np_communication_id"] == "NPWR62534_00"
     assert payload["definitions_imported"] == 36
+
+
+def test_achievements_grade_and_hidden_filters(
+    server: DashboardServer,
+    db_path: Path,
+) -> None:
+    from achievement_tracker.db import open_database
+    from achievement_tracker.plugins import ImportedAchievement
+    from achievement_tracker.unlocks import record_imported_achievements
+
+    conn = open_database(db_path)
+    try:
+        gid = add_game(conn, "Filter Test Game")
+        record_imported_achievements(
+            conn,
+            game_id=gid,
+            items=[
+                ImportedAchievement("p0", "Master Plat", "All trophies", False, platform="psn", grade="platinum", is_hidden=False),
+                ImportedAchievement("p1", "Secret Gold", "Hidden boss", False, platform="psn", grade="gold", is_hidden=True),
+                ImportedAchievement("p2", "Visible Bronze", "Start game", True, platform="psn", grade="bronze", is_hidden=False),
+            ],
+            source="platform_import",
+            origin="platform_import",
+            verification_level="platform_verified",
+            adapter_id="psn",
+        )
+    finally:
+        conn.close()
+
+    st, _, body = request(server, path=f"/api/achievements?game_id={gid}&grade=platinum")
+    assert st == 200
+    items = json.loads(body)["catalog"]
+    assert [i["title"] for i in items] == ["Master Plat"]
+
+    st, _, body = request(server, path=f"/api/achievements?game_id={gid}&hidden=hidden")
+    assert st == 200
+    items = json.loads(body)["catalog"]
+    assert [i["title"] for i in items] == ["Secret Gold"]
+
+    st, _, body = request(server, path=f"/api/achievements?game_id={gid}&hidden=visible")
+    assert st == 200
+    items = json.loads(body)["catalog"]
+    assert {i["title"] for i in items} == {"Master Plat", "Visible Bronze"}
+
+    st_bad1, _, _ = request(server, path=f"/api/achievements?game_id={gid}&grade=diamond")
+    assert st_bad1 == 400
+    st_bad2, _, _ = request(server, path=f"/api/achievements?game_id={gid}&hidden=maybe")
+    assert st_bad2 == 400
+
+
+def test_custom_game_icon_startup_and_bulk_psn_match_endpoints(
+    server: DashboardServer,
+    db_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import base64
+
+    from achievement_tracker import server as server_mod
+    from achievement_tracker.adapters.psn import PsnCatalogMatchSummary
+    from achievement_tracker.db import open_database
+
+    csrf = json.loads(request(server, path="/api/csrf")[2])["csrf_token"]
+
+    conn = open_database(db_path)
+    try:
+        gid = add_game(conn, "Custom Cover Title")
+    finally:
+        conn.close()
+
+    # 1. Set custom cover icon (PNG accepted, SVG rejected)
+    png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+    data_uri = "data:image/png;base64," + base64.b64encode(png_bytes).decode("ascii")
+    st, _, body = post_json(
+        server,
+        "/api/actions/set-game-icon",
+        {"game_id": gid, "data_base64": data_uri},
+        token=csrf,
+    )
+    assert st == 200
+    assert json.loads(body)["icon"].startswith("/api/icons/games/")
+
+    svg_uri = "data:image/svg+xml;base64," + base64.b64encode(b"<svg/>").decode("ascii")
+    st_bad, _, _ = post_json(
+        server,
+        "/api/actions/set-game-icon",
+        {"game_id": gid, "data_base64": svg_uri},
+        token=csrf,
+    )
+    assert st_bad == 400
+
+    # 2. Startup status & toggle (monkeypatched so Windows Registry is untouched)
+    startup_state = {"cmd": None}
+
+    def fake_get_startup():
+        return startup_state["cmd"]
+
+    def fake_set_startup(enabled: bool):
+        startup_state["cmd"] = '"pythonw.exe" -m achievement_tracker tray' if enabled else None
+        return startup_state["cmd"]
+
+    monkeypatch.setattr(server_mod, "get_windows_startup", fake_get_startup)
+    monkeypatch.setattr(server_mod, "set_windows_startup", fake_set_startup)
+
+    st, _, body = request(server, path="/api/startup-status")
+    assert st == 200 and json.loads(body)["enabled"] is False
+
+    st, _, body = post_json(server, "/api/actions/set-startup", {"enabled": True}, token=csrf)
+    assert st == 200 and json.loads(body)["enabled"] is True
+
+    st, _, body = request(server, path="/api/startup-status")
+    assert st == 200 and json.loads(body)["enabled"] is True
+
+    # 3. Bulk auto-match PSN catalog endpoint
+    monkeypatch.setattr(
+        server_mod,
+        "auto_match_psn_catalogs",
+        lambda *_a, **_kw: PsnCatalogMatchSummary(checked=3, matched=2, definitions_imported=80, unmatched=1),
+    )
+    st, _, body = post_json(
+        server,
+        "/api/actions/match-psn-catalog",
+        {"played_only": True, "cache_icons": False},
+        token=csrf,
+    )
+    assert st == 200
+    payload = json.loads(body)
+    assert payload["checked"] == 3 and payload["matched"] == 2 and payload["definitions_imported"] == 80

@@ -264,6 +264,8 @@
             </select>
             <button type="button" id="btn-hero-sync-psn" class="btn">Fetch PSN Trophies</button>
             <button type="button" id="btn-hero-sync-steam" class="btn">Fetch Steam Achievements</button>
+            <button type="button" id="btn-hero-set-icon" class="btn">Set Cover Icon</button>
+            <input type="file" id="hero-icon-file" class="hidden" accept="image/png,image/jpeg,image/webp,image/gif" aria-label="Choose custom cover icon">
             <button type="button" id="btn-hero-category" class="btn">Mark as App</button>
             <button type="button" id="btn-hero-all" class="btn">All Games</button>
           </div>
@@ -302,6 +304,22 @@
                 <option value="all">All (Unlocked &amp; Locked)</option>
                 <option value="unlocked">Unlocked only</option>
                 <option value="locked">Locked only</option>
+              </select>
+            </label>
+            <label class="small muted">Grade
+              <select id="ach-grade-filter" class="input">
+                <option value="all">All grades</option>
+                <option value="platinum">Platinum</option>
+                <option value="gold">Gold</option>
+                <option value="silver">Silver</option>
+                <option value="bronze">Bronze</option>
+              </select>
+            </label>
+            <label class="small muted">Visibility
+              <select id="ach-hidden-filter" class="input">
+                <option value="all">All visibility</option>
+                <option value="hidden">Hidden only</option>
+                <option value="visible">Non-hidden</option>
               </select>
             </label>
             <label class="small muted">Sort
@@ -452,6 +470,7 @@
               <p class="muted small">Used alongside your own PSN account &amp; friends list when auto-resolving PSN trophies for games you played on PC.</p>
               <div class="btn-row">
                 <button type="submit" class="btn">Save PSN Lookup Profiles</button>
+                <button type="button" id="btn-match-psn-catalog" class="btn primary">Auto-Match PSN Trophies (Played Games)</button>
               </div>
               <p id="psn-lookup-info" class="muted small"></p>
             </form>
@@ -531,6 +550,8 @@
             <div class="stack">
               <button type="button" id="btn-backup" class="btn primary">Create Live Backup</button>
               <button type="button" id="btn-classify-apps" class="btn">Auto-Classify Apps &amp; Launchers</button>
+              <button type="button" id="btn-toggle-startup" class="btn">Start with Windows (System Tray)</button>
+              <p id="startup-status-info" class="muted small"></p>
               <div class="preview-tier-row">
                 <span class="small muted">Preview trophy fanfare:</span>
                 <button type="button" id="btn-test-bronze" class="btn btn-tiny">Bronze</button>

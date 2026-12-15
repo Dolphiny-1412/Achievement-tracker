@@ -900,6 +900,184 @@ def auto_sync_psn_catalog_for_game(
     return np_id, final_svc, res.definitions_seen
 
 
+@dataclass(frozen=True)
+class PsnCatalogMatchSummary:
+    checked: int
+    matched: int
+    definitions_imported: int
+    unmatched: int
+
+
+def auto_match_psn_catalogs(
+    conn: sqlite3.Connection,
+    *,
+    npsso: str,
+    data_dir: Path,
+    game_ids: Sequence[int] | None = None,
+    played_only: bool = False,
+    limit: int | None = None,
+    transport: PsnTransport | None = None,
+    clock: Clock = utc_now,
+) -> PsnCatalogMatchSummary:
+    """Bulk auto-match real games lacking PSN trophies via Sony Store + account/handles/friends.
+
+    Reuses a single OAuth token, resolved lookup handles, and friends list across the batch.
+    """
+    from ..registry import list_games
+
+    require_plugin_enabled(
+        BUILTIN_MANIFESTS["psn"],
+        data_dir=data_dir,
+        required_permission="network:psn",
+    )
+    http = transport or UrllibPsnTransport()
+    token = exchange_npsso_for_access_token(npsso, transport=http)
+
+    have_psn = {
+        int(r[0])
+        for r in conn.execute(
+            "SELECT DISTINCT game_id FROM achievements "
+            "WHERE game_id IS NOT NULL AND source = 'platform_import' "
+            "AND lower(coalesce(platform, '')) = 'psn'"
+        )
+    }
+    real_game_ids = {int(r[0]) for r in conn.execute("SELECT id FROM games WHERE category = 'game'")}
+    played_ids: set[int] | None = None
+    if played_only:
+        played_ids = {
+            int(r[0])
+            for r in conn.execute(
+                """
+                SELECT DISTINCT game_id FROM sessions WHERE game_id IS NOT NULL
+                UNION
+                SELECT DISTINCT a.game_id FROM achievements a
+                JOIN achievement_unlocks u ON u.achievement_id = a.id
+                WHERE a.game_id IS NOT NULL
+                """
+            )
+        }
+
+    all_games = {g.id: g for g in list_games(conn)}
+    if game_ids is not None:
+        targets = [all_games[gid] for gid in dict.fromkeys(game_ids) if gid in all_games and gid in real_game_ids]
+    else:
+        targets = [
+            g
+            for g in all_games.values()
+            if g.id in real_game_ids
+            and g.id not in have_psn
+            and (played_ids is None or g.id in played_ids)
+        ]
+    if limit is not None:
+        targets = targets[: max(0, limit)]
+    if not targets:
+        return PsnCatalogMatchSummary(checked=0, matched=0, definitions_imported=0, unmatched=0)
+
+    # Pre-resolve lookup account IDs ONCE for the whole batch
+    probe_accounts: list[str] = ["me"]
+    seen_accts: set[str] = {"me"}
+    for h in load_psn_lookup_handles(data_dir):
+        aid = resolve_psn_online_id(token, h, transport=http)
+        if aid and aid not in seen_accts:
+            seen_accts.add(aid)
+            probe_accounts.append(aid)
+    for fid in fetch_psn_friend_account_ids(token, limit=30, transport=http):
+        if fid not in seen_accts:
+            seen_accts.add(fid)
+            probe_accounts.append(fid)
+
+    hdrs = {"Authorization": f"Bearer {token}", "Accept-Language": "en-US"}
+    checked = matched = total_defs = unmatched = 0
+
+    for g in targets:
+        checked += 1
+        tids = search_psn_store_title_ids(token, g.name, transport=http)
+        if not tids:
+            unmatched += 1
+            continue
+        chunks = [tids[i : i + 5] for i in range(0, min(len(tids), 15), 5)]
+        hit: tuple[str, str, str] | None = None
+        for acct in probe_accounts:
+            for ch in chunks:
+                url = (
+                    f"{_TROPHY_BASE}/users/{acct}/titles/trophyTitles?"
+                    + urlencode({"npTitleIds": ",".join(ch)})
+                )
+                try:
+                    resp = http.request("GET", url, headers=hdrs)
+                except AdapterError:
+                    continue
+                if resp.status != 200:
+                    continue
+                try:
+                    data = _json_obj(resp)
+                except AdapterError:
+                    continue
+                for t in data.get("titles") or []:
+                    if not isinstance(t, dict):
+                        continue
+                    for tt in t.get("trophyTitles") or []:
+                        if not isinstance(tt, dict):
+                            continue
+                        np_id = str(tt.get("npCommunicationId") or "").strip()
+                        if not np_id:
+                            continue
+                        svc = str(tt.get("npServiceName") or "").strip() or "trophy2"
+                        plat = str(tt.get("trophyTitlePlatform") or "").strip() or (
+                            "PS5" if svc == "trophy2" else "PS4"
+                        )
+                        hit = (np_id, svc, plat)
+                        break
+                    if hit:
+                        break
+                if hit:
+                    break
+            if hit:
+                break
+        if hit is None:
+            unmatched += 1
+            continue
+        np_id, svc, plat = hit
+        try:
+            final_svc, items = fetch_psn_trophy_catalog_only(
+                token, np_id, np_service_name=svc, psn_platform=plat, transport=http
+            )
+        except (AdapterError, ValueError):
+            unmatched += 1
+            continue
+        if not items:
+            unmatched += 1
+            continue
+        with transaction(conn):
+            set_external_id(
+                conn,
+                g.id,
+                "psn",
+                normalize_np_communication_id(np_id),
+                extra={"psn_platform": plat, "np_service_name": final_svc},
+                clock=clock,
+            )
+            res = record_imported_achievements(
+                conn,
+                game_id=g.id,
+                items=items,
+                source="platform_import",
+                origin="platform_import",
+                verification_level="platform_verified",
+                adapter_id="psn",
+                clock=clock,
+            )
+        matched += 1
+        total_defs += res.definitions_seen
+
+    return PsnCatalogMatchSummary(
+        checked=checked,
+        matched=matched,
+        definitions_imported=total_defs,
+        unmatched=unmatched,
+    )
+
+
 def refresh_psn_game_icon_urls(
     conn: sqlite3.Connection,
     *,

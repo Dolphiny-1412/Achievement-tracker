@@ -20,11 +20,14 @@ Security posture (the dashboard runs on a machine that also runs browsers):
 
 from __future__ import annotations
 
+import base64
+import binascii
 import hmac
 import json
 import re
 import secrets
 import sqlite3
+import sys
 from datetime import timedelta
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -35,6 +38,7 @@ from urllib.parse import parse_qs, urlsplit
 from . import __version__
 from .adapters import AdapterError
 from .adapters.psn import (
+    auto_match_psn_catalogs,
     auto_sync_psn_catalog_for_game,
     load_psn_lookup_handles,
     refresh_psn_game_icon_urls,
@@ -69,7 +73,7 @@ from .discovery import (
     steam_library_paths,
     suggest_running_games,
 )
-from .game_icons import sync_game_icons
+from .game_icons import save_custom_game_icon, sync_game_icons
 from .gog_local import GogLocalError, sync_gog_local_achievements
 from .hints import (
     HintError,
@@ -83,6 +87,7 @@ from .hints import (
 )
 from .icons import MIME_BY_EXT, cache_icons_for_database, is_safe_cached_relpath
 from .paths import is_portable
+from .tray import TrayError, get_windows_startup, set_windows_startup
 from .plugins import (
     BUILTIN_MANIFESTS,
     PluginDisabledError,
@@ -168,6 +173,7 @@ ACTION_ROUTES = frozenset(
         "/api/actions/scan-library",
         "/api/actions/import-steam-local",
         "/api/actions/match-steam-catalog",
+        "/api/actions/match-psn-catalog",
         "/api/actions/fetch-psn-catalog",
         "/api/actions/set-psn-lookup-handles",
         "/api/actions/sync-rarity",
@@ -177,6 +183,8 @@ ACTION_ROUTES = frozenset(
         "/api/actions/import-rpcs3",
         "/api/actions/sync-icons",
         "/api/actions/sync-game-icons",
+        "/api/actions/set-game-icon",
+        "/api/actions/set-startup",
         "/api/actions/toggle-plugin",
         "/api/actions/merge-games",
         "/api/actions/set-hint",
@@ -197,6 +205,7 @@ ACTION_ROUTES = frozenset(
 VALID_GAME_STATUSES = frozenset({"playing", "completed", "backlog", "on_hold", "dropped"})
 MAX_PINNED_SHOWCASE = 6
 MAX_HINT_IMPORT_BODY_BYTES = 256 * 1024
+MAX_ICON_UPLOAD_BODY_BYTES = 3 * 1024 * 1024
 _PLUGIN_SECRETS = {
     "steam": "steam_api_key",
     "psn": "psn_npsso",
@@ -597,6 +606,8 @@ def build_achievements(
     source: str | None = None,
     platform: str | None = None,
     status: str | None = None,
+    grade: str | None = None,
+    hidden: str | None = None,
     search: str | None = None,
     sort: str = "default",
     offset: int = 0,
@@ -754,12 +765,19 @@ def build_achievements(
             if g_k in counts_by_grade:
                 counts_by_grade[g_k] += 1
 
-    # Apply status & search filters AFTER cross-platform merge (so unlocking on PSN marks unified card unlocked!)
+    # Apply status, grade, hidden & search filters AFTER cross-platform merge (so unlocking on PSN marks unified card unlocked!)
     filtered = unified
     if status == "unlocked":
         filtered = [x for x in filtered if x["unlocked"]]
     elif status == "locked":
         filtered = [x for x in filtered if not x["unlocked"]]
+    if grade and grade not in ("all", ""):
+        want_grade = grade.strip().lower()
+        filtered = [x for x in filtered if str(x.get("grade") or "").strip().lower() == want_grade]
+    if hidden == "hidden":
+        filtered = [x for x in filtered if bool(x.get("is_hidden"))]
+    elif hidden == "visible":
+        filtered = [x for x in filtered if not bool(x.get("is_hidden"))]
     if search and search.strip():
         needle = search.strip().casefold()
         filtered = [
@@ -1357,6 +1375,12 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 status = (q.get("status") or ["all"])[-1].strip().lower()
                 if status not in ("all", "unlocked", "locked"):
                     raise ValueError("status must be all, unlocked, or locked")
+                grade_f = (q.get("grade") or ["all"])[-1].strip().lower()
+                if grade_f not in ("all", "platinum", "gold", "silver", "bronze"):
+                    raise ValueError("grade must be all, platinum, gold, silver, or bronze")
+                hidden_f = (q.get("hidden") or ["all"])[-1].strip().lower()
+                if hidden_f not in ("all", "hidden", "visible"):
+                    raise ValueError("hidden must be all, hidden, or visible")
                 sort = (q.get("sort") or ["default"])[-1].strip().lower()
                 if sort not in ("default", "recent", "rarity", "common", "grade", "title", "locked"):
                     raise ValueError("sort must be default, recent, rarity, common, grade, title, or locked")
@@ -1367,6 +1391,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     source=(q.get("source") or [None])[-1],
                     platform=(q.get("platform") or [None])[-1],
                     status=status,
+                    grade=grade_f,
+                    hidden=hidden_f,
                     search=(q.get("q") or [None])[-1],
                     sort=sort,
                     offset=offset,
@@ -1398,6 +1424,19 @@ class DashboardHandler(BaseHTTPRequestHandler):
         if route == "/api/psn-lookup-config":
             handles = load_psn_lookup_handles(self.server.db_path.parent)
             self._send_json(HTTPStatus.OK, {"lookup_handles": handles})
+            return
+        if route == "/api/startup-status":
+            supported = sys.platform == "win32"
+            cmd = None
+            if supported:
+                try:
+                    cmd = get_windows_startup()
+                except TrayError:
+                    cmd = None
+            self._send_json(
+                HTTPStatus.OK,
+                {"supported": supported, "enabled": bool(cmd), "command": cmd},
+            )
             return
         if route == "/api/watchers":
             data_dir = self.server.db_path.parent
@@ -1502,11 +1541,12 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 HTTPStatus.UNSUPPORTED_MEDIA_TYPE, {"error": "Content-Type must be application/json"}
             )
             return
-        max_bytes = (
-            MAX_HINT_IMPORT_BODY_BYTES
-            if route == "/api/actions/import-hints"
-            else MAX_ACTION_BODY_BYTES
-        )
+        if route == "/api/actions/import-hints":
+            max_bytes = MAX_HINT_IMPORT_BODY_BYTES
+        elif route == "/api/actions/set-game-icon":
+            max_bytes = MAX_ICON_UPLOAD_BODY_BYTES
+        else:
+            max_bytes = MAX_ACTION_BODY_BYTES
         body = self._read_json_body(max_bytes=max_bytes)
         if body is None:
             return
@@ -1827,6 +1867,78 @@ class DashboardHandler(BaseHTTPRequestHandler):
                         raise ValueError("handles must be a list of PSN Online IDs or a comma-separated string")
                     saved = save_psn_lookup_handles(self.server.db_path.parent, parsed_handles)
                     self._send_json(HTTPStatus.OK, {"ok": True, "lookup_handles": saved})
+                    return
+
+                if route == "/api/actions/match-psn-catalog":
+                    played_only = bool(body.get("played_only", True))
+                    cache_icons = bool(body.get("cache_icons", True))
+                    raw_limit = body.get("limit")
+                    lim = None
+                    if raw_limit is not None:
+                        if isinstance(raw_limit, bool) or not isinstance(raw_limit, int) or not (1 <= raw_limit <= 500):
+                            raise ValueError("limit must be an integer between 1 and 500")
+                        lim = raw_limit
+                    npsso = resolve_secret("psn_npsso") or ""
+                    res = auto_match_psn_catalogs(
+                        conn,
+                        npsso=npsso,
+                        data_dir=self.server.db_path.parent,
+                        played_only=played_only,
+                        limit=lim,
+                        clock=self.server.clock,
+                    )
+                    icons_dl = 0
+                    if cache_icons and res.definitions_imported > 0:
+                        ic = cache_icons_for_database(
+                            conn,
+                            cache_dir=self.server.db_path.parent / "cache" / "icons",
+                            platform="psn",
+                            limit=None,
+                        )
+                        icons_dl = ic.downloaded
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "checked": res.checked,
+                            "matched": res.matched,
+                            "definitions_imported": res.definitions_imported,
+                            "unmatched": res.unmatched,
+                            "icons_downloaded": icons_dl,
+                        },
+                    )
+                    return
+
+                if route == "/api/actions/set-game-icon":
+                    raw_gid = _body_int(body, "game_id")
+                    b64_raw = _body_str(body, "data_base64")
+                    if "," in b64_raw and b64_raw.lower().startswith("data:"):
+                        b64_raw = b64_raw.split(",", 1)[1]
+                    try:
+                        img_bytes = base64.b64decode(b64_raw, validate=True)
+                    except (binascii.Error, ValueError) as exc:
+                        raise ValueError("invalid base64 image payload") from exc
+                    grow = conn.execute("SELECT id FROM games WHERE id = ?", (raw_gid,)).fetchone()
+                    if grow is None:
+                        raise UnknownGameError(f"no game with id {raw_gid}")
+                    rel = save_custom_game_icon(
+                        conn,
+                        raw_gid,
+                        img_bytes,
+                        cache_dir=self.server.db_path.parent / "cache" / "icons",
+                    )
+                    self._send_json(HTTPStatus.OK, {"ok": True, "icon": _local_icon_route(rel)})
+                    return
+
+                if route == "/api/actions/set-startup":
+                    if not isinstance(body.get("enabled"), bool):
+                        raise ValueError("enabled must be a boolean")
+                    enabled_val = bool(body["enabled"])
+                    cmd = set_windows_startup(enabled_val)
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {"ok": True, "enabled": bool(cmd) if enabled_val else False, "command": cmd},
+                    )
                     return
 
                 if route == "/api/actions/import-steam-local":
@@ -2527,6 +2639,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
         except (
             AdapterError,
             PluginDisabledError,
+            TrayError,
             RegistryError,
             UnknownGameError,
             LocalSteamError,

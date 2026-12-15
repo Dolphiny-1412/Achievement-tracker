@@ -852,3 +852,126 @@ def test_auto_sync_psn_catalog_resolves_via_store_and_lookup_handle(
     )
     assert (np_id, svc, defs) == ("NPWR62534_00", "trophy2", 2)
     assert find_game_by_external_id(conn, "psn", "NPWR62534_00").id == gid
+
+
+def test_auto_match_psn_catalogs_batch_played_only(
+    conn: sqlite3.Connection, tmp_path: Path, clock
+) -> None:
+    from achievement_tracker.adapters.psn import auto_match_psn_catalogs, save_psn_lookup_handles
+
+    played_gid = add_game(conn, "Phantom Blade Zero", clock=clock)
+    _unplayed_gid = add_game(conn, "Unplayed Indie Game", clock=clock)
+    # Record a session on played_gid so played_only=True targets ONLY Phantom Blade Zero
+    conn.execute(
+        "INSERT INTO sessions (game_id, started_at, ended_at, end_reason) "
+        "VALUES (?, '2026-06-01T10:00:00.000Z', '2026-06-01T11:00:00.000Z', 'process_exit')",
+        (played_gid,),
+    )
+    conn.commit()
+    set_plugin_enabled(tmp_path, "psn", True)
+    save_psn_lookup_handles(tmp_path, ["TrophyGuide"])
+
+    class BatchTransport:
+        def request(
+            self,
+            method: str,
+            url: str,
+            *,
+            headers=None,
+            body=None,
+            follow_redirects: bool = True,
+            timeout: float = 20.0,
+        ):
+            if "/oauth/authorize" in url:
+                return PsnHttpResponse(
+                    302,
+                    {"location": "com.scee.psxandroid.scecompcall://redirect?code=v3.BATCH"},
+                    b"",
+                )
+            if "/oauth/token" in url:
+                return PsnHttpResponse(200, {}, json.dumps({"access_token": "tok-batch"}).encode("utf-8"))
+            if "/friends" in url:
+                return PsnHttpResponse(200, {}, json.dumps({"friends": []}).encode("utf-8"))
+            if "/universalSearch" in url and body:
+                payload = json.loads(body.decode("utf-8"))
+                dom = payload["domainRequests"][0]["domain"]
+                if dom == "SocialAllAccounts":
+                    return PsnHttpResponse(
+                        200,
+                        {},
+                        json.dumps(
+                            {
+                                "domainResponses": [
+                                    {"results": [{"socialMetadata": {"onlineId": "TrophyGuide", "accountId": "888001"}}]}
+                                ]
+                            }
+                        ).encode("utf-8"),
+                    )
+                if dom == "MobileGames":
+                    return PsnHttpResponse(
+                        200,
+                        {},
+                        json.dumps(
+                            {
+                                "domainResponses": [
+                                    {
+                                        "results": [
+                                            {
+                                                "conceptMetadata": {
+                                                    "nameEn": "Phantom Blade Zero",
+                                                    "products": ["UB2134-PPSA34579_00-0000000000000001"],
+                                                }
+                                            }
+                                        ]
+                                    }
+                                ]
+                            }
+                        ).encode("utf-8"),
+                    )
+            if "/users/me/titles/trophyTitles" in url:
+                return PsnHttpResponse(200, {}, json.dumps({"titles": []}).encode("utf-8"))
+            if "/users/888001/titles/trophyTitles" in url:
+                return PsnHttpResponse(
+                    200,
+                    {},
+                    json.dumps(
+                        {
+                            "titles": [
+                                {
+                                    "npTitleId": "PPSA34579_00",
+                                    "trophyTitles": [
+                                        {"npCommunicationId": "NPWR62534_00", "npServiceName": "trophy2"}
+                                    ],
+                                }
+                            ]
+                        }
+                    ).encode("utf-8"),
+                )
+            if "/npCommunicationIds/NPWR62534_00/trophyGroups/all/trophies" in url:
+                return PsnHttpResponse(
+                    200,
+                    {},
+                    json.dumps(
+                        {
+                            "trophies": [
+                                {"trophyId": 0, "trophyName": "Defy Destiny", "trophyType": "platinum"},
+                                {"trophyId": 1, "trophyName": "The Hunt", "trophyType": "bronze"},
+                            ]
+                        }
+                    ).encode("utf-8"),
+                )
+            return PsnHttpResponse(404, {}, b"{}")
+
+    summary = auto_match_psn_catalogs(
+        conn,
+        npsso="n" * 64,
+        data_dir=tmp_path,
+        played_only=True,
+        transport=BatchTransport(),
+        clock=clock,
+    )
+    assert summary.checked == 1
+    assert summary.matched == 1
+    assert summary.unmatched == 0
+    assert summary.definitions_imported == 2
+    assert find_game_by_external_id(conn, "psn", "NPWR62534_00").id == played_gid

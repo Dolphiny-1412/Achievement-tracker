@@ -581,3 +581,91 @@ def test_ps4_and_ps5_multi_npwr_stacks_collapse_into_single_unified_trophies(tmp
     finally:
         conn.close()
 
+
+def test_auto_derived_platinum_unlocks_on_verified_pc_mastery_and_rejects_self_reported(
+    tmp_path: Path,
+) -> None:
+    from achievement_tracker.unlocks import manual_toggle_achievement_unlock, sync_derived_platinums
+
+    db_path = tmp_path / "tracker.db"
+    conn = open_database(db_path)
+    try:
+        gid = add_game(conn, "Elden Ring Nightreign")
+        # Import 1 locked PSN Platinum + 5 locked PSN non-Platinum trophies
+        record_imported_achievements(
+            conn,
+            game_id=gid,
+            items=[
+                ImportedAchievement("psn_NPWR44031_00_0", "Nightreign", "Obtain all trophies.", False, platform="psn", grade="platinum"),
+                ImportedAchievement("psn_NPWR44031_00_1", "First Dawn", "Defeat the first boss.", False, platform="psn", grade="bronze"),
+                ImportedAchievement("psn_NPWR44031_00_2", "Second Dusk", "Defeat the second boss.", False, platform="psn", grade="bronze"),
+                ImportedAchievement("psn_NPWR44031_00_3", "Third Eclipse", "Defeat the third boss.", False, platform="psn", grade="silver"),
+                ImportedAchievement("psn_NPWR44031_00_4", "Fourth Citadel", "Defeat the fourth boss.", False, platform="psn", grade="silver"),
+                ImportedAchievement("psn_NPWR44031_00_5", "Final Nightlord", "Defeat the Nightlord.", False, platform="psn", grade="gold"),
+            ],
+            source="platform_import",
+            origin="platform_import",
+            verification_level="platform_verified",
+            adapter_id="psn",
+        )
+        # Unlock 4 of 5 on Steam (verified) + keep 5th locked
+        record_imported_achievements(
+            conn,
+            game_id=gid,
+            items=[
+                ImportedAchievement("S_1", "First Dawn", "Defeat the first boss.", True, platform="steam"),
+                ImportedAchievement("S_2", "Second Dusk", "Defeat the second boss.", True, platform="steam"),
+                ImportedAchievement("S_3", "Third Eclipse", "Defeat the third boss.", True, platform="steam"),
+                ImportedAchievement("S_4", "Fourth Citadel", "Defeat the fourth boss.", True, platform="steam"),
+                ImportedAchievement("S_5", "Final Nightlord", "Defeat the Nightlord.", False, platform="steam"),
+            ],
+            source="platform_import",
+            origin="platform_import",
+            verification_level="platform_verified",
+            adapter_id="steam",
+        )
+        # Self-reporting the 5th achievement MUST NOT unlock the derived Platinum (anti-cheese)
+        fifth_id = int(conn.execute("SELECT id FROM achievements WHERE key = 'S_5'").fetchone()[0])
+        manual_toggle_achievement_unlock(conn, fifth_id, unlocked=True)
+        assert sync_derived_platinums(conn, game_id=gid) == []
+
+        unified_before = {a["title"]: a for a in build_achievements(conn, game_id=gid)["catalog"]}
+        assert unified_before["Nightreign"]["unlocked"] is False
+
+        # Revert self-reported unlock and earn the 5th legitimately via Steam import -> Platinum auto-earns!
+        manual_toggle_achievement_unlock(conn, fifth_id, unlocked=False)
+        record_imported_achievements(
+            conn,
+            game_id=gid,
+            items=[
+                ImportedAchievement(
+                    "S_5",
+                    "Final Nightlord",
+                    "Defeat the Nightlord.",
+                    True,
+                    unlocked_at=datetime(2026, 6, 1, 18, 0, tzinfo=timezone.utc),
+                    platform="steam",
+                ),
+            ],
+            source="platform_import",
+            origin="platform_import",
+            verification_level="platform_verified",
+            adapter_id="steam",
+        )
+
+        unified_after = {a["title"]: a for a in build_achievements(conn, game_id=gid)["catalog"]}
+        plat = unified_after["Nightreign"]
+        assert plat["unlocked"] is True
+        assert plat["verification_level"] == "rule_derived"
+        assert plat["grade"] == "platinum"
+        assert plat["xp"] == 300
+
+        summary = build_summary(conn)
+        assert summary["trophy_grades"]["platinum"] == 1
+        assert summary["profile_score"]["completed_games"] == 1
+
+        evts = build_v1_events(conn)["events"]
+        assert any(e["title"] == "Nightreign" and e["grade"] == "platinum" for e in evts)
+    finally:
+        conn.close()
+

@@ -129,3 +129,24 @@ def test_cli_sync_game_icons(conn, db_path: Path, capsys) -> None:
     add_game(conn, "Empty Game")
     assert cli_main(["--db", str(db_path), "sync-game-icons", "--offline"]) == 0
     assert "game icons synced" in capsys.readouterr().out
+
+
+def test_save_custom_game_icon_validates_and_saves(conn, tmp_path: Path) -> None:
+    import pytest
+
+    from achievement_tracker.game_icons import save_custom_game_icon
+
+    gid = add_game(conn, "Custom Art Game")
+    cache = tmp_path / "icons"
+
+    rel = save_custom_game_icon(conn, gid, FAKE_PNG, cache_dir=cache)
+    assert rel.startswith("games/") and rel.endswith(".png")
+    assert (cache / rel).is_file()
+    row = conn.execute("SELECT icon_path FROM games WHERE id = ?", (gid,)).fetchone()
+    assert row["icon_path"] == rel
+
+    # Reject SVG/non-raster payloads and empty payloads
+    with pytest.raises(ValueError, match="PNG, JPEG, WebP, or GIF"):
+        save_custom_game_icon(conn, gid, b"<svg><script>alert(1)</script></svg>", cache_dir=cache)
+    with pytest.raises(ValueError, match="empty"):
+        save_custom_game_icon(conn, gid, b"", cache_dir=cache)

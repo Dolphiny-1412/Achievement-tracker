@@ -114,8 +114,12 @@ const state = {
   achPlatformFilter: "all",
   achSourceFilter: "all",
   achStatusFilter: "all",
+  achGradeFilter: "all",
+  achHiddenFilter: "all",
   achSortFilter: "default",
   achSearch: "",
+  startupEnabled: false,
+  startupSupported: false,
   revealedHiddenIds: new Set(),
   rehiddenIds: new Set(),
   showAllHidden: false,
@@ -1341,6 +1345,8 @@ async function fetchAchievements({ append = false } = {}) {
   if (state.achPlatformFilter !== "all") params.set("platform", state.achPlatformFilter);
   if (state.achSourceFilter !== "all") params.set("source", state.achSourceFilter);
   if (state.achStatusFilter !== "all") params.set("status", state.achStatusFilter);
+  if (state.achGradeFilter !== "all") params.set("grade", state.achGradeFilter);
+  if (state.achHiddenFilter !== "all") params.set("hidden", state.achHiddenFilter);
   if (state.achSortFilter !== "default") params.set("sort", state.achSortFilter);
   if (state.achSearch.trim()) params.set("q", state.achSearch.trim());
 
@@ -1651,6 +1657,7 @@ function switchTab(target) {
     loadPluginsStatus().catch(() => {});
     loadWatchers().catch(() => {});
     loadPsnLookupConfig().catch(() => {});
+    loadStartupStatus().catch(() => {});
   }
 }
 
@@ -1678,6 +1685,34 @@ async function loadPsnLookupConfig() {
     }
   } catch {
     // Ignore when offline or unavailable
+  }
+}
+
+async function loadStartupStatus() {
+  const btn = document.getElementById("btn-toggle-startup");
+  const info = document.getElementById("startup-status-info");
+  if (!btn) return;
+  try {
+    const data = await getJson("/api/startup-status");
+    state.startupSupported = Boolean(data.supported);
+    state.startupEnabled = Boolean(data.enabled);
+    if (!state.startupSupported) {
+      btn.disabled = true;
+      btn.textContent = "Start with Windows (Windows Only)";
+      if (info) info.textContent = "Windows auto-start is only available on Windows.";
+      return;
+    }
+    btn.disabled = false;
+    btn.textContent = state.startupEnabled
+      ? "Disable Start with Windows (System Tray)"
+      : "Enable Start with Windows (System Tray)";
+    if (info) {
+      info.textContent = state.startupEnabled
+        ? "Enabled — launches silently into your Windows system tray when you sign in."
+        : "Disabled — enable to auto-launch the tracker in the Windows system tray on login.";
+    }
+  } catch {
+    // Ignore if unavailable
   }
 }
 
@@ -2276,6 +2311,46 @@ function wireEvents() {
       btn.textContent = "Fetch Steam Achievements";
     }
   });
+  document.getElementById("btn-hero-set-icon").addEventListener("click", () => {
+    if (!/^\d+$/.test(state.achGameFilter)) return;
+    const inp = document.getElementById("hero-icon-file");
+    if (inp) {
+      inp.value = "";
+      inp.click();
+    }
+  });
+  document.getElementById("hero-icon-file").addEventListener("change", (e) => {
+    if (!/^\d+$/.test(state.achGameFilter)) return;
+    const gid = Number(state.achGameFilter);
+    const input = e.currentTarget;
+    const file = input.files && input.files[0];
+    if (!file) return;
+    if (file.size > 2 * 1024 * 1024) {
+      showToast("Cover icon must be 2 MB or smaller (PNG, JPEG, WebP, or GIF).", false);
+      input.value = "";
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = async () => {
+      try {
+        await postAction("/api/actions/set-game-icon", {
+          game_id: gid,
+          data_base64: String(reader.result || ""),
+        });
+        showToast("Updated custom cover icon.", true);
+        await refresh({ forceAchievements: true });
+      } catch (err) {
+        showToast(err.message, false);
+      } finally {
+        input.value = "";
+      }
+    };
+    reader.onerror = () => {
+      showToast("Could not read selected image file.", false);
+      input.value = "";
+    };
+    reader.readAsDataURL(file);
+  });
   document.getElementById("btn-hero-category").addEventListener("click", async (e) => {
     if (!/^\d+$/.test(state.achGameFilter)) return;
     const gid = Number(state.achGameFilter);
@@ -2307,6 +2382,25 @@ function wireEvents() {
       showToast(msg, true);
       await refresh();
     } catch (err) {
+      showToast(err.message, false);
+    }
+  });
+  document.getElementById("btn-toggle-startup").addEventListener("click", async (e) => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    const nextEnabled = !state.startupEnabled;
+    try {
+      const res = await postAction("/api/actions/set-startup", { enabled: nextEnabled });
+      state.startupEnabled = Boolean(res.enabled);
+      showToast(
+        state.startupEnabled
+          ? "Enabled Start with Windows (System Tray)."
+          : "Disabled Start with Windows.",
+        true
+      );
+      await loadStartupStatus();
+    } catch (err) {
+      btn.disabled = false;
       showToast(err.message, false);
     }
   });
@@ -2423,6 +2517,14 @@ function wireEvents() {
   });
   document.getElementById("ach-status-filter").addEventListener("change", (e) => {
     state.achStatusFilter = e.target.value;
+    reloadAchievements();
+  });
+  document.getElementById("ach-grade-filter").addEventListener("change", (e) => {
+    state.achGradeFilter = e.target.value;
+    reloadAchievements();
+  });
+  document.getElementById("ach-hidden-filter").addEventListener("change", (e) => {
+    state.achHiddenFilter = e.target.value;
     reloadAchievements();
   });
   document.getElementById("ach-sort-filter").addEventListener("change", (e) => {
@@ -2880,6 +2982,32 @@ function wireEvents() {
     } catch (err) {
       if (info) info.textContent = err.message;
       showToast(err.message, false);
+    }
+  });
+
+  document.getElementById("btn-match-psn-catalog").addEventListener("click", async (e) => {
+    const btn = e.currentTarget;
+    const info = document.getElementById("psn-lookup-info");
+    btn.disabled = true;
+    btn.textContent = "Matching PSN...";
+    if (info) info.textContent = "Auto-matching played games without PSN trophies (this may take a moment)...";
+    try {
+      const res = await postAction("/api/actions/match-psn-catalog", {
+        played_only: true,
+        cache_icons: true,
+      });
+      const msg =
+        `PSN Auto-Match: checked ${res.checked} game(s), matched ${res.matched}, ` +
+        `imported ${res.definitions_imported} trophies, ${res.icons_downloaded} icons cached (${res.unmatched} unmatched).`;
+      if (info) info.textContent = msg;
+      showToast(msg, res.matched > 0 || res.checked === 0);
+      await refresh({ forceAchievements: true });
+    } catch (err) {
+      if (info) info.textContent = err.message;
+      showToast(err.message, false);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "Auto-Match PSN Trophies (Played Games)";
     }
   });
 

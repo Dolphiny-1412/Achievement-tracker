@@ -472,3 +472,29 @@ def sync_game_icons(
         already_set=already_set,
         failed=failed,
     )
+
+
+def save_custom_game_icon(
+    conn: sqlite3.Connection,
+    game_id: int,
+    image_bytes: bytes,
+    *,
+    cache_dir: Path,
+) -> str:
+    """Validate and save a user-selected raster image (PNG/JPEG/WebP/GIF) as a game's cover icon."""
+    if not image_bytes:
+        raise ValueError("image file is empty")
+    if len(image_bytes) > MAX_ICON_BYTES:
+        raise ValueError(f"image exceeds maximum size ({MAX_ICON_BYTES // (1024 * 1024)} MiB)")
+    ext = detect_image_ext(image_bytes)
+    if ext is None:
+        raise ValueError("unsupported image format (use PNG, JPEG, WebP, or GIF)")
+    content_hash = hashlib.sha256(image_bytes).hexdigest()
+    rel = _save_icon_bytes(image_bytes, key=f"custom:{game_id}:{content_hash}", cache_dir=cache_dir)
+    if rel is None:
+        raise ValueError("could not write custom icon to local cache")
+    with transaction(conn):
+        cur = conn.execute("UPDATE games SET icon_path = ? WHERE id = ?", (rel, game_id))
+        if cur.rowcount == 0:
+            raise ValueError(f"no game with id {game_id}")
+    return rel
