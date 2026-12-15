@@ -1321,6 +1321,11 @@ function buildAchievementCard(u) {
   if (u.is_hidden) {
     meta.appendChild(el("span", "Hidden", "badge hidden-badge"));
   }
+  if (u.missable) {
+    const mBadge = el("span", "Missable", "badge missable-badge");
+    mBadge.title = "Flagged as missable — check requirements before advancing past points of no return";
+    meta.appendChild(mBadge);
+  }
   if (typeof u.rarity_percent === "number") {
     const pct = u.rarity_percent;
     const tier = pct < 5 ? "ultra" : pct < 15 ? "very-rare" : pct < 35 ? "rare" : "common";
@@ -1365,6 +1370,9 @@ function buildAchievementCard(u) {
       const howBox = el("div", null, "small ach-how-note");
       howBox.appendChild(el("span", isUnlocked ? "How earned:" : "How to earn:", "ach-how-label"));
       howBox.appendChild(document.createTextNode(u.how_to_earn));
+      if (u.how_to_earn_source && u.how_to_earn_source !== "user") {
+        howBox.appendChild(el("div", `Credit: ${u.how_to_earn_source}`, "ach-how-credit"));
+      }
       body.appendChild(howBox);
     }
   }
@@ -1819,9 +1827,10 @@ function renderAchievementModal() {
           howSrcEl.textContent =
             u.how_to_earn_source === "user"
               ? "Saved personal note (stored locally)"
-              : `Source: ${u.how_to_earn_source} (cached locally for offline viewing)`;
+              : `Credit: ${u.how_to_earn_source} (cached locally for offline viewing)`;
         } else {
-          howSrcEl.textContent = "Click Fetch Guide to pull a walkthrough for this game, or Edit Note to write your own.";
+          howSrcEl.textContent =
+            "Click Fetch Guide to check PowerPyx & Steam Community guides (with uploader credit + missable flags), or Edit Note to write your own.";
         }
       }
       if (howInputEl) {
@@ -2756,15 +2765,16 @@ function wireEvents() {
     btn.textContent = "Fetching Guide...";
     try {
       const res = await postAction("/api/actions/fetch-game-guides", { game_id: gid });
-      if (res.matched > 0) {
+      if (res.matched > 0 || res.missable_marked > 0) {
+        const missNote = res.missable_marked > 0 ? `, ${res.missable_marked} missable flagged` : "";
         showToast(
-          `Cached how-to-earn descriptions for ${res.matched} achievement(s) (${res.source_label || "Guide"}).`,
+          `Cached requirements for ${res.matched} achievement(s)${missNote} · Credit: ${res.source_label || "Guide"}.`,
           true
         );
         await refresh({ forceAchievements: true });
       } else {
         showToast(
-          `No matching trophy guide found online for "${res.game_name}". You can still add personal notes in any achievement card.`,
+          `No matching PowerPyx or Steam Community guide found for "${res.game_name}". You can still add personal notes in any achievement card.`,
           false
         );
       }
@@ -3488,21 +3498,32 @@ function wireEvents() {
         achievement_id: targetAid,
       });
       if (state.modalAch && state.modalAch.achievement_id === targetAid) {
+        if (res.achievement_missable) {
+          state.modalAch.missable = true;
+        }
         if (res.achievement_how_to_earn) {
           state.modalAch.how_to_earn = res.achievement_how_to_earn;
           state.modalAch.how_to_earn_source = res.achievement_how_to_earn_source;
           renderAchievementModal();
         } else if (srcEl) {
+          if (res.achievement_missable) renderAchievementModal();
           srcEl.textContent =
             res.matched > 0
-              ? `Matched ${res.matched} other achievement(s) from ${res.guide_title || "guide"}, but no separate entry for this one — click Edit Note to write your own.`
-              : `No matching trophy guide found online for "${res.game_name}". Click Edit Note to add your own.`;
+              ? `Matched ${res.matched} other achievement(s) (${res.source_label || "guide"}), but no separate entry for this one — click Edit Note to write your own.`
+              : `No matching PowerPyx or Steam Community guide found for "${res.game_name}". Click Edit Note to add your own.`;
         }
       }
-      if (res.matched > 0) {
-        showToast(`Loaded how-to-earn guide for ${res.matched} achievement(s) in ${res.game_name}.`, true);
+      if (res.matched > 0 || res.missable_marked > 0) {
+        const missNote = res.missable_marked > 0 ? ` (${res.missable_marked} missable)` : "";
+        showToast(
+          `Loaded guide for ${res.matched} achievement(s)${missNote} in ${res.game_name} · Credit: ${res.source_label || "Guide"}.`,
+          true
+        );
       } else {
-        showToast(`No trophy guide found online for "${res.game_name}". Click Edit Note to write your own.`, false);
+        showToast(
+          `No PowerPyx or Steam Community guide found for "${res.game_name}". Click Edit Note to write your own.`,
+          false
+        );
       }
       await refresh({ forceAchievements: true });
     } catch (err) {

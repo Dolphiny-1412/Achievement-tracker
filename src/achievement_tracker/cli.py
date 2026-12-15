@@ -55,6 +55,7 @@ from .discovery import (
 )
 from .game_icons import sync_game_icons
 from .gog_local import GogLocalError, sync_gog_local_achievements
+from .guides import sync_how_to_earn_for_game
 from .hints import (
     HintError,
     UnknownAchievementError,
@@ -361,6 +362,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--game", help="only this game (name or alias)")
     p.add_argument("--offline", action="store_true", help="skip remote HTTPS downloads (use only local .exe and Steam cache)")
     p.add_argument("--force", action="store_true", help="re-fetch icons even if already cached")
+
+    p = sub.add_parser("sync-guides", help="fetch PowerPyx & Steam Community achievement guides (requirements, missables, author credit)")
+    p.add_argument("--game", help="only this game (name or alias)")
+    p.add_argument("--steam-only", action="store_true", help="skip PowerPyx and check Steam Community guides directly")
+    p.add_argument("--limit", type=int, default=15, help="maximum games to scan when --game is omitted (default: 15)")
 
     p = sub.add_parser("build-portable", help="build a self-contained portable Windows folder for a USB drive")
     p.add_argument("output_dir", type=Path, help="destination folder (e.g. dist\\AchievementTracker-Portable or E:\\AchievementTracker)")
@@ -2291,6 +2297,60 @@ def _cmd_sync_playtime(_args, db_path: Path, _factory) -> int:
     return 0
 
 
+def _cmd_sync_guides(args, db_path: Path, _factory) -> int:
+    conn = open_database(db_path)
+    try:
+        if args.game:
+            game = find_game(conn, args.game)
+            if game is None:
+                raise RegistryError(f"no game named {args.game!r}")
+            target_ids = [game.id]
+        else:
+            lim = max(1, int(args.limit or 15))
+            rows = conn.execute(
+                """
+                SELECT g.id
+                FROM games g
+                JOIN achievements a ON a.game_id = g.id
+                WHERE g.category = 'game'
+                GROUP BY g.id
+                HAVING SUM(CASE WHEN a.how_to_earn IS NULL OR trim(a.how_to_earn) = '' THEN 1 ELSE 0 END) > 0
+                ORDER BY COUNT(a.id) DESC, g.name ASC
+                LIMIT ?
+                """,
+                (lim,),
+            ).fetchall()
+            target_ids = [int(r["id"]) for r in rows]
+
+        total_matched = 0
+        total_miss = 0
+        games_enriched = 0
+        for gid in target_ids:
+            gs = sync_how_to_earn_for_game(
+                conn,
+                gid,
+                prefer_steam_community=bool(args.steam_only),
+            )
+            if gs.matched > 0 or gs.missable_marked > 0:
+                games_enriched += 1
+                total_matched += gs.matched
+                total_miss += gs.missable_marked
+                miss_txt = f", {gs.missable_marked} missable" if gs.missable_marked else ""
+                print(
+                    f"  {gs.game_name}: {gs.matched} achievement(s){miss_txt} — {gs.source_label}",
+                    flush=True,
+                )
+            elif args.game:
+                print(f"  {gs.game_name}: no matching PowerPyx or Steam Community guide found")
+        print(
+            f"guides synced: {games_enriched}/{len(target_ids)} game(s) enriched, "
+            f"{total_matched} achievement(s) updated, {total_miss} missable flagged"
+        )
+    finally:
+        conn.close()
+    return 0
+
+
 _COMMANDS = {
     "add-game": _cmd_add_game,
     "link-game": _cmd_link_game,
@@ -2330,6 +2390,7 @@ _COMMANDS = {
     "hints": _cmd_hints,
     "sync-icons": _cmd_sync_icons,
     "sync-game-icons": _cmd_sync_game_icons,
+    "sync-guides": _cmd_sync_guides,
     "build-portable": _cmd_build_portable,
     "connector": _cmd_connector,
     "test-notify": _cmd_test_notify,

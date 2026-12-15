@@ -211,3 +211,117 @@ def test_server_guide_and_how_to_earn_endpoints(
         srv.shutdown()
         srv.server_close()
         thread.join(timeout=5)
+
+
+SAMPLE_STEAM_LIST_HTML = """
+<div class="workshopItem">
+  <a href="https://steamcommunity.com/sharedfiles/filedetails/?id=11111" data-publishedfileid="11111">
+    <div class="workshopItemTitle">Interactive Map</div>
+  </a>
+</div>
+<div class="workshopItem">
+  <a href="https://steamcommunity.com/sharedfiles/filedetails/?id=2881385189" data-publishedfileid="2881385189">
+    <div class="workshopItemTitle">SIGNALIS 100% Achievement Guide</div>
+  </a>
+</div>
+"""
+
+SAMPLE_STEAM_GUIDE_HTML = """
+<div class="workshopItemTitle">SIGNALIS 100% Achievement Guide</div>
+<div class="creatorsBlock">
+  <div class="friendBlockContent">BunnyBot 5000<br><span class="friendSmallText">Offline</span></div>
+</div>
+<div class="subSection detailBox">
+  <div class="subSectionTitle">Story Achievements</div>
+  <div class="subSectionDesc">
+    These achievements are unlocked via story progression and cannot be missed.
+    <b>SYNCHRONIZITÄT</b><br>How to: Finish the prologue and begin Part 1. Not missable.
+  </div>
+</div>
+<div class="subSection detailBox">
+  <div class="subSectionTitle">Missable Achievements</div>
+  <div class="subSectionDesc">
+    <b>EINHORN</b><br>How to: Collect the 12mm Einhorn revolver in the safe before leaving Nowhere.
+    <b>UBERLEBEN</b><br>How to: Finish the game on Survival difficulty with classic inventory.
+  </div>
+</div>
+"""
+
+
+def test_steam_community_guide_fallback_credits_uploader_and_flags_missables(tmp_path: Path) -> None:
+    from achievement_tracker.guides import (
+        _section_title_is_missable,
+        _text_indicates_missable,
+        extract_steam_guide_credit,
+        parse_steam_guide_html,
+        parse_steam_guide_list_html,
+    )
+    from achievement_tracker.registry import set_external_id
+
+    # Verify missable negation safety
+    assert _section_title_is_missable("Missable Achievements") is True
+    assert _section_title_is_missable("Non-Missable Story Achievements") is False
+    assert _text_indicates_missable("[Missable] Collect before the final boss.") is True
+    assert _text_indicates_missable("This achievement cannot be missed during the story.") is False
+    assert _text_indicates_missable("Not missable — unlocks automatically.") is False
+
+    # Verify guide ranking prefers 100% Achievement Guide over Interactive Map
+    ranked = parse_steam_guide_list_html(SAMPLE_STEAM_LIST_HTML)
+    assert ranked[0] == ("2881385189", "SIGNALIS 100% Achievement Guide")
+
+    gtitle, author = extract_steam_guide_credit(SAMPLE_STEAM_GUIDE_HTML)
+    assert gtitle == "SIGNALIS 100% Achievement Guide"
+    assert author == "BunnyBot 5000"
+
+    entries, missables = parse_steam_guide_html(
+        SAMPLE_STEAM_GUIDE_HTML,
+        ["SYNCHRONIZITÄT", "EINHORN", "UBERLEBEN"],
+    )
+    assert "Finish the prologue" in entries["SYNCHRONIZITÄT"]
+    assert "12mm Einhorn revolver" in entries["EINHORN"]
+    assert "einhorn" in missables
+    assert "uberleben" in missables
+    assert "synchronizitat" not in missables
+
+    # Full DB fallback flow: PowerPyx returns [], Steam Community Guide fills requirements + missables + credit
+    conn = open_database(tmp_path / "steam_guides.db")
+    try:
+        gid = add_game(conn, "SIGNALIS")
+        set_external_id(conn, gid, "steam", "1262350")
+        record_imported_achievements(
+            conn,
+            game_id=gid,
+            items=[
+                ImportedAchievement("steam_1262350_A", "SYNCHRONIZITÄT", "Receive an important message.", False, platform="steam"),
+                ImportedAchievement("steam_1262350_B", "EINHORN", "Rule of Six.", False, platform="steam"),
+                ImportedAchievement("steam_1262350_C", "UBERLEBEN", "Survive.", False, platform="steam"),
+            ],
+            source="platform_import",
+            origin="platform_import",
+            verification_level="platform_verified",
+            adapter_id="steam",
+        )
+
+        class FakeMixedFetcher:
+            def get(self, url: str, *, timeout: float = 15.0) -> HttpResponse:
+                if "powerpyx.com" in url:
+                    return HttpResponse(200, b"[]")
+                if "/app/1262350/guides/" in url:
+                    return HttpResponse(200, SAMPLE_STEAM_LIST_HTML.encode("utf-8"))
+                if "id=2881385189" in url:
+                    return HttpResponse(200, SAMPLE_STEAM_GUIDE_HTML.encode("utf-8"))
+                return HttpResponse(404, b"")
+
+        res = sync_how_to_earn_for_game(conn, gid, fetcher=FakeMixedFetcher())
+        assert res.matched == 3
+        assert res.missable_marked == 2
+        assert res.guide_author == "BunnyBot 5000"
+        assert res.source_label == 'Steam Community Guide by BunnyBot 5000 ("SIGNALIS 100% Achievement Guide")'
+
+        # Verify missable filter on build_achievements
+        miss_view = build_achievements(conn, game_id=gid, hidden="missable")["catalog"]
+        assert {a["title"] for a in miss_view} == {"EINHORN", "UBERLEBEN"}
+        assert all(a["missable"] is True for a in miss_view)
+        assert all("BunnyBot 5000" in (a["how_to_earn_source"] or "") for a in miss_view)
+    finally:
+        conn.close()

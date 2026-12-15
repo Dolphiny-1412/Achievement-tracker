@@ -1,13 +1,16 @@
-"""Achievement walkthrough / "How to earn" lookup and local storage.
+"""Achievement walkthrough, missable-flag detection, and uploader attribution.
 
 Provides:
-- Pure HTML parser for structured trophy-guide tables (e.g. PowerPyx WordPress
-  REST API posts) that extracts concise plain-text "How to earn" summaries.
-- Safe, explicit on-demand lookup against PowerPyx's public WordPress JSON API
-  (HTTPS only, strict host allowlist, sequel-number matching guard, never
-  called automatically in the background).
-- Local persistence on ``achievements.how_to_earn`` / ``how_to_earn_source``
-  so guides work completely offline once fetched or edited by the player.
+- Pure HTML parsers for:
+  1. Structured trophy-guide tables (PowerPyx WordPress REST API posts), and
+  2. Steam Community Achievement Guides (``steamcommunity.com/app/<appid>/guides``
+     and ``steamcommunity.com/sharedfiles/filedetails/?id=<id>``), including
+     exact guide uploader attribution and missable-achievement detection.
+- Safe, explicit on-demand lookup (HTTPS only, strict host allowlist,
+  sequel-number matching guard, never called automatically in the background).
+- Local persistence on ``achievements.how_to_earn``,
+  ``achievements.how_to_earn_source`` (crediting the guide uploader), and
+  ``achievements.missable`` so everything works offline once cached.
 """
 
 from __future__ import annotations
@@ -16,8 +19,10 @@ import html
 import json
 import re
 import sqlite3
+import time
 import unicodedata
 from dataclasses import dataclass
+from typing import Sequence
 from urllib.parse import quote, urlencode, urlsplit
 
 from .adapters import AdapterError, HttpFetcher, UrllibFetcher
@@ -26,7 +31,21 @@ from .dedup import normalize_achievement_title
 from .hints import UnknownAchievementError
 
 POWERPYX_HOSTS = frozenset({"www.powerpyx.com", "powerpyx.com"})
+STEAM_COMMUNITY_HOSTS = frozenset({"steamcommunity.com"})
+GUIDE_ALLOWED_HOSTS = POWERPYX_HOSTS | STEAM_COMMUNITY_HOSTS
+
 _WP_POSTS_URL = "https://www.powerpyx.com/wp-json/wp/v2/posts"
+_STEAM_GUIDES_URL = "https://steamcommunity.com/app/{appid}/guides/"
+_STEAM_GUIDE_DETAIL_URL = "https://steamcommunity.com/sharedfiles/filedetails/?id={fid}"
+
+_STEAM_COMMUNITY_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
+}
 
 MAX_HOW_TO_EARN_CHARS = 600
 _GUIDE_SUMMARY_CHARS = 380
@@ -58,13 +77,55 @@ _BLOCK_BREAK_RE = re.compile(r"</?(?:p|div|li|br|ul|ol|h[1-6]|blockquote)\b[^>]*
 _TAG_RE = re.compile(r"<[^>]+>")
 _SPACE_RE = re.compile(r"\s+")
 
+# Steam Community HTML patterns
+_STEAM_GUIDE_ITEM_RE = re.compile(
+    r'data-publishedfileid="(\d+)".*?<div class="workshopItemTitle[^"]*">(.*?)</div>',
+    re.S | re.I,
+)
+_STEAM_GUIDE_TITLE_RE = re.compile(r'<div class="workshopItemTitle[^"]*">(.*?)</div>', re.S | re.I)
+_STEAM_GUIDE_AUTHOR_RE = re.compile(r'<div class="friendBlockContent">\s*([^<\r\n]+)', re.I)
+_STEAM_SUBSECTION_RE = re.compile(
+    r'<div class="subSectionTitle">(.*?)</div>.*?<div class="subSectionDesc">(.*?)</div>\s*</div>',
+    re.S | re.I,
+)
+_STEAM_BB_ROW_RE = re.compile(
+    r'<div class="bb_table_tr">(.*?)</div>\s*(?=<div class="bb_table_tr">|<div style="clear|</div>)',
+    re.S | re.I,
+)
+_STEAM_BB_CELL_RE = re.compile(r'<div class="bb_table_(?:td|th)">(.*?)</div>', re.S | re.I)
+_STEAM_ANCHOR_TAG_RE = re.compile(
+    r'<div class="bb_h[123]"[^>]*>(.*?)</div>|<h[1-6]\b[^>]*>(.*?)</h[1-6]>|<(?:b|strong)\b[^>]*>(.*?)</(?:b|strong)>',
+    re.S | re.I,
+)
+_STEAM_KEY_APPID_RE = re.compile(r"^steam[_:](\d+)[_:]", re.I)
+
+# Missable detection (negations stripped before checking positive markers)
+_MISSABLE_NEGATION_RE = re.compile(
+    r"\b(?:non[-\s]?missable|unmissable|not\s+(?:a\s+)?missable|"
+    r"(?:can(?:'t|not)|won'?t)\s+be\s+missed|"
+    r"(?:no|zero|0|none(?:\s+are)?|aren'?t|are\s+not)\s+missable|"
+    r"missable\s*[:\-]\s*(?:no|none|0|false))\b",
+    re.I,
+)
+_MISSABLE_POS_RE = re.compile(
+    r"(?:[\[\(]\s*(?:highly\s+|potentially\s+|very\s+|easily\s+)?missable\b"
+    r"|\bmissable\s*[:\-]\s*(?:yes|true)\b"
+    r"|\b(?:highly|easily|potentially|very)\s+missable\b"
+    r"|\b(?:this|the)\s+(?:achievement|trophy)\s+is\s+(?:highly\s+|potentially\s+|very\s+)?missable\b"
+    r"|\b(?:can|could|may)\s+(?:easily\s+)?be\s+missed\b"
+    r"|\bmissable\s*[!])",
+    re.I,
+)
+
 
 @dataclass(frozen=True)
 class GuideFetchResult:
     guide_title: str
     guide_slug: str
     source_label: str
-    entries: dict[str, str]  # raw trophy title -> concise how-to-earn text
+    entries: dict[str, str]  # raw trophy/achievement title -> concise how-to-earn text
+    missable_titles: frozenset[str] = frozenset()  # normalized achievement titles marked missable
+    guide_author: str | None = None
 
 
 @dataclass(frozen=True)
@@ -75,6 +136,8 @@ class GuideSyncSummary:
     total_parsed: int
     guide_title: str | None
     source_label: str | None
+    missable_marked: int = 0
+    guide_author: str | None = None
 
 
 def _clean_game_title(name: str) -> str:
@@ -141,6 +204,30 @@ def _guide_title_matches_game(game_name: str, post_title: str) -> bool:
     return False
 
 
+def _section_title_is_missable(section_title: str) -> bool:
+    """Return True if a guide section heading explicitly groups missable achievements."""
+    clean = _SPACE_RE.sub(" ", section_title or "").strip()
+    if not clean or "missable" not in clean.lower():
+        return False
+    if _MISSABLE_NEGATION_RE.search(clean):
+        return False
+    return True
+
+
+def _text_indicates_missable(text: str) -> bool:
+    """Return True if an achievement's guide text explicitly marks it as missable."""
+    if not text or "miss" not in text.lower():
+        return False
+    scrubbed = _MISSABLE_NEGATION_RE.sub(" ", text)
+    if _MISSABLE_POS_RE.search(scrubbed):
+        return True
+    # Also catch short prefix labels like "Missable - Do X before leaving Chapter 2"
+    prefix = scrubbed.strip()[:56]
+    if re.match(r"^(?:⚠️\s*)?missable\b", prefix, re.I):
+        return True
+    return False
+
+
 def _trim_summary(text: str, max_chars: int = _GUIDE_SUMMARY_CHARS) -> str:
     clean = _SPACE_RE.sub(" ", text).strip()
     if len(clean) <= max_chars:
@@ -177,11 +264,12 @@ def _clean_guide_fragment(frag: str) -> str:
     return _trim_summary(joined)
 
 
-def parse_trophy_guide_html(html_text: str) -> dict[str, str]:
-    """Extract ``{trophy_title: how_to_earn_summary}`` from a trophy guide HTML body."""
+def parse_trophy_guide_details(html_text: str) -> tuple[dict[str, str], set[str]]:
+    """Extract ``({trophy_title: how_to_earn}, {normalized_missable_titles})`` from a PowerPyx guide."""
     if not html_text:
-        return {}
+        return {}, set()
     entries: dict[str, str] = {}
+    missables: set[str] = set()
     trs = _TR_RE.findall(html_text)
     for i in range(len(trs) - 1):
         body_row = trs[i + 1]
@@ -195,7 +283,9 @@ def parse_trophy_guide_html(html_text: str) -> dict[str, str]:
         title_lines = [ln.strip() for ln in title_cell.splitlines() if ln.strip()]
         if not title_lines:
             continue
-        title = _SPACE_RE.sub(" ", title_lines[0]).strip()
+        raw_first = _SPACE_RE.sub(" ", title_lines[0]).strip()
+        header_missable = _text_indicates_missable(title_cell)
+        title = re.sub(r"\s*[\[\(][^\]\)]*missable[^\]\)]*[\]\)]\s*", " ", raw_first, flags=re.I).strip()
         if not title or len(title) > 160:
             continue
 
@@ -204,11 +294,17 @@ def parse_trophy_guide_html(html_text: str) -> dict[str, str]:
         summary = _clean_guide_fragment(desc_html)
         if summary and title not in entries:
             entries[title] = summary
+            if header_missable or _text_indicates_missable(summary):
+                norm = normalize_achievement_title(title)
+                if norm:
+                    missables.add(norm)
 
     # Fallback for older guides (e.g. 2015 Bloodborne) that use <a name="slug"> or <a id="slug">
     # section anchors instead of trophy tables.
     if not entries:
-        anchors = list(re.finditer(r'<a\b[^>]*\b(?:name|id)\s*=\s*["\']([a-z0-9_-]{3,80})["\'][^>]*>', html_text, re.I))
+        anchors = list(
+            re.finditer(r'<a\b[^>]*\b(?:name|id)\s*=\s*["\']([a-z0-9_-]{3,80})["\'][^>]*>', html_text, re.I)
+        )
         for idx, m in enumerate(anchors):
             raw_slug = m.group(1)
             if raw_slug.lower() in {"top", "toc", "roadmap", "intro", "introduction", "comments"}:
@@ -220,6 +316,16 @@ def parse_trophy_guide_html(html_text: str) -> dict[str, str]:
             title = raw_slug.replace("_", " ").replace("-", " ").strip()
             if title and summary and len(summary) >= 24 and title not in entries:
                 entries[title] = summary
+                if _text_indicates_missable(summary):
+                    norm = normalize_achievement_title(title)
+                    if norm:
+                        missables.add(norm)
+    return entries, missables
+
+
+def parse_trophy_guide_html(html_text: str) -> dict[str, str]:
+    """Extract ``{trophy_title: how_to_earn_summary}`` from a trophy guide HTML body."""
+    entries, _ = parse_trophy_guide_details(html_text)
     return entries
 
 
@@ -316,7 +422,7 @@ def fetch_powerpyx_trophy_guide(
         return None
 
     content_html = str((post.get("content") or {}).get("rendered") or "")
-    entries = parse_trophy_guide_html(content_html)
+    entries, missables = parse_trophy_guide_details(content_html)
     if not entries:
         return None
     return GuideFetchResult(
@@ -324,7 +430,342 @@ def fetch_powerpyx_trophy_guide(
         guide_slug=str(post.get("slug") or ""),
         source_label="PowerPyx Trophy Guide",
         entries=entries,
+        missable_titles=frozenset(missables),
+        guide_author="PowerPyx",
     )
+
+
+# -- Steam Community Achievement Guides ---------------------------------------
+
+
+def _rank_steam_guide_candidate(title: str) -> int:
+    low = (title or "").lower()
+    score = 0
+    if "100%" in low or "100 %" in low:
+        score += 35
+    if "all achievement" in low or "achievement guide" in low or "achievements guide" in low:
+        score += 32
+    if "trophy guide" in low or "platinum" in low:
+        score += 24
+    if "achievement" in low or "acheivement" in low:
+        score += 14
+    if "complete" in low or "full guide" in low or "walkthrough" in low or "roadmap" in low:
+        score += 10
+    if "missable" in low:
+        score += 10
+    # Deprioritize single-topic / non-achievement-list guides
+    for penalty_kw, pts in (
+        ("speedrun", -22),
+        ("interactive map", -28),
+        ("tier list", -25),
+        ("wallpaper", -30),
+        ("console command", -20),
+        ("cheat", -20),
+        ("save file", -20),
+        ("100% save", -25),
+        ("ending", -6),
+    ):
+        if penalty_kw in low:
+            score += pts
+    return score
+
+
+def parse_steam_guide_list_html(html_text: str) -> list[tuple[str, str]]:
+    """Extract and rank ``(publishedfileid, guide_title)`` pairs from a Steam app guides page."""
+    if not html_text:
+        return []
+    seen: set[str] = set()
+    raw: list[tuple[int, int, str, str]] = []
+    for idx, (fid, raw_title) in enumerate(_STEAM_GUIDE_ITEM_RE.findall(html_text)):
+        if fid in seen:
+            continue
+        seen.add(fid)
+        title = _SPACE_RE.sub(" ", html.unescape(_TAG_RE.sub("", raw_title))).strip()
+        if not title:
+            continue
+        raw.append((_rank_steam_guide_candidate(title), -idx, fid, title))
+    raw.sort(reverse=True)
+    return [(fid, title) for _, _, fid, title in raw]
+
+
+def extract_steam_guide_credit(html_text: str) -> tuple[str, str]:
+    """Return ``(guide_title, author_credit)`` from a Steam Community guide detail page."""
+    m_title = _STEAM_GUIDE_TITLE_RE.search(html_text or "")
+    guide_title = (
+        _SPACE_RE.sub(" ", html.unescape(_TAG_RE.sub("", m_title.group(1)))).strip()
+        if m_title
+        else "Steam Community Achievement Guide"
+    )
+    authors: list[str] = []
+    for raw_author in _STEAM_GUIDE_AUTHOR_RE.findall(html_text or ""):
+        clean_a = _SPACE_RE.sub(" ", html.unescape(raw_author)).strip()
+        if clean_a and clean_a not in authors:
+            authors.append(clean_a)
+    if not authors:
+        author_credit = "Steam Community Contributor"
+    elif len(authors) <= 3:
+        author_credit = ", ".join(authors)
+    else:
+        author_credit = f"{', '.join(authors[:2])} + {len(authors) - 2} co-authors"
+    return guide_title, author_credit
+
+
+def _match_known_title(candidate: str, known_by_norm: dict[str, str], *, allow_short: bool = False) -> str | None:
+    """Match a heading/cell label from a Steam guide to one of the game's known achievement titles."""
+    clean = _SPACE_RE.sub(" ", html.unescape(candidate or "")).strip()
+    if not clean or len(clean) > 180:
+        return None
+    # Strip leading numbering ("1. ", "#3 - ") and trailing tags ("[Missable]", "(Hidden)")
+    variants = [clean]
+    no_num = re.sub(r"^(?:#?\d{1,3}[\.\)\-:]\s+)", "", clean).strip()
+    if no_num and no_num != clean:
+        variants.append(no_num)
+    for base in list(variants):
+        no_tag = re.sub(r"\s*[\[\(][^\]\)]{1,40}[\]\)]\s*$", "", base).strip()
+        if no_tag and no_tag != base:
+            variants.append(no_tag)
+        for sep in (" — ", " – ", " - ", ": "):
+            if sep in base:
+                left = base.split(sep, 1)[0].strip()
+                if left:
+                    variants.append(left)
+    for v in variants:
+        norm = normalize_achievement_title(v)
+        if not norm:
+            continue
+        if not allow_short and len(norm) < 3:
+            continue
+        if norm in known_by_norm:
+            return known_by_norm[norm]
+    return None
+
+
+def parse_steam_guide_html(
+    html_text: str,
+    known_titles: Sequence[str],
+) -> tuple[dict[str, str], set[str]]:
+    """Extract ``({canonical_title: how_to_earn}, {normalized_missable_titles})`` from a Steam guide page."""
+    if not html_text or not known_titles:
+        return {}, set()
+
+    known_by_norm: dict[str, str] = {}
+    for t in known_titles:
+        norm = normalize_achievement_title(t)
+        if norm and norm not in known_by_norm:
+            known_by_norm[norm] = t
+    if not known_by_norm:
+        return {}, set()
+
+    sections: list[tuple[str, str]] = []
+    for raw_st, raw_sd in _STEAM_SUBSECTION_RE.findall(html_text):
+        st = _SPACE_RE.sub(" ", html.unescape(_TAG_RE.sub(" ", raw_st))).strip()
+        sections.append((st, raw_sd))
+    if not sections:
+        sections = [("", html_text)]
+
+    entries: dict[str, str] = {}
+    missables: set[str] = set()
+
+    def _record(title: str, summary: str, is_missable: bool) -> None:
+        norm = normalize_achievement_title(title)
+        if not norm:
+            return
+        if is_missable:
+            missables.add(norm)
+        clean_s = _trim_summary(summary)
+        if len(clean_s) < 6:
+            return
+        # Prefer the richer explanation if matched across multiple passes
+        prev = entries.get(title)
+        if prev is None or len(clean_s) > len(prev) + 20:
+            entries[title] = clean_s
+
+    for sec_title, sec_html in sections:
+        sec_missable = _section_title_is_missable(sec_title)
+
+        # Strategy A: The section title itself is an achievement title
+        matched_sec = _match_known_title(sec_title, known_by_norm, allow_short=True)
+        if matched_sec:
+            summary = _clean_guide_fragment(sec_html)
+            if summary:
+                _record(
+                    matched_sec,
+                    summary,
+                    sec_missable or _text_indicates_missable(sec_title) or _text_indicates_missable(summary),
+                )
+            continue
+
+        # Strategy B: Steam BBCode tables (<div class="bb_table_tr">)
+        for row_html in _STEAM_BB_ROW_RE.findall(sec_html):
+            cells = _STEAM_BB_CELL_RE.findall(row_html)
+            if len(cells) < 2:
+                continue
+            cell_texts = [_clean_guide_fragment(c) for c in cells]
+            matched_idx: int | None = None
+            matched_title: str | None = None
+            for ci, ct in enumerate(cell_texts):
+                # Check first line of cell too (tables often have Title\nOfficial Description)
+                raw_lines = [
+                    _SPACE_RE.sub(" ", html.unescape(_TAG_RE.sub(" ", ln))).strip()
+                    for ln in re.sub(r"<br\s*/?>", "\n", cells[ci], flags=re.I).splitlines()
+                ]
+                for probe in ([raw_lines[0]] if raw_lines else []) + [ct]:
+                    hit = _match_known_title(probe, known_by_norm)
+                    if hit:
+                        matched_idx = ci
+                        matched_title = hit
+                        break
+                if matched_title:
+                    break
+            if matched_title is None or matched_idx is None:
+                continue
+            other_cells = [ct for ci, ct in enumerate(cell_texts) if ci != matched_idx and ct]
+            body_text = " — ".join(other_cells) if other_cells else ""
+            row_full = " ".join(c for c in cell_texts if c)
+            if body_text:
+                _record(
+                    matched_title,
+                    body_text,
+                    sec_missable or _text_indicates_missable(row_full),
+                )
+
+        # Strategy C: BBCode headings (<div class="bb_h1|2|3">) & bold anchors (<b>Title</b>)
+        hits: list[tuple[int, int, str, str, bool]] = []
+        for m in _STEAM_ANCHOR_TAG_RE.finditer(sec_html):
+            inner = m.group(1) or m.group(2) or m.group(3) or ""
+            is_heading = m.group(1) is not None or m.group(2) is not None
+            label = _SPACE_RE.sub(" ", html.unescape(_TAG_RE.sub(" ", inner))).strip()
+            matched = _match_known_title(label, known_by_norm, allow_short=is_heading)
+            if matched:
+                hits.append((m.start(), m.end(), matched, label, is_heading))
+            elif is_heading and hits:
+                # Non-achievement bb_h* heading acts as a section boundary for the previous hit
+                hits.append((m.start(), m.end(), "", label, True))
+
+        for i, (st_pos, end_pos, matched_title, raw_label, _is_h) in enumerate(hits):
+            if not matched_title:
+                continue
+            next_start = hits[i + 1][0] if i + 1 < len(hits) else len(sec_html)
+            chunk = sec_html[end_pos : min(next_start, end_pos + 2500)]
+            summary = _clean_guide_fragment(chunk)
+            # Some guides put "How to: ..." right inside the same line after a separator
+            if not summary:
+                for sep in (" — ", " – ", " - ", ": "):
+                    if sep in raw_label:
+                        tail = raw_label.split(sep, 1)[1].strip()
+                        if len(tail) >= 12:
+                            summary = _trim_summary(tail)
+                            break
+            if summary:
+                _record(
+                    matched_title,
+                    summary,
+                    sec_missable or _text_indicates_missable(raw_label) or _text_indicates_missable(summary),
+                )
+
+    return entries, missables
+
+
+def _steam_get_html(url: str, fetcher: HttpFetcher) -> str | None:
+    parts = urlsplit(url)
+    if parts.scheme != "https" or (parts.hostname or "").lower() not in STEAM_COMMUNITY_HOSTS:
+        raise AdapterError(f"refusing request to disallowed URL host: {parts.hostname!r}")
+    resp = fetcher.get(url, timeout=15.0)
+    if resp.status != 200:
+        return None
+    return resp.body.decode("utf-8", errors="replace")
+
+
+def fetch_steam_community_guide(
+    steam_appid: str,
+    known_titles: Sequence[str],
+    *,
+    fetcher: HttpFetcher | None = None,
+    max_guides_to_try: int = 3,
+    polite_delay: float = 0.75,
+) -> GuideFetchResult | None:
+    """Search Steam Community Achievement Guides for ``steam_appid`` and credit the uploader."""
+    clean_appid = str(steam_appid or "").strip()
+    if not clean_appid.isdigit() or not known_titles:
+        return None
+
+    use_delay = fetcher is None and polite_delay > 0
+    http = fetcher or UrllibFetcher(
+        allowed_hosts=STEAM_COMMUNITY_HOSTS,
+        extra_headers=_STEAM_COMMUNITY_HEADERS,
+    )
+
+    base = _STEAM_GUIDES_URL.format(appid=clean_appid)
+    candidates: list[tuple[str, str]] = []
+    for query in (
+        "browsefilter=toprated&browsesort=toprated&requiredtags[]=Achievements&requiredtags[]=English&p=1",
+        "browsefilter=toprated&browsesort=toprated&requiredtags[]=Achievements&p=1",
+    ):
+        try:
+            list_html = _steam_get_html(f"{base}?{query}", http)
+        except AdapterError:
+            list_html = None
+        if list_html:
+            candidates = parse_steam_guide_list_html(list_html)
+            if candidates:
+                break
+        if use_delay:
+            time.sleep(polite_delay)
+
+    if not candidates:
+        return None
+
+    best_result: GuideFetchResult | None = None
+    good_enough = max(4, int(len(known_titles) * 0.45))
+
+    for fid, _list_title in candidates[: max(1, max_guides_to_try)]:
+        if use_delay:
+            time.sleep(polite_delay)
+        try:
+            detail_html = _steam_get_html(_STEAM_GUIDE_DETAIL_URL.format(fid=fid), http)
+        except AdapterError:
+            continue
+        if not detail_html:
+            continue
+        entries, missables = parse_steam_guide_html(detail_html, known_titles)
+        if not entries and not missables:
+            continue
+        guide_title, author_credit = extract_steam_guide_credit(detail_html)
+        source_label = f'Steam Community Guide by {author_credit} ("{guide_title}")'
+        res = GuideFetchResult(
+            guide_title=guide_title,
+            guide_slug=f"steam-guide-{fid}",
+            source_label=source_label,
+            entries=entries,
+            missable_titles=frozenset(missables),
+            guide_author=author_credit,
+        )
+        if best_result is None or (len(res.entries), len(res.missable_titles)) > (
+            len(best_result.entries),
+            len(best_result.missable_titles),
+        ):
+            best_result = res
+        if len(res.entries) >= good_enough:
+            break
+
+    return best_result
+
+
+def _resolve_steam_appid_for_game(conn: sqlite3.Connection, game_id: int) -> str | None:
+    row = conn.execute(
+        "SELECT external_id FROM game_external_ids WHERE game_id = ? AND platform = 'steam' LIMIT 1",
+        (game_id,),
+    ).fetchone()
+    if row and str(row["external_id"] or "").strip().isdigit():
+        return str(row["external_id"]).strip()
+    for arow in conn.execute(
+        "SELECT key FROM achievements WHERE game_id = ? AND lower(coalesce(platform, '')) = 'steam' LIMIT 10",
+        (game_id,),
+    ).fetchall():
+        m = _STEAM_KEY_APPID_RE.match(str(arow["key"] or ""))
+        if m:
+            return m.group(1)
+    return None
 
 
 def sync_how_to_earn_for_game(
@@ -332,15 +773,25 @@ def sync_how_to_earn_for_game(
     game_id: int,
     *,
     fetcher: HttpFetcher | None = None,
+    prefer_steam_community: bool = False,
 ) -> GuideSyncSummary:
-    """Fetch and cache 'How to earn' guide summaries for all matching achievements of ``game_id``."""
+    """Fetch and cache 'How to earn' walkthroughs + missable flags for ``game_id``.
+
+    Checks PowerPyx first (unless ``prefer_steam_community=True``), and whenever
+    PowerPyx does not cover the game or leaves achievements missing walkthrough /
+    missable info, automatically falls back to Steam Community Achievement Guides
+    and credits the guide uploader in ``how_to_earn_source``.
+    """
     grow = conn.execute("SELECT id, name FROM games WHERE id = ?", (game_id,)).fetchone()
     if grow is None:
         raise ValueError(f"no game with id {game_id}")
     game_name = str(grow["name"])
 
-    result = fetch_powerpyx_trophy_guide(game_name, fetcher=fetcher)
-    if result is None:
+    ach_rows = conn.execute(
+        "SELECT id, title, how_to_earn, how_to_earn_source, missable FROM achievements WHERE game_id = ?",
+        (game_id,),
+    ).fetchall()
+    if not ach_rows:
         return GuideSyncSummary(
             game_id=game_id,
             game_name=game_name,
@@ -348,48 +799,125 @@ def sync_how_to_earn_for_game(
             total_parsed=0,
             guide_title=None,
             source_label=None,
+            missable_marked=0,
+            guide_author=None,
         )
 
-    # Index parsed entries by normalized title for resilient cross-platform matching
-    by_norm: dict[str, str] = {}
-    for raw_title, summary in result.entries.items():
-        norm = normalize_achievement_title(raw_title)
-        if norm and norm not in by_norm:
-            by_norm[norm] = summary
+    known_titles = list(dict.fromkeys(str(r["title"] or "").strip() for r in ach_rows if str(r["title"] or "").strip()))
+    norm_to_rows: dict[str, list[sqlite3.Row]] = {}
+    for row in ach_rows:
+        norm = normalize_achievement_title(str(row["title"] or ""))
+        if norm:
+            norm_to_rows.setdefault(norm, []).append(row)
 
-    ach_rows = conn.execute(
-        "SELECT id, title, how_to_earn_source FROM achievements WHERE game_id = ?",
-        (game_id,),
-    ).fetchall()
+    results: list[GuideFetchResult] = []
+    if not prefer_steam_community:
+        pp = fetch_powerpyx_trophy_guide(game_name, fetcher=fetcher)
+        if pp is not None:
+            results.append(pp)
+
+    # Check how well PowerPyx covered the game's achievements
+    pp_covered: set[str] = set()
+    if results:
+        for raw_t in results[0].entries:
+            n = normalize_achievement_title(raw_t)
+            if n in norm_to_rows:
+                pp_covered.add(n)
+
+    # Fall back to Steam Community Achievement Guide whenever PowerPyx didn't cover the game
+    # or left >25% of achievements without requirements / uncertain missable status!
+    need_steam = (not results) or (len(norm_to_rows) > 0 and (len(pp_covered) / len(norm_to_rows)) < 0.75)
+    if need_steam:
+        steam_appid = _resolve_steam_appid_for_game(conn, game_id)
+        if steam_appid:
+            sc = fetch_steam_community_guide(steam_appid, known_titles, fetcher=fetcher)
+            if sc is not None:
+                results.append(sc)
+
+    if not results:
+        return GuideSyncSummary(
+            game_id=game_id,
+            game_name=game_name,
+            matched=0,
+            total_parsed=0,
+            guide_title=None,
+            source_label=None,
+            missable_marked=0,
+            guide_author=None,
+        )
+
+    # Merge entries (first source wins for overlapping titles, fallback fills missing ones)
+    merged_entries: dict[str, tuple[str, str]] = {}  # norm_title -> (text, source_label)
+    merged_missables: set[str] = set()
+    for res in results:
+        merged_missables.update(res.missable_titles)
+        for raw_title, summary in res.entries.items():
+            norm = normalize_achievement_title(raw_title)
+            if norm and norm not in merged_entries:
+                merged_entries[norm] = (summary, res.source_label)
 
     matched_titles: set[str] = set()
-    updates: list[tuple[str, str, int]] = []
-    for row in ach_rows:
-        # Never overwrite a player's own manual note!
-        if str(row["how_to_earn_source"] or "").lower() == "user":
-            continue
-        norm = normalize_achievement_title(str(row["title"] or ""))
-        if not norm:
-            continue
-        guide_text = by_norm.get(norm)
-        if guide_text:
-            updates.append((guide_text, result.source_label, int(row["id"])))
-            matched_titles.add(norm)
+    missable_titles_marked: set[str] = set()
+    guide_updates: list[tuple[str, str, int]] = []
+    missable_ids: list[tuple[int,]] = []
 
-    if updates:
+    for norm, rows in norm_to_rows.items():
+        entry_pair = merged_entries.get(norm)
+        is_miss = norm in merged_missables
+        for row in rows:
+            aid = int(row["id"])
+            if is_miss and not int(row["missable"] or 0):
+                missable_ids.append((aid,))
+                missable_titles_marked.add(norm)
+            # Never overwrite a player's own manual note!
+            if str(row["how_to_earn_source"] or "").lower() == "user":
+                continue
+            if entry_pair is not None:
+                guide_text, src_label = entry_pair
+                guide_updates.append((guide_text, src_label, aid))
+                matched_titles.add(norm)
+
+    if guide_updates or missable_ids:
         with transaction(conn):
-            conn.executemany(
-                "UPDATE achievements SET how_to_earn = ?, how_to_earn_source = ? WHERE id = ?",
-                updates,
-            )
+            if guide_updates:
+                conn.executemany(
+                    "UPDATE achievements SET how_to_earn = ?, how_to_earn_source = ? WHERE id = ?",
+                    guide_updates,
+                )
+            if missable_ids:
+                conn.executemany(
+                    "UPDATE achievements SET missable = 1 WHERE id = ?",
+                    missable_ids,
+                )
+
+    # Report the primary contributing guide (prefer whichever actually matched rows)
+    chosen = results[0]
+    if len(results) > 1 and not pp_covered:
+        chosen = results[1]
+    elif len(results) > 1:
+        # Both PowerPyx and Steam Community contributed
+        combined_title = f"{results[0].guide_title} + {results[1].guide_title}"
+        combined_src = f"{results[0].source_label} + {results[1].source_label}"
+        return GuideSyncSummary(
+            game_id=game_id,
+            game_name=game_name,
+            matched=len(matched_titles),
+            total_parsed=sum(len(r.entries) for r in results),
+            guide_title=combined_title,
+            source_label=combined_src,
+            missable_marked=len(missable_titles_marked),
+            guide_author=results[1].guide_author or results[0].guide_author,
+        )
 
     return GuideSyncSummary(
         game_id=game_id,
         game_name=game_name,
         matched=len(matched_titles),
-        total_parsed=len(result.entries),
-        guide_title=result.guide_title,
-        source_label=result.source_label,
+        total_parsed=len(chosen.entries),
+        guide_title=chosen.guide_title,
+        source_label=chosen.source_label,
+        missable_marked=len(missable_titles_marked),
+        guide_author=chosen.guide_author,
     )
 
 

@@ -883,6 +883,8 @@ def build_achievements(
         filtered = [x for x in filtered if bool(x.get("is_hidden"))]
     elif hidden == "visible":
         filtered = [x for x in filtered if not bool(x.get("is_hidden"))]
+    elif hidden == "missable":
+        filtered = [x for x in filtered if bool(x.get("missable"))]
     if group and group not in ("all", ""):
         want_grp = group.strip()
         if want_grp.lower() == "base":
@@ -2630,14 +2632,16 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     gs = sync_how_to_earn_for_game(conn, gid)
                     ach_how: str | None = None
                     ach_how_src: str | None = None
+                    ach_missable: bool | None = None
                     if isinstance(raw_aid, int) and not isinstance(raw_aid, bool) and raw_aid > 0:
                         arow = conn.execute(
-                            "SELECT how_to_earn, how_to_earn_source FROM achievements WHERE id = ?",
+                            "SELECT how_to_earn, how_to_earn_source, missable FROM achievements WHERE id = ?",
                             (raw_aid,),
                         ).fetchone()
                         if arow is not None:
                             ach_how = arow["how_to_earn"]
                             ach_how_src = arow["how_to_earn_source"]
+                            ach_missable = bool(arow["missable"])
                     self._send_json(
                         HTTPStatus.OK,
                         {
@@ -2646,10 +2650,13 @@ class DashboardHandler(BaseHTTPRequestHandler):
                             "game_name": gs.game_name,
                             "matched": gs.matched,
                             "total_parsed": gs.total_parsed,
+                            "missable_marked": gs.missable_marked,
                             "guide_title": gs.guide_title,
+                            "guide_author": gs.guide_author,
                             "source_label": gs.source_label,
                             "achievement_how_to_earn": ach_how,
                             "achievement_how_to_earn_source": ach_how_src,
+                            "achievement_missable": ach_missable,
                         },
                     )
                     return

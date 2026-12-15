@@ -42,9 +42,11 @@ class UrllibFetcher:
         allowed_hosts: frozenset[str] = frozenset(),
         *,
         allowed_suffixes: tuple[str, ...] = (),
+        extra_headers: dict[str, str] | None = None,
     ) -> None:
         self._allowed = allowed_hosts
         self._suffixes = allowed_suffixes
+        self._extra_headers = dict(extra_headers or {})
 
     def _host_ok(self, host: str | None) -> bool:
         if not host:
@@ -58,10 +60,12 @@ class UrllibFetcher:
         parts = urlsplit(url)
         if parts.scheme != "https" or not self._host_ok(parts.hostname):
             raise AdapterError(f"refusing request to disallowed URL host: {parts.hostname!r}")
+        headers = {"User-Agent": "AchievementTracker/0.1 (read-only)"}
+        headers.update(self._extra_headers)
         req = urllib.request.Request(
             url,
             method="GET",
-            headers={"User-Agent": "AchievementTracker/0.1 (read-only)"},
+            headers=headers,
         )
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
