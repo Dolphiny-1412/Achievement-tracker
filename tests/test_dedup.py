@@ -514,3 +514,70 @@ def test_default_game_sort_matches_psn_original_trophy_order(tmp_path: Path) -> 
     finally:
         conn.close()
 
+
+def test_ps4_and_ps5_multi_npwr_stacks_collapse_into_single_unified_trophies(tmp_path: Path) -> None:
+    db_path = tmp_path / "tracker.db"
+    conn = open_database(db_path)
+    try:
+        gid = add_game(conn, "Assassin's Creed Valhalla")
+        # PS4 trophy list (NPWR19842_00) — earned Bronze
+        record_imported_achievements(
+            conn,
+            game_id=gid,
+            items=[
+                ImportedAchievement("psn_NPWR19842_00_0", "Viking Legend", "Win every trophy.", False, platform="psn", grade="platinum"),
+                ImportedAchievement(
+                    "psn_NPWR19842_00_1",
+                    "The Saga Begins",
+                    "Complete the Prologue.",
+                    True,
+                    unlocked_at=datetime(2025, 1, 10, 12, 0, tzinfo=timezone.utc),
+                    platform="psn",
+                    grade="bronze",
+                ),
+            ],
+            source="platform_import",
+            origin="platform_import",
+            verification_level="platform_verified",
+            adapter_id="psn",
+        )
+        # PS5 trophy list (NPWR20954_00) — both locked
+        record_imported_achievements(
+            conn,
+            game_id=gid,
+            items=[
+                ImportedAchievement("psn_NPWR20954_00_0", "Viking Legend", "Win every trophy.", False, platform="psn", grade="platinum"),
+                ImportedAchievement("psn_NPWR20954_00_1", "The Saga Begins", "Complete the Prologue.", False, platform="psn", grade="bronze"),
+            ],
+            source="platform_import",
+            origin="platform_import",
+            verification_level="platform_verified",
+            adapter_id="psn",
+        )
+        # Steam achievement — also locked
+        record_imported_achievements(
+            conn,
+            game_id=gid,
+            items=[
+                ImportedAchievement("S_1", "The Saga Begins", "Complete the Prologue.", False, platform="steam"),
+            ],
+            source="platform_import",
+            origin="platform_import",
+            verification_level="platform_verified",
+            adapter_id="steam",
+        )
+
+        # Unified view collapses 5 raw rows -> 2 unique trophies (1 Platinum + 1 Bronze unlocked via PS4)
+        unified = build_achievements(conn, game_id=gid)
+        assert unified["catalog_total"] == 2
+        by_t = {a["title"]: a for a in unified["catalog"]}
+        assert by_t["Viking Legend"]["grade"] == "platinum"
+        assert by_t["The Saga Begins"]["unlocked"] is True
+        assert by_t["The Saga Begins"]["platforms"] == ["psn", "steam"]
+
+        # Single-platform PSN filter also deduplicates the PS4 + PS5 stack!
+        psn_only = build_achievements(conn, game_id=gid, platform="psn")
+        assert psn_only["catalog_total"] == 2
+    finally:
+        conn.close()
+

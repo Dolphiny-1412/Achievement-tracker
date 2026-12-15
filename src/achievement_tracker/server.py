@@ -728,7 +728,10 @@ def build_achievements(
                 sibling_plats.setdefault(skey, set()).add(sp)
                 if srow["unlocked_at"] is not None:
                     sibling_unlocked.setdefault(skey, set()).add(sp)
-        for p_item in prepared:
+        # Collapse multi-generation stacks within the filtered platform (e.g. PS4 + PS5 PSN lists)
+        # while still attaching sibling platform tags (e.g. Steam + PSN).
+        unified = deduplicate_catalog_rows(prepared)
+        for p_item in unified:
             plat = (str(p_item["platform"] or "").strip().lower()) or None
             if p_item["source"] == "platform_import" and p_item["game_id"] is not None and plat:
                 skey = (int(p_item["game_id"]), normalize_achievement_title(str(p_item["title"] or "")))
@@ -737,10 +740,6 @@ def build_achievements(
             else:
                 p_item["platforms"] = [plat] if plat else []
                 p_item["unlocked_platforms"] = [plat] if (plat and p_item["unlocked"]) else []
-            eff_g, eff_inf = effective_grade(p_item.get("grade"), p_item.get("rarity_percent"))
-            p_item["grade"] = eff_g
-            p_item["grade_inferred"] = eff_inf
-        unified = prepared
     else:
         unified = deduplicate_catalog_rows(prepared)
 

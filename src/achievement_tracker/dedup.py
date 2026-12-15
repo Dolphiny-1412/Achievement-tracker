@@ -24,7 +24,7 @@ import sqlite3
 import unicodedata
 from typing import Any, Mapping, Sequence
 
-_PUNCT_RE = re.compile(r"[^a-z0-9]+")
+_PUNCT_RE = re.compile(r"[^a-z0-9+]+")
 _GRADE_RANK = {"platinum": 0, "gold": 1, "silver": 2, "bronze": 3}
 
 
@@ -101,8 +101,19 @@ def _pick_primary_rank(row: Mapping[str, Any]) -> tuple[int, int, int, int, int]
     return (is_psn, has_grade, has_icon, is_unlocked, aid)
 
 
+def _catalog_list_id(row: Mapping[str, Any]) -> tuple[str, str]:
+    """Identify the specific trophy/achievement list so multi-gen stacks (PS4 + PS5) can unify
+    while distinct achievements within the same list never collapse."""
+    plat = str(row.get("platform") or "").strip().lower()
+    raw_key = str(row.get("key") or "").strip()
+    if plat == "psn" and raw_key.lower().startswith("psn_") and raw_key.count("_") >= 3:
+        np_id = "_".join(raw_key.split("_")[1:-1]).upper()
+        return (plat, np_id)
+    return (plat, "")
+
+
 def deduplicate_catalog_rows(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    """Collapse cross-platform ``platform_import`` duplicates into single unified items.
+    """Collapse cross-platform and multi-list (e.g. PS4 + PS5) ``platform_import`` duplicates.
 
     Each input mapping should contain at least ``id``/``achievement_id``,
     ``game_id``, ``source``, ``platform``, ``title``, and ``unlocked``/``unlocked_at``.
@@ -113,20 +124,20 @@ def deduplicate_catalog_rows(rows: Sequence[Mapping[str, Any]]) -> list[dict[str
     index_by_key: dict[tuple[int, str], list[int]] = {}
     # Map (game_id, article_stripped_title) -> list of group indices
     index_by_loose_title: dict[tuple[int, str], list[int]] = {}
-    # Map (game_id, norm_desc) -> list of group indices (for >=20-char descriptions)
+    # Map (game_id, norm_desc) -> list of group indices (for >=12-char descriptions)
     index_by_desc: dict[tuple[int, str], list[int]] = {}
     # Map (game_id, ach_key.casefold()) -> group index (only for platform_import)
     index_by_ach_key: dict[tuple[int, str], int] = {}
     deferred_connectors: list[dict[str, Any]] = []
 
-    def _try_place(cand_indices: Sequence[int], plat: str, item: dict[str, Any]) -> int | None:
+    def _try_place(
+        cand_indices: Sequence[int], list_id: tuple[str, str], item: dict[str, Any]
+    ) -> int | None:
         for gidx in cand_indices:
-            existing_plats = {
-                (str(x.get("platform") or "").strip().lower())
-                for x in groups[gidx]
-            }
-            # Only collapse across DIFFERENT platforms (never collapse two trophies on the same platform).
-            if plat not in existing_plats:
+            existing_lists = {_catalog_list_id(x) for x in groups[gidx]}
+            # Collapse across different platforms or distinct PSN trophy lists (e.g. PS4 + PS5),
+            # never collapsing two distinct achievements from the exact same catalog list.
+            if list_id not in existing_lists:
                 groups[gidx].append(item)
                 return gidx
         return None
@@ -142,10 +153,11 @@ def deduplicate_catalog_rows(rows: Sequence[Mapping[str, Any]]) -> list[dict[str
         gid = item.get("game_id")
         source = str(item.get("source") or "")
         plat = (str(item.get("platform") or "").strip().lower()) or None
+        list_id = _catalog_list_id(item)
         norm_title = normalize_achievement_title(str(item.get("title") or ""))
         loose_title = _strip_article(norm_title) if norm_title else ""
         norm_desc = normalize_achievement_title(str(item.get("description") or ""))
-        if len(norm_desc) < 20:
+        if len(norm_desc) < 12:
             norm_desc = ""
         raw_key = str(item.get("key") or "").strip().casefold()
 
@@ -153,11 +165,11 @@ def deduplicate_catalog_rows(rows: Sequence[Mapping[str, Any]]) -> list[dict[str
             gkey = (int(gid), norm_title)
             lkey = (int(gid), loose_title)
             dkey = (int(gid), norm_desc) if norm_desc else None
-            placed_idx = _try_place(index_by_key.get(gkey, ()), plat, item)
+            placed_idx = _try_place(index_by_key.get(gkey, ()), list_id, item)
             if placed_idx is None and loose_title:
-                placed_idx = _try_place(index_by_loose_title.get(lkey, ()), plat, item)
+                placed_idx = _try_place(index_by_loose_title.get(lkey, ()), list_id, item)
             if placed_idx is None and dkey is not None:
-                placed_idx = _try_place(index_by_desc.get(dkey, ()), plat, item)
+                placed_idx = _try_place(index_by_desc.get(dkey, ()), list_id, item)
             if placed_idx is None:
                 placed_idx = len(groups)
                 groups.append([item])
