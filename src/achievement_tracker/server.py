@@ -808,9 +808,7 @@ def build_achievements(
                 int(x["achievement_id"]),
             )
         )
-    else:
-        # Keep most recently unlocked first, and put PSN trophies (Platinum first) ahead of
-        # unpaired non-PSN achievements in the locked section so PSN stays in the primary position.
+    elif sort == "recent":
         unlocked_part = [x for x in filtered if x["unlocked"]]
         locked_part = [x for x in filtered if not x["unlocked"]]
         unlocked_part.sort(
@@ -826,6 +824,43 @@ def build_achievements(
             )
         )
         filtered = unlocked_part + locked_part
+    else:
+        def _psn_trophy_num(item: Mapping[str, Any]) -> int:
+            raw_key = str(item.get("key") or "")
+            if raw_key.lower().startswith("psn_") and "_" in raw_key:
+                tail = raw_key.rsplit("_", 1)[-1]
+                if tail.isdigit():
+                    return int(tail)
+            return 999999
+
+        if game_id is not None:
+            # Exact PSN / Original catalog order: Platinum #0 first, then official trophyId order
+            # (keeping unlocked & locked in-place just like PlayStation), followed by unpaired non-PSN items.
+            filtered.sort(
+                key=lambda x: (
+                    0 if str(x.get("platform") or "").strip().lower() == "psn" else 1,
+                    0 if str(x.get("grade") or "").strip().lower() == "platinum" else 1,
+                    _psn_trophy_num(x),
+                    int(x["achievement_id"]),
+                )
+            )
+        else:
+            unlocked_part = [x for x in filtered if x["unlocked"]]
+            locked_part = [x for x in filtered if not x["unlocked"]]
+            unlocked_part.sort(
+                key=lambda x: (str(x["unlocked_at"] or ""), int(x["achievement_id"])),
+                reverse=True,
+            )
+            locked_part.sort(
+                key=lambda x: (
+                    int(x["game_id"]) if x["game_id"] is not None else -1,
+                    0 if str(x.get("platform") or "").strip().lower() == "psn" else 1,
+                    0 if str(x.get("grade") or "").strip().lower() == "platinum" else 1,
+                    _psn_trophy_num(x),
+                    int(x["achievement_id"]),
+                )
+            )
+            filtered = unlocked_part + locked_part
 
     catalog_total = len(filtered)
     sliced = filtered[offset : offset + limit] if limit is not None else filtered
@@ -1320,8 +1355,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 if status not in ("all", "unlocked", "locked"):
                     raise ValueError("status must be all, unlocked, or locked")
                 sort = (q.get("sort") or ["default"])[-1].strip().lower()
-                if sort not in ("default", "rarity", "common", "grade", "title", "locked"):
-                    raise ValueError("sort must be default, rarity, common, grade, title, or locked")
+                if sort not in ("default", "recent", "rarity", "common", "grade", "title", "locked"):
+                    raise ValueError("sort must be default, recent, rarity, common, grade, title, or locked")
                 return build_achievements(
                     conn,
                     game_id=gid,

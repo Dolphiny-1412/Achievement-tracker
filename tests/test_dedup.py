@@ -476,3 +476,41 @@ def test_psn_primary_keeps_psn_icon_when_locked_and_sorts_psn_first(tmp_path: Pa
     finally:
         conn.close()
 
+
+def test_default_game_sort_matches_psn_original_trophy_order(tmp_path: Path) -> None:
+    db_path = tmp_path / "tracker.db"
+    conn = open_database(db_path)
+    try:
+        gid = add_game(conn, "Sekiro: Shadows Die Twice")
+        record_imported_achievements(
+            conn,
+            game_id=gid,
+            items=[
+                ImportedAchievement("psn_NPWR15587_00_0", "Sekiro", None, False, platform="psn", grade="platinum"),
+                ImportedAchievement("psn_NPWR15587_00_1", "Man Without Equal", None, False, platform="psn", grade="gold"),
+                ImportedAchievement(
+                    "psn_NPWR15587_00_2",
+                    "Revered Blade",
+                    None,
+                    True,
+                    unlocked_at=datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc),
+                    platform="psn",
+                    grade="bronze",
+                ),
+                ImportedAchievement("psn_NPWR15587_00_10", "Guardian Ape", None, False, platform="psn", grade="bronze"),
+            ],
+            source="platform_import",
+            origin="platform_import",
+            verification_level="platform_verified",
+            adapter_id="psn",
+        )
+        # Default order on a game matches PSN's original order (Platinum #0 -> #1 -> #2 unlocked -> #10)
+        default_order = [a["title"] for a in build_achievements(conn, game_id=gid)["catalog"]]
+        assert default_order == ["Sekiro", "Man Without Equal", "Revered Blade", "Guardian Ape"]
+
+        # Explicit sort="recent" still puts unlocked items first!
+        recent_order = [a["title"] for a in build_achievements(conn, game_id=gid, sort="recent")["catalog"]]
+        assert recent_order[0] == "Revered Blade"
+    finally:
+        conn.close()
+
