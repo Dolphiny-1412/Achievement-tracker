@@ -55,7 +55,7 @@ from .discovery import (
 )
 from .game_icons import sync_game_icons
 from .gog_local import GogLocalError, sync_gog_local_achievements
-from .guides import sync_how_to_earn_for_game
+from .guides import GuideRateLimitError, sync_how_to_earn_for_game
 from .hints import (
     HintError,
     UnknownAchievementError,
@@ -2326,11 +2326,17 @@ def _cmd_sync_guides(args, db_path: Path, _factory) -> int:
         total_miss = 0
         games_enriched = 0
         for gid in target_ids:
-            gs = sync_how_to_earn_for_game(
-                conn,
-                gid,
-                prefer_steam_community=bool(args.steam_only),
-            )
+            try:
+                gs = sync_how_to_earn_for_game(
+                    conn,
+                    gid,
+                    prefer_steam_community=bool(args.steam_only),
+                )
+            except GuideRateLimitError as exc:
+                print(f"  [rate-limited] {exc}", flush=True)
+                if args.game:
+                    return 2
+                break
             if gs.matched > 0 or gs.missable_marked > 0:
                 games_enriched += 1
                 total_matched += gs.matched

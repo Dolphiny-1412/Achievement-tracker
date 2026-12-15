@@ -2,7 +2,7 @@
 
 A launcher-independent, local-first PC & cross-platform game session and achievement hub that works for **any** game — Steam, PlayStation, Xbox / Game Pass, Epic Games, GOG Galaxy, emulators (`shadPS4`, `RPCS3`, RetroAchievements), standalone/offline installs, and delisted titles. Stores everything in a local SQLite database and runs either installed or straight from a USB drive (portable mode) with **zero third-party Python dependencies** on 64-bit Windows.
 
-> See [docs/STATUS.md](docs/STATUS.md) for verified test results (`289` automated tests), live Windows verification notes, and known limitations.
+> See [docs/STATUS.md](docs/STATUS.md) for verified test results (`290` automated tests), live Windows verification notes, and known limitations.
 
 ## Highlights
 
@@ -115,7 +115,7 @@ achievement-tracker build-portable dist\AchievementTracker-Portable --include-da
 | Path | Purpose |
 |---|---|
 | `src/achievement_tracker/` | Core package (pure Python stdlib runtime on 64-bit Windows, SQLite schema v16) |
-| `tests/` | Automated test suite (`289` tests via `pytest`) |
+| `tests/` | Automated test suite (`290` tests via `pytest`) |
 | `integrations/` | Playnite bridge & Heroic/custom launcher hooks |
 | `sdk/` | Layer 2 connector client SDK & external plugin example |
 | `fixtures/` | Runnable fake test game for Layer 2 connector protocol |

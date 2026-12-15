@@ -325,3 +325,69 @@ def test_steam_community_guide_fallback_credits_uploader_and_flags_missables(tmp
         assert all("BunnyBot 5000" in (a["how_to_earn_source"] or "") for a in miss_view)
     finally:
         conn.close()
+
+
+def test_steam_guide_untagged_fallback_plain_lines_roadmap_missables_and_429(tmp_path: Path) -> None:
+    from achievement_tracker.guides import GuideRateLimitError, fetch_steam_community_guide, parse_steam_guide_html
+
+    # Plain-line + <u> + Roadmap "Missable achievements: ..." parser coverage
+    guide_html = """
+    <div class="workshopItemTitle">Papers, Please - 100% Achievement Guide</div>
+    <div class="friendBlockContent">Inspector Arstotzka<br><span>Online</span></div>
+    <div class="subSection detailBox">
+      <div class="subSectionTitle">Roadmap</div>
+      <div class="subSectionDesc">
+        Missable achievements: Snowier Pastures, Too Honest.
+      </div>
+    </div>
+    <div class="subSection detailBox">
+      <div class="subSectionTitle">Tokens</div>
+      <div class="subSectionDesc">
+        <ul>
+          <li>Antegria Token - Let the husband and wife both cross on Day 4.</li>
+          <li><u>Snowier Pastures</u><br>Escape to Obristan with your entire family on Day 29.</li>
+        </ul>
+      </div>
+    </div>
+    """
+    entries, missables = parse_steam_guide_html(
+        guide_html, ["Antegria Token", "Snowier Pastures", "Too Honest"]
+    )
+    assert "husband and wife" in entries["Antegria Token"]
+    assert "Escape to Obristan" in entries["Snowier Pastures"]
+    assert "snowier pastures" in missables
+    assert "too honest" in missables
+    assert "antegria token" not in missables
+
+    # Untagged guide fallback: requiredtags[]=Achievements returns empty, searchtext=achievement finds it
+    untagged_list_html = """
+    <a class="workshopItemCollection" href="https://steamcommunity.com/sharedfiles/filedetails/?id=2199697843">
+      <div class="workshopItemTitle">Papers, Please - 100% Achievement Guide</div>
+    </a>
+    """
+
+    class FakeUntaggedFetcher:
+        def get(self, url: str, *, timeout: float = 15.0) -> HttpResponse:
+            if "requiredtags[]=Achievements" in url:
+                return HttpResponse(200, b"<html>no tagged guides</html>")
+            if "searchtext=achievement" in url:
+                return HttpResponse(200, untagged_list_html.encode("utf-8"))
+            if "id=2199697843" in url:
+                return HttpResponse(200, guide_html.encode("utf-8"))
+            return HttpResponse(404, b"")
+
+    res = fetch_steam_community_guide("239030", ["Antegria Token", "Snowier Pastures"], fetcher=FakeUntaggedFetcher())
+    assert res is not None
+    assert res.guide_author == "Inspector Arstotzka"
+    assert "Antegria Token" in res.entries
+    assert "snowier pastures" in res.missable_titles
+
+    # HTTP 429 raises GuideRateLimitError with the discovered guide title instead of returning None
+    class Fake429Fetcher:
+        def get(self, url: str, *, timeout: float = 15.0) -> HttpResponse:
+            if "/guides/" in url:
+                return HttpResponse(200, untagged_list_html.encode("utf-8"))
+            return HttpResponse(429, b"Too Many Requests")
+
+    with pytest.raises(GuideRateLimitError, match="Papers, Please - 100% Achievement Guide"):
+        fetch_steam_community_guide("239030", ["Antegria Token"], fetcher=Fake429Fetcher())
