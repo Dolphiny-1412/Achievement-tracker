@@ -2387,10 +2387,21 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     return
                 if route == "/api/actions/fetch-game-guides":
                     gid = _body_int(body, "game_id")
+                    raw_aid = body.get("achievement_id")
                     grow = conn.execute("SELECT id FROM games WHERE id = ?", (gid,)).fetchone()
                     if grow is None:
                         raise UnknownGameError(f"no game with id {gid}")
                     gs = sync_how_to_earn_for_game(conn, gid)
+                    ach_how: str | None = None
+                    ach_how_src: str | None = None
+                    if isinstance(raw_aid, int) and not isinstance(raw_aid, bool) and raw_aid > 0:
+                        arow = conn.execute(
+                            "SELECT how_to_earn, how_to_earn_source FROM achievements WHERE id = ?",
+                            (raw_aid,),
+                        ).fetchone()
+                        if arow is not None:
+                            ach_how = arow["how_to_earn"]
+                            ach_how_src = arow["how_to_earn_source"]
                     self._send_json(
                         HTTPStatus.OK,
                         {
@@ -2401,6 +2412,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
                             "total_parsed": gs.total_parsed,
                             "guide_title": gs.guide_title,
                             "source_label": gs.source_label,
+                            "achievement_how_to_earn": ach_how,
+                            "achievement_how_to_earn_source": ach_how_src,
                         },
                     )
                     return

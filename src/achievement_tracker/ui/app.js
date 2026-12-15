@@ -183,10 +183,15 @@ function row(cells) {
   return tr;
 }
 
+let _toastHideTimer = null;
 function showToast(message, ok) {
   const toast = document.getElementById("toast");
   toast.textContent = message;
   toast.className = `toast ${ok ? "ok" : "err"}`;
+  clearTimeout(_toastHideTimer);
+  _toastHideTimer = setTimeout(() => {
+    toast.classList.add("hidden");
+  }, 6000);
 }
 
 function playUnlockSound(grade) {
@@ -3120,24 +3125,37 @@ function wireEvents() {
   document.getElementById("btn-modal-fetch-guide").addEventListener("click", async (e) => {
     if (!state.modalAch || !state.modalAch.game_id) return;
     const btn = e.currentTarget;
+    const srcEl = document.getElementById("ach-modal-how-source");
     const targetAid = state.modalAch.achievement_id;
     const gid = state.modalAch.game_id;
     btn.disabled = true;
     btn.textContent = "Fetching...";
+    if (srcEl) srcEl.textContent = `Searching online trophy guides for ${state.modalAch.game_name || "this game"}...`;
     try {
-      const res = await postAction("/api/actions/fetch-game-guides", { game_id: gid });
-      await refresh({ forceAchievements: true });
-      const updated = (state.achCatalog || []).find((a) => a.achievement_id === targetAid);
-      if (updated && state.modalAch && state.modalAch.achievement_id === targetAid) {
-        state.modalAch = { ...updated };
-        renderAchievementModal();
+      const res = await postAction("/api/actions/fetch-game-guides", {
+        game_id: gid,
+        achievement_id: targetAid,
+      });
+      if (state.modalAch && state.modalAch.achievement_id === targetAid) {
+        if (res.achievement_how_to_earn) {
+          state.modalAch.how_to_earn = res.achievement_how_to_earn;
+          state.modalAch.how_to_earn_source = res.achievement_how_to_earn_source;
+          renderAchievementModal();
+        } else if (srcEl) {
+          srcEl.textContent =
+            res.matched > 0
+              ? `Matched ${res.matched} other achievement(s) from ${res.guide_title || "guide"}, but no separate entry for this one — click Edit Note to write your own.`
+              : `No matching trophy guide found online for "${res.game_name}". Click Edit Note to add your own.`;
+        }
       }
       if (res.matched > 0) {
         showToast(`Loaded how-to-earn guide for ${res.matched} achievement(s) in ${res.game_name}.`, true);
       } else {
         showToast(`No trophy guide found online for "${res.game_name}". Click Edit Note to write your own.`, false);
       }
+      await refresh({ forceAchievements: true });
     } catch (err) {
+      if (srcEl) srcEl.textContent = `Could not fetch guide: ${err.message}`;
       showToast(err.message, false);
     } finally {
       btn.disabled = false;

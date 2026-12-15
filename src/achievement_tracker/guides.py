@@ -120,15 +120,25 @@ def _guide_title_matches_game(game_name: str, post_title: str) -> bool:
     p_nums = _sequel_numbers(base_post)
     if g_nums != p_nums:
         return False
-    g_toks = _title_tokens(game_name)
     p_toks = _title_tokens(base_post)
-    if not g_toks or not p_toks:
+    if not p_toks:
         return False
-    if g_toks == p_toks:
-        return True
-    overlap = len(g_toks & p_toks)
-    # Require high bidirectional token match to avoid wrong-game guides
-    return (overlap / len(g_toks) >= 0.8) and (overlap / len(p_toks) >= 0.7)
+    # Check both full game title and pre-colon main title (e.g. "Resident Evil 7: Biohazard" -> "Resident Evil 7")
+    candidates = [game_name]
+    if ":" in game_name:
+        main_part = game_name.split(":", 1)[0].strip()
+        if len(main_part) >= 4:
+            candidates.append(main_part)
+    for cand in candidates:
+        g_toks = _title_tokens(cand)
+        if not g_toks:
+            continue
+        if g_toks == p_toks:
+            return True
+        overlap = len(g_toks & p_toks)
+        if (overlap / len(g_toks) >= 0.8) and (overlap / len(p_toks) >= 0.7):
+            return True
+    return False
 
 
 def _trim_summary(text: str, max_chars: int = _GUIDE_SUMMARY_CHARS) -> str:
@@ -141,6 +151,30 @@ def _trim_summary(text: str, max_chars: int = _GUIDE_SUMMARY_CHARS) -> str:
         if idx >= int(max_chars * 0.4):
             return cut[: idx + 1].strip()
     return cut.rstrip(" ,;:-") + "…"
+
+
+def _clean_guide_fragment(frag: str) -> str:
+    desc_html = _STRIP_EMBED_RE.sub(" ", frag)
+    desc_html = _BLOCK_BREAK_RE.sub("\n", desc_html)
+    raw_lines = [
+        _SPACE_RE.sub(" ", html.unescape(_TAG_RE.sub(" ", ln))).strip()
+        for ln in desc_html.splitlines()
+    ]
+    good_lines = [
+        ln
+        for ln in raw_lines
+        if ln
+        and not ln.startswith("»")
+        and not ln.lower().startswith("related")
+        and not ln.lower().startswith("advertisement")
+        and not ln.lower().startswith("my character level")
+        and not ln.lower().startswith("my weapon for")
+        and not re.match(r"^https?://\S+$", ln)
+    ]
+    if not good_lines:
+        return ""
+    joined = re.sub(r"https?://\S+", "", " ".join(good_lines))
+    return _trim_summary(joined)
 
 
 def parse_trophy_guide_html(html_text: str) -> dict[str, str]:
@@ -167,33 +201,51 @@ def parse_trophy_guide_html(html_text: str) -> dict[str, str]:
 
         m_td = _TD_RE.search(body_row)
         desc_html = m_td.group(1) if m_td else body_row
-        desc_html = _STRIP_EMBED_RE.sub(" ", desc_html)
-        desc_html = _BLOCK_BREAK_RE.sub("\n", desc_html)
-        raw_lines = [
-            _SPACE_RE.sub(" ", html.unescape(_TAG_RE.sub(" ", ln))).strip()
-            for ln in desc_html.splitlines()
-        ]
-        good_lines = [
-            ln
-            for ln in raw_lines
-            if ln
-            and not ln.startswith("»")
-            and not ln.lower().startswith("related")
-            and not ln.lower().startswith("advertisement")
-        ]
-        if not good_lines:
-            continue
-        summary = _trim_summary(" ".join(good_lines))
+        summary = _clean_guide_fragment(desc_html)
         if summary and title not in entries:
             entries[title] = summary
+
+    # Fallback for older guides (e.g. 2015 Bloodborne) that use <a name="slug"> or <a id="slug">
+    # section anchors instead of trophy tables.
+    if not entries:
+        anchors = list(re.finditer(r'<a\b[^>]*\b(?:name|id)\s*=\s*["\']([a-z0-9_-]{3,80})["\'][^>]*>', html_text, re.I))
+        for idx, m in enumerate(anchors):
+            raw_slug = m.group(1)
+            if raw_slug.lower() in {"top", "toc", "roadmap", "intro", "introduction", "comments"}:
+                continue
+            start = m.end()
+            end = anchors[idx + 1].start() if idx + 1 < len(anchors) else min(len(html_text), start + 2500)
+            chunk = html_text[start : min(end, start + 2500)]
+            summary = _clean_guide_fragment(chunk)
+            title = raw_slug.replace("_", " ").replace("-", " ").strip()
+            if title and summary and len(summary) >= 24 and title not in entries:
+                entries[title] = summary
     return entries
 
 
+def _roman_to_arabic_slug(slug: str) -> str:
+    return "-".join(_ROMAN_TO_ARABIC.get(tok, tok) for tok in slug.split("-"))
+
+
 def _slug_candidates(game_name: str) -> list[str]:
-    base = _slugify(game_name)
-    no_ed = _slugify(_EDITION_NOISE_RE.sub(" ", _clean_game_title(game_name)))
+    clean = _clean_game_title(game_name)
+    roots_raw = [
+        _slugify(clean),
+        _slugify(_EDITION_NOISE_RE.sub(" ", clean)),
+    ]
+    if ":" in clean:
+        main_part = clean.split(":", 1)[0].strip()
+        if len(main_part) >= 4:
+            roots_raw.append(_slugify(main_part))
+    roots: list[str] = []
+    for r in roots_raw:
+        if r:
+            roots.append(r)
+            arab = _roman_to_arabic_slug(r)
+            if arab != r:
+                roots.append(arab)
     cands: list[str] = []
-    for root in dict.fromkeys(x for x in (base, no_ed) if x):
+    for root in dict.fromkeys(roots):
         cands.append(f"{root}-trophy-guide-roadmap")
         cands.append(f"{root}-trophy-guide")
     return cands
