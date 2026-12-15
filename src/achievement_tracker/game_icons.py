@@ -5,31 +5,41 @@ Priority order for populating ``games.icon_path`` (always served locally under
 
 1. Explicit ``games.icon_url`` (e.g. Sony PSN ``trophyTitleIconUrl``) cached
    via the allowlisted HTTPS icon cache.
-2. Embedded Windows PE ``RT_GROUP_ICON`` / ``RT_ICON`` extracted read-only
-   (``LOAD_LIBRARY_AS_DATAFILE`` — never executes code) from the game's
-   executable, supporting both raw PNG resources and 24/32-bit DIB bitmaps.
-3. Local Steam ``appcache/librarycache/<appid>/`` art (100% offline) or, when
-   ``download_remote=True``, official Steam store ``header.jpg``.
-4. Fallback to the game's already-cached Platinum (or first) achievement icon
-   so console-only games show art immediately offline.
+2. Official Steam game art: local Steam ``appcache/librarycache/<appid>/`` art
+   (100% offline) or, when ``download_remote=True``, official Steam store
+   ``header.jpg`` / ``library_600x900.jpg``.
+3. Fallback for manually added / non-Steam / custom ``.exe`` games: embedded
+   Windows PE ``RT_GROUP_ICON`` / ``RT_ICON`` extracted read-only
+   (``LOAD_LIBRARY_AS_DATAFILE`` — never executes code).
+
+Achievement/trophy icons are never reused as game icons.
 """
 
 from __future__ import annotations
 
+import concurrent.futures
 import ctypes
 import hashlib
 import os
 import sqlite3
 import struct
 import sys
+import threading
 import zlib
 from dataclasses import dataclass
 from pathlib import Path
 
-from .adapters import AdapterError, HttpFetcher
+from .adapters import AdapterError, HttpFetcher, UrllibFetcher
 from .db import transaction
 from .discovery import find_exes, find_steam_root
-from .icons import MAX_ICON_BYTES, detect_image_ext, download_icon, is_safe_cached_relpath
+from .icons import (
+    ALLOWED_ICON_HOST_SUFFIXES,
+    ALLOWED_ICON_HOSTS,
+    MAX_ICON_BYTES,
+    detect_image_ext,
+    download_icon,
+    is_safe_cached_relpath,
+)
 
 _LOAD_LIBRARY_AS_DATAFILE = 0x00000002
 _RT_ICON = 3
@@ -233,12 +243,14 @@ def _save_icon_bytes(data: bytes, *, key: str, cache_dir: Path, subdir: str = "g
     target_dir.mkdir(parents=True, exist_ok=True)
     target = target_dir / f"{digest}{ext}"
     if not target.is_file():
-        tmp = target.with_name(f".{target.name}.tmp-{os.getpid()}")
+        tmp = target.with_name(f".{target.name}.tmp-{os.getpid()}-{threading.get_ident()}")
         try:
             tmp.write_bytes(data)
             os.replace(tmp, target)
         except OSError:
             tmp.unlink(missing_ok=True)
+            if target.is_file():
+                return f"{subdir}/{target.name}"
             return None
     return f"{subdir}/{target.name}"
 
@@ -323,8 +335,9 @@ def sync_game_icons(
     download_remote: bool = True,
     force: bool = False,
     exe_extractor=extract_exe_icon_png,
+    max_workers: int = 8,
 ) -> GameIconSummary:
-    """Populate ``games.icon_path`` for games missing a cached local icon."""
+    """Populate ``games.icon_path`` using official art first (PSN -> Steam -> .exe fallback)."""
     sql = "SELECT id, name, icon_url, icon_path FROM games"
     params: tuple = ()
     if game_id is not None:
@@ -346,6 +359,7 @@ def sync_game_icons(
     failed = 0
     updates: list[tuple[str | None, int]] = []
 
+    work_items: list[tuple[int, str | None, str | None, str | None, Path | None]] = []
     for g in games:
         gid = int(g["id"])
         existing_rel = str(g["icon_path"]) if g["icon_path"] else None
@@ -360,32 +374,34 @@ def sync_game_icons(
             if (cache_dir / existing_rel).is_file():
                 already_set += 1
                 continue
+        icon_url = str(g["icon_url"]) if g["icon_url"] else None
+        aid = steam_links.get(gid)
+        # Pre-resolve exe path on the main thread (SQLite connection stays single-threaded)
+        exe_path = _locate_game_exe(conn, gid)
+        work_items.append((gid, icon_url, existing_rel, aid, exe_path))
 
+    shared_http = fetcher or UrllibFetcher(
+        ALLOWED_ICON_HOSTS, allowed_suffixes=ALLOWED_ICON_HOST_SUFFIXES
+    )
+
+    def _resolve_one(
+        item: tuple[int, str | None, str | None, str | None, Path | None],
+    ) -> tuple[int, str | None, str | None, str]:
+        gid, icon_url, existing_rel, aid, exe_path = item
         chosen: str | None = None
+        kind = "failed"
 
-        # 1. Explicit remote game cover icon_url (e.g. PSN trophyTitleIconUrl)
-        if g["icon_url"] and download_remote:
+        # 1. Official PSN / explicit game cover icon_url
+        if icon_url and download_remote:
             try:
-                rel, _ = download_icon(str(g["icon_url"]), platform="games", cache_dir=cache_dir, fetcher=fetcher)
+                rel, _ = download_icon(icon_url, platform="games", cache_dir=cache_dir, fetcher=shared_http)
                 chosen = rel
-                downloaded += 1
+                kind = "downloaded"
             except AdapterError:
                 pass
 
-        # 2. Local Windows .exe embedded icon (100% offline, crisp square icon)
-        if chosen is None:
-            exe = _locate_game_exe(conn, gid)
-            if exe is not None:
-                png = exe_extractor(exe)
-                if png:
-                    rel = _save_icon_bytes(png, key=f"exe:{gid}:{exe}", cache_dir=cache_dir)
-                    if rel:
-                        chosen = rel
-                        extracted_exe += 1
-
-        # 3. Local Steam librarycache art (100% offline) or official Steam header CDN
-        if chosen is None and gid in steam_links:
-            aid = steam_links[gid]
+        # 2. Official Steam game art (local librarycache first, then official Steam CDN)
+        if chosen is None and aid is not None:
             local_art = find_local_steam_game_art(aid, steam_root=steam_root)
             if local_art is not None:
                 try:
@@ -394,26 +410,51 @@ def sync_game_icons(
                     )
                     if rel:
                         chosen = rel
-                        from_steam_cache += 1
+                        kind = "steam_cache"
                 except OSError:
                     pass
             if chosen is None and download_remote:
-                try:
-                    rel, _ = download_icon(
-                        f"{_STEAM_STORE_HEADER}/{aid}/header.jpg",
-                        platform="games",
-                        cache_dir=cache_dir,
-                        fetcher=fetcher,
-                    )
-                    chosen = rel
-                    downloaded += 1
-                except AdapterError:
-                    pass
+                for suffix in ("header.jpg", "library_600x900.jpg"):
+                    try:
+                        rel, _ = download_icon(
+                            f"{_STEAM_STORE_HEADER}/{aid}/{suffix}",
+                            platform="games",
+                            cache_dir=cache_dir,
+                            fetcher=shared_http,
+                        )
+                        chosen = rel
+                        kind = "downloaded"
+                        break
+                    except AdapterError:
+                        continue
 
-        # Never reuse achievement/trophy icons as game icons — games without cover/exe art
-        # display a clean generated initials badge in the UI instead.
+        # 3. Fallback for manually added / non-PSN / non-Steam games: local Windows .exe icon
+        if chosen is None and exe_path is not None:
+            png = exe_extractor(exe_path)
+            if png:
+                rel = _save_icon_bytes(png, key=f"exe:{gid}:{exe_path}", cache_dir=cache_dir)
+                if rel:
+                    chosen = rel
+                    kind = "exe"
+
+        return gid, chosen, existing_rel, kind
+
+    use_pool = fetcher is None and len(work_items) > 1 and max_workers > 1
+    if use_pool:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(max_workers, len(work_items))) as pool:
+            results = list(pool.map(_resolve_one, work_items))
+    else:
+        results = [_resolve_one(it) for it in work_items]
+
+    for gid, chosen, existing_rel, kind in results:
         if chosen is not None:
             updates.append((chosen, gid))
+            if kind == "downloaded":
+                downloaded += 1
+            elif kind == "steam_cache":
+                from_steam_cache += 1
+            elif kind == "exe":
+                extracted_exe += 1
         else:
             if existing_rel is not None:
                 updates.append((None, gid))
