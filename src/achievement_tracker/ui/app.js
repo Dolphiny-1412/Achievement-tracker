@@ -449,8 +449,9 @@ function drainUnlockPopupQueue() {
     : "ACHIEVEMENT UNLOCKED";
   body.appendChild(el("div", eyebrowText, "unlock-popup-eyebrow"));
   body.appendChild(el("div", evt.title || "Achievement Unlocked", "unlock-popup-title"));
-  if (evt.description) {
-    body.appendChild(el("div", evt.description, "small muted"));
+  const popupDesc = evt.how_to_earn || evt.description;
+  if (popupDesc) {
+    body.appendChild(el("div", popupDesc, "small muted"));
   }
   const meta = el("div", null, "unlock-popup-meta");
   meta.appendChild(el("span", evt.game_name || "Global", "badge"));
@@ -816,15 +817,20 @@ function renderOverview() {
 
   const makeShelfCard = (u, extraTag) => {
     const isUnlocked = u.unlocked !== undefined ? Boolean(u.unlocked) : true;
+    const masked = isHiddenMasked(u);
     const card = el("button", null, "recent-card");
     card.type = "button";
-    card.appendChild(makeAchIconNode(u.icon, u.source, isUnlocked, true));
+    card.appendChild(masked ? makeHiddenIconNode() : makeAchIconNode(u.icon, u.source, isUnlocked, true));
     const body = el("div", null, "recent-body");
-    body.appendChild(el("div", u.title, "recent-title"));
+    body.appendChild(el("div", masked ? hiddenPlaceholderTitle(u) : u.title, "recent-title"));
     const subParts = [u.game_name || "Global"];
     if (u.grade) subParts.push(u.grade.toUpperCase());
     if (extraTag) subParts.push(extraTag);
     body.appendChild(el("div", subParts.join(" · "), "small muted"));
+    const previewDesc = masked ? null : (u.how_to_earn || u.description);
+    if (previewDesc) {
+      body.appendChild(el("div", previewDesc, "small muted recent-desc"));
+    }
     const rPlats =
       Array.isArray(u.platforms) && u.platforms.length > 0
         ? u.platforms
@@ -1115,6 +1121,51 @@ function hiddenPlaceholderTitle(u) {
   return plats.includes("psn") || u.grade ? "Hidden Trophy" : "Hidden Achievement";
 }
 
+function formatEarnedHow(u) {
+  if (!u || !(u.unlocked !== undefined ? Boolean(u.unlocked) : true)) return "";
+  const v = String(u.verification_level || "").toLowerCase();
+  const src = String(u.source || "").toLowerCase();
+  const grade = String(u.grade || "").toLowerCase();
+  if (v === "self_reported" || src === "tracker_manual") {
+    return "Marked manually in tracker (Self-Reported · 0 XP)";
+  }
+  if (v === "rule_derived" && grade === "platinum") {
+    return "Auto-earned Platinum via 100% verified completion";
+  }
+  if (src === "game_connector") {
+    return "Detected from local watched file / connector";
+  }
+  if (src === "emulator") {
+    const p = String(u.platform || "").toLowerCase();
+    if (p === "ps4") return "Earned via PS4 (shadPS4) emulator";
+    if (p === "ps3") return "Earned via PS3 (RPCS3) emulator";
+    if (p === "retroachievements") return "Earned via RetroAchievements";
+    return "Earned via emulator";
+  }
+  const earnedPlats =
+    Array.isArray(u.unlocked_platforms) && u.unlocked_platforms.length > 0
+      ? u.unlocked_platforms
+      : u.platform
+        ? [u.platform]
+        : [];
+  const names = earnedPlats
+    .map((p) => {
+      const k = String(p).toLowerCase();
+      if (k === "psn") return "PlayStation (PSN)";
+      if (k === "steam") return "Steam";
+      if (k === "xbox") return "Xbox";
+      if (k === "epic") return "Epic Games";
+      if (k === "gog") return "GOG";
+      return PLATFORM_LABELS[k] || k.toUpperCase();
+    })
+    .filter(Boolean);
+  if (names.length > 0) {
+    const noun = names.length === 1 && names[0].includes("PlayStation") ? "Verified trophy" : "Verified";
+    return `Earned on ${names.join(" & ")} · ${noun}`;
+  }
+  return v ? `Verified (${v})` : "Unlocked";
+}
+
 function makeHiddenIconNode() {
   const box = el("span", "?", "ach-icon-masked");
   box.setAttribute("aria-hidden", "true");
@@ -1223,11 +1274,21 @@ function renderAchievements() {
               "small muted ach-spoiler-note"
             )
           );
-        } else if (u.description) {
-          body.appendChild(el("div", u.description, "small muted"));
+        } else {
+          if (u.description) {
+            body.appendChild(el("div", u.description, "small muted"));
+          }
+          if (u.how_to_earn && u.how_to_earn !== u.description) {
+            const howBox = el("div", null, "small ach-how-note");
+            howBox.appendChild(el("span", isUnlocked ? "How earned:" : "How to earn:", "ach-how-label"));
+            howBox.appendChild(document.createTextNode(u.how_to_earn));
+            body.appendChild(howBox);
+          }
         }
-        if (isUnlocked && u.unlocked_at) {
-          body.appendChild(el("div", `Unlocked ${fmtTime(u.unlocked_at)}`, "small muted"));
+        if (isUnlocked) {
+          const howLine = formatEarnedHow(u);
+          const timePart = u.unlocked_at ? ` · ${fmtTime(u.unlocked_at)}` : "";
+          body.appendChild(el("div", `${howLine}${timePart}`, "small muted"));
         }
         if (!isUnlocked && u.achievement_id) {
           const act = el("div", null, "ach-actions");
@@ -1372,6 +1433,8 @@ function closeAchievementModal() {
   if (backdrop) backdrop.classList.add("hidden");
   const hintForm = document.getElementById("form-modal-hint");
   if (hintForm) hintForm.classList.add("hidden");
+  const howForm = document.getElementById("form-modal-how");
+  if (howForm) howForm.classList.add("hidden");
 }
 
 function renderModalHints(view) {
@@ -1490,7 +1553,54 @@ function renderAchievementModal() {
   if (maskHidden) {
     descEl.textContent = "Hidden achievement details masked to prevent spoilers. Click Reveal Spoiler to view, or unlock it in-game.";
   } else {
-    descEl.textContent = u.description || "No description provided for this achievement.";
+    descEl.textContent = u.description || "No official description provided for this achievement.";
+  }
+
+  // How to Earn / How It Was Earned section (strictly hidden while spoiler-masked!)
+  const howSec = document.getElementById("ach-modal-how-section");
+  const earnedViaEl = document.getElementById("ach-modal-earned-via");
+  const howTextEl = document.getElementById("ach-modal-how-text");
+  const howSrcEl = document.getElementById("ach-modal-how-source");
+  const howInputEl = document.getElementById("modal-how-input");
+  const howFetchBtn = document.getElementById("btn-modal-fetch-guide");
+  if (howSec) {
+    howSec.classList.toggle("hidden", maskHidden);
+    if (!maskHidden) {
+      if (earnedViaEl) {
+        if (isUnlocked) {
+          const viaText = formatEarnedHow(u);
+          const whenText = u.unlocked_at ? ` on ${fmtTime(u.unlocked_at)}` : "";
+          earnedViaEl.textContent = `${viaText}${whenText}`;
+          earnedViaEl.classList.remove("hidden");
+        } else {
+          earnedViaEl.textContent = "";
+          earnedViaEl.classList.add("hidden");
+        }
+      }
+      if (howTextEl) {
+        howTextEl.textContent =
+          u.how_to_earn ||
+          (u.description
+            ? `Official requirement: ${u.description}`
+            : "No walkthrough note yet — click Fetch Guide or Edit Note to add how this achievement is earned.");
+      }
+      if (howSrcEl) {
+        if (u.how_to_earn && u.how_to_earn_source) {
+          howSrcEl.textContent =
+            u.how_to_earn_source === "user"
+              ? "Saved personal note (stored locally)"
+              : `Source: ${u.how_to_earn_source} (cached locally for offline viewing)`;
+        } else {
+          howSrcEl.textContent = "Click Fetch Guide to pull a walkthrough for this game, or Edit Note to write your own.";
+        }
+      }
+      if (howInputEl) {
+        howInputEl.value = u.how_to_earn || "";
+      }
+      if (howFetchBtn) {
+        howFetchBtn.classList.toggle("hidden", !u.game_id);
+      }
+    }
   }
 
   // Unlock rate (global synced rate + local tracker profile rate)
@@ -1630,6 +1740,8 @@ function openAchievementModal(u) {
   state.modalHiddenRevealed = false;
   const hintForm = document.getElementById("form-modal-hint");
   if (hintForm) hintForm.classList.add("hidden");
+  const howForm = document.getElementById("form-modal-how");
+  if (howForm) howForm.classList.add("hidden");
   renderAchievementModal();
   const backdrop = document.getElementById("ach-modal-backdrop");
   if (backdrop) backdrop.classList.remove("hidden");
@@ -2311,6 +2423,33 @@ function wireEvents() {
       btn.textContent = "Fetch Steam Achievements";
     }
   });
+  document.getElementById("btn-hero-fetch-guide").addEventListener("click", async (e) => {
+    if (!/^\d+$/.test(state.achGameFilter)) return;
+    const gid = Number(state.achGameFilter);
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    btn.textContent = "Fetching Guide...";
+    try {
+      const res = await postAction("/api/actions/fetch-game-guides", { game_id: gid });
+      if (res.matched > 0) {
+        showToast(
+          `Cached how-to-earn descriptions for ${res.matched} achievement(s) (${res.source_label || "Guide"}).`,
+          true
+        );
+        await refresh({ forceAchievements: true });
+      } else {
+        showToast(
+          `No matching trophy guide found online for "${res.game_name}". You can still add personal notes in any achievement card.`,
+          false
+        );
+      }
+    } catch (err) {
+      showToast(err.message, false);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "Fetch Unlock Guide";
+    }
+  });
   document.getElementById("btn-hero-set-icon").addEventListener("click", () => {
     if (!/^\d+$/.test(state.achGameFilter)) return;
     const inp = document.getElementById("hero-icon-file");
@@ -2938,6 +3077,73 @@ function wireEvents() {
     }
     renderAchievementModal();
     renderAchievements();
+  });
+  document.getElementById("btn-toggle-how-form").addEventListener("click", () => {
+    document.getElementById("form-modal-how").classList.toggle("hidden");
+  });
+  document.getElementById("btn-modal-fetch-guide").addEventListener("click", async (e) => {
+    if (!state.modalAch || !state.modalAch.game_id) return;
+    const btn = e.currentTarget;
+    const targetAid = state.modalAch.achievement_id;
+    const gid = state.modalAch.game_id;
+    btn.disabled = true;
+    btn.textContent = "Fetching...";
+    try {
+      const res = await postAction("/api/actions/fetch-game-guides", { game_id: gid });
+      await refresh({ forceAchievements: true });
+      const updated = (state.achCatalog || []).find((a) => a.achievement_id === targetAid);
+      if (updated && state.modalAch && state.modalAch.achievement_id === targetAid) {
+        state.modalAch = { ...updated };
+        renderAchievementModal();
+      }
+      if (res.matched > 0) {
+        showToast(`Loaded how-to-earn guide for ${res.matched} achievement(s) in ${res.game_name}.`, true);
+      } else {
+        showToast(`No trophy guide found online for "${res.game_name}". Click Edit Note to write your own.`, false);
+      }
+    } catch (err) {
+      showToast(err.message, false);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "Fetch Guide";
+    }
+  });
+  document.getElementById("form-modal-how").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (!state.modalAch || !state.modalAch.achievement_id) return;
+    const text = String(document.getElementById("modal-how-input").value || "").trim();
+    try {
+      const res = await postAction("/api/actions/set-how-to-earn", {
+        achievement_id: state.modalAch.achievement_id,
+        text: text || null,
+      });
+      state.modalAch.how_to_earn = res.how_to_earn;
+      state.modalAch.how_to_earn_source = res.how_to_earn_source;
+      document.getElementById("form-modal-how").classList.add("hidden");
+      renderAchievementModal();
+      showToast(res.how_to_earn ? "Saved how-to-earn description." : "Cleared custom description.", true);
+      await refresh({ forceAchievements: true });
+    } catch (err) {
+      showToast(err.message, false);
+    }
+  });
+  document.getElementById("btn-clear-how").addEventListener("click", async () => {
+    if (!state.modalAch || !state.modalAch.achievement_id) return;
+    try {
+      await postAction("/api/actions/set-how-to-earn", {
+        achievement_id: state.modalAch.achievement_id,
+        text: null,
+      });
+      state.modalAch.how_to_earn = null;
+      state.modalAch.how_to_earn_source = null;
+      document.getElementById("modal-how-input").value = "";
+      document.getElementById("form-modal-how").classList.add("hidden");
+      renderAchievementModal();
+      showToast("Cleared how-to-earn description.", true);
+      await refresh({ forceAchievements: true });
+    } catch (err) {
+      showToast(err.message, false);
+    }
   });
   document.getElementById("btn-toggle-hint-form").addEventListener("click", () => {
     document.getElementById("form-modal-hint").classList.toggle("hidden");

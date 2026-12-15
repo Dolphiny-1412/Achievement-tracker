@@ -75,6 +75,7 @@ from .discovery import (
 )
 from .game_icons import save_custom_game_icon, sync_game_icons
 from .gog_local import GogLocalError, sync_gog_local_achievements
+from .guides import set_achievement_how_to_earn, sync_how_to_earn_for_game
 from .hints import (
     HintError,
     UnknownAchievementError,
@@ -189,6 +190,8 @@ ACTION_ROUTES = frozenset(
         "/api/actions/merge-games",
         "/api/actions/set-hint",
         "/api/actions/import-hints",
+        "/api/actions/fetch-game-guides",
+        "/api/actions/set-how-to-earn",
         "/api/actions/add-watch-file",
         "/api/actions/remove-watch-file",
         "/api/actions/sync-watch-file",
@@ -319,6 +322,8 @@ def build_summary(conn: sqlite3.Connection, clock: Clock = utc_now) -> dict[str,
             "key": r.get("key"),
             "title": r["title"],
             "description": r.get("description"),
+            "how_to_earn": r.get("how_to_earn"),
+            "how_to_earn_source": r.get("how_to_earn_source"),
             "source": r["source"],
             "platform": r["platform"],
             "platforms": r.get("platforms", []),
@@ -654,6 +659,7 @@ def build_achievements(
     cat_sql = (
         """
         SELECT a.id AS achievement_id, a.game_id, g.name AS game_name, a.key, a.title, a.description,
+               a.how_to_earn, a.how_to_earn_source,
                a.source, a.platform, a.grade, a.rarity_percent, a.icon_path, a.icon_locked_path,
                a.is_hidden, a.missable, a.hint_tags, a.pinned, a.pinned_at,
                u.unlocked_at, u.verification_level, u.origin
@@ -687,6 +693,8 @@ def build_achievements(
                 "key": r["key"],
                 "title": r["title"],
                 "description": r["description"],
+                "how_to_earn": r["how_to_earn"],
+                "how_to_earn_source": r["how_to_earn_source"],
                 "source": r["source"],
                 "platform": r["platform"],
                 "grade": r["grade"],
@@ -902,6 +910,8 @@ def build_achievements(
                 "key": r["key"],
                 "title": r["title"],
                 "description": r["description"],
+                "how_to_earn": r.get("how_to_earn"),
+                "how_to_earn_source": r.get("how_to_earn_source"),
                 "source": r["source"],
                 "platform": r["platform"],
                 "platforms": r.get("platforms", []),
@@ -1089,6 +1099,7 @@ def build_v1_events(
     rows = conn.execute(
         f"""
         SELECT a.id, a.game_id, g.name AS game_name, a.key, a.title, a.description,
+               a.how_to_earn, a.how_to_earn_source,
                a.source, a.platform, a.grade, a.rarity_percent, a.icon_path,
                u.unlocked_at, u.recorded_at, u.verification_level, u.origin
         FROM achievement_unlocks u
@@ -1155,6 +1166,8 @@ def build_v1_events(
                 "key": r["key"],
                 "title": r["title"],
                 "description": r["description"],
+                "how_to_earn": r["how_to_earn"],
+                "how_to_earn_source": r["how_to_earn_source"],
                 "source": r["source"],
                 "platform": r["platform"],
                 "platforms": plats,
@@ -2336,6 +2349,41 @@ class DashboardHandler(BaseHTTPRequestHandler):
                             "achievements_matched": summary.achievements_matched,
                             "achievements_unmatched": summary.achievements_unmatched,
                             "hints_written": summary.hints_written,
+                        },
+                    )
+                    return
+                if route == "/api/actions/fetch-game-guides":
+                    gid = _body_int(body, "game_id")
+                    grow = conn.execute("SELECT id FROM games WHERE id = ?", (gid,)).fetchone()
+                    if grow is None:
+                        raise UnknownGameError(f"no game with id {gid}")
+                    gs = sync_how_to_earn_for_game(conn, gid)
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "game_id": gs.game_id,
+                            "game_name": gs.game_name,
+                            "matched": gs.matched,
+                            "total_parsed": gs.total_parsed,
+                            "guide_title": gs.guide_title,
+                            "source_label": gs.source_label,
+                        },
+                    )
+                    return
+                if route == "/api/actions/set-how-to-earn":
+                    aid = _body_int(body, "achievement_id")
+                    raw_text = body.get("text")
+                    if raw_text is not None and not isinstance(raw_text, str):
+                        raise ValueError("text must be a string or null")
+                    saved = set_achievement_how_to_earn(conn, aid, raw_text, source="user")
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "achievement_id": aid,
+                            "how_to_earn": saved,
+                            "how_to_earn_source": "user" if saved else None,
                         },
                     )
                     return

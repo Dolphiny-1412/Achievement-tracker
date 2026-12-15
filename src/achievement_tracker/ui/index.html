@@ -264,6 +264,7 @@
             </select>
             <button type="button" id="btn-hero-sync-psn" class="btn">Fetch PSN Trophies</button>
             <button type="button" id="btn-hero-sync-steam" class="btn">Fetch Steam Achievements</button>
+            <button type="button" id="btn-hero-fetch-guide" class="btn">Fetch Unlock Guide</button>
             <button type="button" id="btn-hero-set-icon" class="btn">Set Cover Icon</button>
             <input type="file" id="hero-icon-file" class="hidden" accept="image/png,image/jpeg,image/webp,image/gif" aria-label="Choose custom cover icon">
             <button type="button" id="btn-hero-category" class="btn">Mark as App</button>
@@ -582,6 +583,28 @@
         <div class="ach-modal-label">Description</div>
         <p id="ach-modal-desc" class="ach-modal-desc"></p>
         <button type="button" id="btn-reveal-hidden" class="btn btn-tiny hidden">Reveal Hidden Description</button>
+      </div>
+
+      <div id="ach-modal-how-section" class="ach-modal-section modal-how-box hidden">
+        <div class="ach-modal-rarity-head">
+          <span class="ach-modal-label">How to Earn / Unlock Details</span>
+          <div class="modal-how-actions">
+            <button type="button" id="btn-modal-fetch-guide" class="btn btn-tiny">Fetch Guide</button>
+            <button type="button" id="btn-toggle-how-form" class="btn btn-tiny">Edit Note</button>
+          </div>
+        </div>
+        <div id="ach-modal-earned-via" class="ach-earned-how small hidden"></div>
+        <p id="ach-modal-how-text" class="ach-modal-desc"></p>
+        <div id="ach-modal-how-source" class="small muted"></div>
+        <form id="form-modal-how" class="stack modal-hint-form hidden">
+          <label>How to earn / how you earned it
+            <input name="how_text" id="modal-how-input" class="input" maxlength="600" placeholder="e.g. Defeated the Marias boss in The Shaded Castle">
+          </label>
+          <div class="btn-row">
+            <button type="submit" class="btn primary btn-tiny">Save Description</button>
+            <button type="button" id="btn-clear-how" class="btn btn-tiny">Clear</button>
+          </div>
+        </form>
       </div>
 
       <div class="ach-modal-section ach-modal-rarity-box">

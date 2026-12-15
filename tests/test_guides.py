@@ -1,0 +1,213 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from achievement_tracker.adapters import HttpResponse
+from achievement_tracker.db import open_database
+from achievement_tracker.dedup import load_deduplicated_achievements
+from achievement_tracker.guides import (
+    _guide_title_matches_game,
+    parse_trophy_guide_html,
+    set_achievement_how_to_earn,
+    sync_how_to_earn_for_game,
+)
+from achievement_tracker.plugins import ImportedAchievement
+from achievement_tracker.registry import add_game
+from achievement_tracker.server import build_achievements, make_server
+from achievement_tracker.unlocks import record_imported_achievements
+
+
+SAMPLE_GUIDE_HTML = """
+<table>
+<tr>
+  <td><img src="icon1.png" /></td>
+  <td>Elemer of the Briar<br />Defeated Elemer of the Briar</td>
+  <td><img src="bronze.png" /></td>
+</tr>
+<tr>
+  <td colspan="3">
+    <iframe src="//youtube.com/embed/abc"></iframe>
+    <p>The <strong>optional Boss</strong> Elemer of the Briar can be found in <strong>The Shaded Castle</strong> in Altus Plateau.</p>
+    <p>» <a href="/boss-guide">Elden Ring Boss Guide</a></p>
+  </td>
+</tr>
+<tr>
+  <td><img src="icon2.png" /></td>
+  <td>Enduring Echoes<br />Three bells sound, lost souls bound.</td>
+  <td><img src="bronze.png" /></td>
+</tr>
+<tr>
+  <td colspan="3">
+    Ring all three bells in Chapter 1 (Guanyin Temple secret area) and defeat Elder Jinchi.
+  </td>
+</tr>
+</table>
+"""
+
+
+def test_parse_trophy_guide_html_extracts_clean_walkthroughs() -> None:
+    entries = parse_trophy_guide_html(SAMPLE_GUIDE_HTML)
+    assert "Elemer of the Briar" in entries
+    assert "The Shaded Castle" in entries["Elemer of the Briar"]
+    assert "youtube" not in entries["Elemer of the Briar"].lower()
+    assert "»" not in entries["Elemer of the Briar"]
+    assert "Elder Jinchi" in entries["Enduring Echoes"]
+
+
+def test_guide_title_matching_enforces_sequel_guard() -> None:
+    assert _guide_title_matches_game("Elden Ring", "Elden Ring Trophy Guide & Roadmap")
+    assert _guide_title_matches_game("Sekiro™: Shadows Die Twice", "Sekiro Shadows Die Twice Trophy Guide & Roadmap")
+    assert _guide_title_matches_game("Black Myth: Wukong", "Black Myth: Wukong Trophy Guide & Roadmap")
+    assert not _guide_title_matches_game("Elden Ring", "Elden Ring Nightreign Trophy Guide & Roadmap")
+    assert not _guide_title_matches_game("Marvel's Spider-Man 2", "Marvel's Spider-Man Trophy Guide & Roadmap")
+    assert not _guide_title_matches_game("Sekiro", "Lies of P Trophy Guide & Roadmap")
+
+
+def test_sync_how_to_earn_and_manual_override_across_platforms(tmp_path: Path) -> None:
+    conn = open_database(tmp_path / "tracker.db")
+    try:
+        gid = add_game(conn, "Elden Ring")
+        record_imported_achievements(
+            conn,
+            game_id=gid,
+            items=[
+                ImportedAchievement("p1", "Elemer of the Briar", "Defeated Elemer of the Briar", True, platform="psn", grade="bronze", is_hidden=True),
+                ImportedAchievement("p2", "Enduring Echoes", "Three bells sound.", False, platform="psn", grade="bronze", is_hidden=True),
+            ],
+            source="platform_import",
+            origin="platform_import",
+            verification_level="platform_verified",
+            adapter_id="psn",
+        )
+        record_imported_achievements(
+            conn,
+            game_id=gid,
+            items=[
+                ImportedAchievement("s1", "Elemer of the Briar", "Defeated Elemer of the Briar", False, platform="steam", is_hidden=True),
+            ],
+            source="platform_import",
+            origin="platform_import",
+            verification_level="platform_verified",
+            adapter_id="steam",
+        )
+
+        class FakeGuideFetcher:
+            def get(self, url: str, *, timeout: float = 15.0) -> HttpResponse:
+                if "slug=elden-ring-trophy-guide-roadmap" in url:
+                    return HttpResponse(
+                        200,
+                        json.dumps(
+                            [
+                                {
+                                    "id": 1,
+                                    "slug": "elden-ring-trophy-guide-roadmap",
+                                    "title": {"rendered": "Elden Ring Trophy Guide &amp; Roadmap"},
+                                    "content": {"rendered": SAMPLE_GUIDE_HTML},
+                                }
+                            ]
+                        ).encode("utf-8"),
+                    )
+                return HttpResponse(200, b"[]")
+
+        res = sync_how_to_earn_for_game(conn, gid, fetcher=FakeGuideFetcher())
+        assert res.matched == 2
+        assert res.source_label == "PowerPyx Trophy Guide"
+
+        ded = {a["title"]: a for a in load_deduplicated_achievements(conn, game_id=gid)}
+        assert "Shaded Castle" in ded["Elemer of the Briar"]["how_to_earn"]
+        assert ded["Elemer of the Briar"]["how_to_earn_source"] == "PowerPyx Trophy Guide"
+
+        # Player custom note overrides & is preserved across cross-platform siblings and future guide syncs
+        aid = ded["Elemer of the Briar"]["achievement_id"]
+        saved = set_achievement_how_to_earn(conn, aid, "Defeated the Marias boss in The Shaded Castle")
+        assert saved == "Defeated the Marias boss in The Shaded Castle"
+
+        res2 = sync_how_to_earn_for_game(conn, gid, fetcher=FakeGuideFetcher())
+        assert res2.matched == 1  # Elemer skipped because user note is protected!
+
+        ach_view = build_achievements(conn, game_id=gid)["catalog"]
+        by_t = {a["title"]: a for a in ach_view}
+        assert by_t["Elemer of the Briar"]["how_to_earn"] == "Defeated the Marias boss in The Shaded Castle"
+        assert by_t["Elemer of the Briar"]["how_to_earn_source"] == "user"
+    finally:
+        conn.close()
+
+
+def test_server_guide_and_how_to_earn_endpoints(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import http.client
+    import threading
+
+    from achievement_tracker import server as server_mod
+    from achievement_tracker.guides import GuideSyncSummary
+
+    db_path = tmp_path / "tracker.db"
+    conn = open_database(db_path)
+    gid = add_game(conn, "Elden Ring")
+    record_imported_achievements(
+        conn,
+        game_id=gid,
+        items=[ImportedAchievement("k1", "Elemer of the Briar", "Defeated Elemer of the Briar", True, platform="steam", is_hidden=True)],
+        source="platform_import",
+        origin="platform_import",
+        verification_level="platform_verified",
+        adapter_id="steam",
+    )
+    aid = int(conn.execute("SELECT id FROM achievements WHERE key = 'k1'").fetchone()[0])
+    conn.close()
+
+    srv = make_server(db_path, port=0)
+    thread = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    thread.start()
+    try:
+        port = srv.server_address[1]
+
+        def req(method: str, path: str, payload: dict | None = None, token: str | None = None):
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                body = json.dumps(payload).encode("utf-8") if payload is not None else b""
+                headers = {"Host": f"127.0.0.1:{port}"}
+                if payload is not None:
+                    headers["Content-Type"] = "application/json"
+                    headers["Content-Length"] = str(len(body))
+                if token:
+                    headers["X-CSRF-Token"] = token
+                c.request(method, path, body=body if payload is not None else None, headers=headers)
+                r = c.getresponse()
+                return r.status, json.loads(r.read().decode("utf-8"))
+            finally:
+                c.close()
+
+        _, csrf_doc = req("GET", "/api/csrf")
+        token = csrf_doc["csrf_token"]
+
+        st, doc = req(
+            "POST",
+            "/api/actions/set-how-to-earn",
+            {"achievement_id": aid, "text": "Defeated the Marias boss"},
+            token=token,
+        )
+        assert st == 200
+        assert doc["how_to_earn"] == "Defeated the Marias boss"
+        assert doc["how_to_earn_source"] == "user"
+
+        st, ach_doc = req("GET", f"/api/achievements?game_id={gid}")
+        assert st == 200
+        assert ach_doc["catalog"][0]["how_to_earn"] == "Defeated the Marias boss"
+
+        monkeypatch.setattr(
+            server_mod,
+            "sync_how_to_earn_for_game",
+            lambda _c, g: GuideSyncSummary(g, "Elden Ring", 42, 42, "Elden Ring Trophy Guide", "PowerPyx Trophy Guide"),
+        )
+        st, gdoc = req("POST", "/api/actions/fetch-game-guides", {"game_id": gid}, token=token)
+        assert st == 200
+        assert gdoc["matched"] == 42 and gdoc["source_label"] == "PowerPyx Trophy Guide"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=5)

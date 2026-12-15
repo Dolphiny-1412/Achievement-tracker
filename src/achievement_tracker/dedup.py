@@ -284,6 +284,28 @@ def deduplicate_catalog_rows(rows: Sequence[Mapping[str, Any]]) -> list[dict[str
         if descs and not primary.get("description"):
             primary["description"] = max(descs, key=len)
 
+        # Best non-empty "how_to_earn" guide (prefer player's manual note, otherwise longest fetched guide)
+        guides_user = [
+            (str(x["how_to_earn"]).strip(), str(x.get("how_to_earn_source") or "user"))
+            for x in grp
+            if x.get("how_to_earn")
+            and str(x["how_to_earn"]).strip()
+            and str(x.get("how_to_earn_source") or "").lower() == "user"
+        ]
+        guides_any = [
+            (str(x["how_to_earn"]).strip(), str(x.get("how_to_earn_source") or ""))
+            for x in grp
+            if x.get("how_to_earn") and str(x["how_to_earn"]).strip()
+        ]
+        if guides_user:
+            best_g, best_src = max(guides_user, key=lambda pair: len(pair[0]))
+            primary["how_to_earn"] = best_g
+            primary["how_to_earn_source"] = best_src
+        elif guides_any and not primary.get("how_to_earn"):
+            best_g, best_src = max(guides_any, key=lambda pair: len(pair[0]))
+            primary["how_to_earn"] = best_g
+            primary["how_to_earn_source"] = best_src or None
+
         # Best locally cached icon: keep the primary platform's own artwork (e.g. PSN trophy icon)
         # even when locked (CSS dims/grayscales locked icons) instead of overriding it with another
         # platform's icon_locked_path.
@@ -338,6 +360,7 @@ def load_deduplicated_achievements(
     rows = conn.execute(
         f"""
         SELECT a.id AS achievement_id, a.game_id, a.key, a.title, a.description,
+               a.how_to_earn, a.how_to_earn_source,
                a.source, a.platform, a.grade, a.rarity_percent, a.icon_path, a.icon_locked_path,
                a.is_hidden, a.missable, a.hint_tags, a.pinned, a.pinned_at,
                u.unlocked_at, u.verification_level, u.origin
