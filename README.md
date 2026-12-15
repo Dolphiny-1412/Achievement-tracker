@@ -2,14 +2,14 @@
 
 A launcher-independent, local-first PC & cross-platform game session and achievement hub that works for **any** game — Steam, PlayStation, Xbox / Game Pass, Epic Games, GOG Galaxy, emulators (`shadPS4`, `RPCS3`, RetroAchievements), standalone/offline installs, and delisted titles. Stores everything in a local SQLite database and runs either installed or straight from a USB drive (portable mode) with **zero third-party Python dependencies** on 64-bit Windows.
 
-> See [docs/STATUS.md](docs/STATUS.md) for verified test results (`286` automated tests), live Windows verification notes, and known limitations.
+> See [docs/STATUS.md](docs/STATUS.md) for verified test results (`288` automated tests), live Windows verification notes, and known limitations.
 
 ## Highlights
 
 - **Unified Cross-Platform Trophy & Achievement Hub**
   - Losslessly deduplicates identical achievements across platforms (PSN + Steam + Xbox + Epic + GOG) and multi-generation PS4/PS5 trophy stacks onto a single card, prioritizing PlayStation's official Platinum/Gold/Silver/Bronze trophy grading while displaying earned `✓` tags for every platform.
   - Automatically assigns rarity-derived trophy grades (**Gold `<10%`**, **Silver `<35%`**, **Bronze `>=35%`**) to ungraded Steam/PC achievements using synced global unlock rates.
-  - **Auto-Earned PC Platinums:** When 100% of a game's non-Platinum achievements (`>= 5`) are verified unlocked on PC/emulator, its locked Platinum trophy automatically unlocks (`rule_derived`), triggering full Platinum XP, the `+250 XP` Mastery Bonus, and a grand Platinum celebration.
+  - **Auto-Earned PC Platinums & Base Game vs. DLC / Chapter Groups:** Splits games into collapsible **Base Game** and official **DLC / Chapter** sections (with per-section progress bars and quick filter chips) using PlayStation's official Trophy Groups API (inherited onto unified PSN+Steam cards). Completing 100% of verified Base Game non-Platinum achievements (`>= 5`) automatically unlocks the Base Game Platinum (`rule_derived`), triggering full Platinum XP, the `+250 XP` Mastery Bonus, and a grand Platinum celebration.
 - **Sleek Local Dashboard (6 Built-In Themes, Zero External Requests)**
   - Searchable, filterable two-pane library sidebar with **Console / Device** filters (`PC`, `PS5`, `PS4`, `PS3`, `PS Vita`, `Xbox`, `Switch`, `Steam Deck`, `Mobile`, `Retro`), **Status** tags (`Playing`, `Completed`, `Backlog`, `On Hold`, `Dropped`), and automatic **Game vs. App** separation (excludes launchers & desktop utilities from counts, playtime, and XP).
   - **Official HD Game Art & Hero Banners:** Fetches official `512×512` PS5 cover art, `616×353` Steam HD capsules, and `1920×620` Steam `library_hero.jpg` Game Page backdrops sized cleanly to each image's aspect ratio (plus a local **Set Cover Icon** image picker).
@@ -114,8 +114,8 @@ achievement-tracker build-portable dist\AchievementTracker-Portable --include-da
 
 | Path | Purpose |
 |---|---|
-| `src/achievement_tracker/` | Core package (pure Python stdlib runtime on 64-bit Windows, SQLite schema v15) |
-| `tests/` | Automated test suite (`286` tests via `pytest`) |
+| `src/achievement_tracker/` | Core package (pure Python stdlib runtime on 64-bit Windows, SQLite schema v16) |
+| `tests/` | Automated test suite (`288` tests via `pytest`) |
 | `integrations/` | Playnite bridge & Heroic/custom launcher hooks |
 | `sdk/` | Layer 2 connector client SDK & external plugin example |
 | `fixtures/` | Runnable fake test game for Layer 2 connector protocol |

@@ -22,7 +22,7 @@ def test_connect_sets_foreign_keys_and_wal(db_path: Path) -> None:
 
 def test_migrate_fresh_database_reaches_latest_version(conn: sqlite3.Connection) -> None:
     latest = db.discover_migrations()[-1][0]
-    assert db.schema_version(conn) == latest == 15
+    assert db.schema_version(conn) == latest == 16
     session_cols = {r["name"] for r in conn.execute("PRAGMA table_info(sessions)")}
     assert "last_seen_at" in session_cols
     exec_cols = {r["name"] for r in conn.execute("PRAGMA table_info(game_executables)")}
@@ -44,6 +44,9 @@ def test_migrate_fresh_database_reaches_latest_version(conn: sqlite3.Connection)
         "progress_current",
         "progress_target",
         "progress_unit",
+        "group_id",
+        "group_name",
+        "is_dlc",
     }.issubset(ach_cols)
     game_cols = {r["name"] for r in conn.execute("PRAGMA table_info(games)")}
     assert {"icon_url", "icon_path", "hero_path", "sidebar_icon_path", "status", "category", "devices"}.issubset(game_cols)
@@ -53,8 +56,8 @@ def test_migrate_fresh_database_reaches_latest_version(conn: sqlite3.Connection)
 
 
 def test_migrate_is_idempotent(conn: sqlite3.Connection) -> None:
-    assert db.migrate(conn) == 15
-    assert db.migrate(conn) == 15
+    assert db.migrate(conn) == 16
+    assert db.migrate(conn) == 16
 
 
 def test_migrate_v2_to_v3_preserves_existing_data(tmp_path: Path) -> None:
@@ -77,8 +80,8 @@ def test_migrate_v2_to_v3_preserves_existing_data(tmp_path: Path) -> None:
             "INSERT INTO sessions (game_id, started_at, last_seen_at) VALUES (?, '2026-01-01T00:00:00.000Z', '2026-01-01T00:10:00.000Z')",
             (gid,),
         )
-        # Now upgrade to latest (v15) using real migrations directory
-        assert db.migrate(conn) == 15
+        # Now upgrade to latest (v16) using real migrations directory
+        assert db.migrate(conn) == 16
         rules = conn.execute("SELECT process_name, install_dir FROM game_executables").fetchall()
         assert [(r["process_name"], r["install_dir"]) for r in rules] == [("ZZZ.exe", None)]
         assert conn.execute("SELECT count(*) FROM sessions").fetchone()[0] == 1

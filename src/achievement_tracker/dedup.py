@@ -346,6 +346,17 @@ def deduplicate_catalog_rows(rows: Sequence[Mapping[str, Any]]) -> list[dict[str
                     primary["icon"] = x["icon"]
                     break
 
+        # Inherit official DLC / Chapter group metadata (e.g. from PSN onto unified PSN+Steam cards)
+        grp_rows = [x for x in grp if x.get("group_id")]
+        if grp_rows and not primary.get("group_id"):
+            # Prefer PSN row's group metadata
+            psn_grp = next((x for x in grp_rows if str(x.get("platform") or "").lower() == "psn"), grp_rows[0])
+            primary["group_id"] = psn_grp.get("group_id")
+            primary["group_name"] = psn_grp.get("group_name")
+            primary["is_dlc"] = bool(psn_grp.get("is_dlc"))
+        elif "is_dlc" in primary:
+            primary["is_dlc"] = bool(primary.get("is_dlc"))
+
         # Merge spoiler/hint metadata safely
         if "is_hidden" in primary:
             primary["is_hidden"] = any(bool(x.get("is_hidden")) for x in grp)
@@ -383,6 +394,7 @@ def load_deduplicated_achievements(
         SELECT a.id AS achievement_id, a.game_id, a.key, a.title, a.description,
                a.how_to_earn, a.how_to_earn_source,
                a.progress_current, a.progress_target, a.progress_unit,
+               a.group_id, a.group_name, a.is_dlc,
                a.source, a.platform, a.grade, a.rarity_percent, a.icon_path, a.icon_locked_path,
                a.is_hidden, a.missable, a.hint_tags, a.pinned, a.pinned_at,
                u.unlocked_at, u.verification_level, u.origin

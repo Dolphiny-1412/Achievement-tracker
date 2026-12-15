@@ -27,6 +27,7 @@ from .adapters.psn import (
     sync_psn_catalog_for_game,
     sync_psn_hidden_and_descriptions,
     sync_psn_rarity_for_database,
+    sync_psn_trophy_groups_for_database,
 )
 from .adapters.retroachievements import fetch_retroachievements
 from .adapters.steam import (
@@ -2193,6 +2194,10 @@ def _cmd_sync_metadata(args, db_path: Path, _factory) -> int:
                 )
                 games_upd += pg
                 rows_upd += pr
+                _gg, gr = sync_psn_trophy_groups_for_database(
+                    conn, npsso=npsso, data_dir=db_path.parent, game_id=gid
+                )
+                rows_upd += gr
                 ran_any = True
             except PluginDisabledError as exc:
                 last_disabled = exc

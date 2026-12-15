@@ -116,8 +116,10 @@ const state = {
   achStatusFilter: "all",
   achGradeFilter: "all",
   achHiddenFilter: "all",
+  achGroupFilter: "all",
   achSortFilter: "default",
   achSearch: "",
+  collapsedGroups: new Set(),
   startupEnabled: false,
   startupSupported: false,
   settings: {
@@ -1268,6 +1270,186 @@ function formatAchProgress(u) {
   };
 }
 
+function buildAchievementCard(u) {
+  const isUnlocked = u.unlocked !== undefined ? u.unlocked : true;
+  const masked = isHiddenMasked(u);
+  const displayTitle = masked ? hiddenPlaceholderTitle(u) : u.title;
+  const card = el(
+    "div",
+    null,
+    `ach-card clickable ${isUnlocked ? "unlocked" : "locked"}${masked ? " spoiler-masked" : ""}`
+  );
+  card.tabIndex = 0;
+  card.setAttribute("role", "button");
+  card.setAttribute("aria-label", `Inspect achievement ${displayTitle || ""}`);
+  card.addEventListener("click", () => openAchievementModal(u));
+  card.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      openAchievementModal(u);
+    }
+  });
+  const head = el("div", null, "ach-head");
+  head.appendChild(masked ? makeHiddenIconNode() : makeAchIconNode(u.icon, u.source, isUnlocked, false));
+
+  const body = el("div", null, "ach-body");
+  body.appendChild(el("div", displayTitle, "ach-title"));
+  const meta = el("div", null, "ach-meta");
+  if (!/^\d+$/.test(state.achGameFilter)) {
+    meta.appendChild(el("span", u.game_name || "Global", "badge"));
+  }
+  if (u.is_dlc) {
+    const dlcBadge = el("span", "DLC", "badge dlc-badge");
+    if (u.group_name) dlcBadge.title = u.group_name;
+    meta.appendChild(dlcBadge);
+  }
+  meta.appendChild(el("span", SOURCE_LABELS[u.source] || u.source, `badge src-${u.source}`));
+  const plats =
+    Array.isArray(u.platforms) && u.platforms.length > 0
+      ? u.platforms
+      : u.platform
+        ? [u.platform]
+        : [];
+  appendPlatformTags(meta, plats, u.unlocked_platforms || []);
+  if (u.grade) {
+    const gBadge = el("span", u.grade.toUpperCase(), `badge grade-${u.grade}`);
+    if (u.grade_inferred) {
+      gBadge.title = "Grade derived from global rarity (<10% Gold · <35% Silver · ≥35% Bronze)";
+    }
+    meta.appendChild(gBadge);
+  }
+  if (u.is_hidden) {
+    meta.appendChild(el("span", "Hidden", "badge hidden-badge"));
+  }
+  if (typeof u.rarity_percent === "number") {
+    const pct = u.rarity_percent;
+    const tier = pct < 5 ? "ultra" : pct < 15 ? "very-rare" : pct < 35 ? "rare" : "common";
+    const label =
+      pct < 5
+        ? `Ultra Rare · ${pct.toFixed(1)}%`
+        : pct < 15
+          ? `Very Rare · ${pct.toFixed(1)}%`
+          : pct < 35
+            ? `Rare · ${pct.toFixed(1)}%`
+            : `${pct.toFixed(1)}%`;
+    meta.appendChild(el("span", label, `badge rarity-${tier}`));
+  }
+  const isSelfReported =
+    isUnlocked && (u.verification_level === "self_reported" || u.source === "tracker_manual");
+  if (isSelfReported) {
+    meta.appendChild(el("span", "0 XP · Self-Reported", "badge xp-pill zero"));
+  } else if (typeof u.xp === "number" && u.xp > 0) {
+    meta.appendChild(
+      el("span", isUnlocked ? `+${u.xp} XP` : `${u.xp} XP`, `badge xp-pill${isUnlocked ? "" : " locked"}`)
+    );
+  }
+  if (isUnlocked && u.verification_level && !isSelfReported) {
+    meta.appendChild(el("span", u.verification_level, "badge muted"));
+  } else if (!isUnlocked) {
+    meta.appendChild(el("span", "Locked", "badge muted"));
+  }
+  body.appendChild(meta);
+  if (masked) {
+    body.appendChild(
+      el(
+        "div",
+        "Hidden to avoid spoilers — click Reveal Spoiler to view, or unlock it in-game.",
+        "small muted ach-spoiler-note"
+      )
+    );
+  } else {
+    if (u.description) {
+      body.appendChild(el("div", u.description, "small muted"));
+    }
+    if (u.how_to_earn && u.how_to_earn !== u.description) {
+      const howBox = el("div", null, "small ach-how-note");
+      howBox.appendChild(el("span", isUnlocked ? "How earned:" : "How to earn:", "ach-how-label"));
+      howBox.appendChild(document.createTextNode(u.how_to_earn));
+      body.appendChild(howBox);
+    }
+  }
+  if (isUnlocked) {
+    const howLine = formatEarnedHow(u);
+    const timePart = u.unlocked_at ? ` · ${fmtTime(u.unlocked_at)}` : "";
+    body.appendChild(el("div", `${howLine}${timePart}`, "small muted"));
+  }
+  if (!masked && (!state.settings || state.settings.show_progress_bars !== false)) {
+    const prog = formatAchProgress(u);
+    const pWrap = el("div", null, "ach-progress-wrap");
+    const pHead = el("div", null, "ach-progress-head");
+    pHead.appendChild(el("span", prog.label));
+    pHead.appendChild(el("span", `${prog.pct}%`));
+    pWrap.appendChild(pHead);
+    const pTrack = el("div", null, "ach-progress-track");
+    const pFill = el("div", null, `ach-progress-fill${prog.done ? " done" : ""}`);
+    pFill.style.width = `${prog.pct}%`;
+    pTrack.appendChild(pFill);
+    pWrap.appendChild(pTrack);
+    body.appendChild(pWrap);
+  }
+  if (!isUnlocked && u.achievement_id) {
+    const act = el("div", null, "ach-actions");
+    if (u.is_hidden) {
+      const revBtn = el("button", masked ? "Reveal Spoiler" : "Hide Spoiler", "btn btn-tiny");
+      revBtn.type = "button";
+      revBtn.title = masked
+        ? "Reveal this hidden achievement's title, description, and icon"
+        : "Hide this achievement's spoilers again";
+      revBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        toggleHiddenSpoiler(u);
+        renderAchievements();
+      });
+      act.appendChild(revBtn);
+    }
+    const btn = el("button", "Unlock (0 XP)", "btn btn-tiny");
+    btn.type = "button";
+    btn.title = "Temporarily mark unlocked in your hub (self-reported, awards 0 XP)";
+    btn.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      btn.disabled = true;
+      try {
+        await postAction("/api/actions/toggle-achievement", {
+          achievement_id: u.achievement_id,
+          unlocked: true,
+        });
+        showToast(`Marked "${u.title}" unlocked (Self-Reported · 0 XP).`, true);
+        await refresh({ forceAchievements: true });
+      } catch (err) {
+        btn.disabled = false;
+        showToast(err.message, false);
+      }
+    });
+    act.appendChild(btn);
+    body.appendChild(act);
+  } else if (isSelfReported && u.achievement_id && u.verification_level === "self_reported") {
+    const act = el("div", null, "ach-actions");
+    const btn = el("button", "Undo", "btn btn-tiny");
+    btn.type = "button";
+    btn.title = "Revert this self-reported unlock back to Locked";
+    btn.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      btn.disabled = true;
+      try {
+        await postAction("/api/actions/toggle-achievement", {
+          achievement_id: u.achievement_id,
+          unlocked: false,
+        });
+        showToast(`Reverted "${u.title}" back to Locked.`, true);
+        await refresh({ forceAchievements: true });
+      } catch (err) {
+        btn.disabled = false;
+        showToast(err.message, false);
+      }
+    });
+    act.appendChild(btn);
+    body.appendChild(act);
+  }
+  head.appendChild(body);
+  card.appendChild(head);
+  return card;
+}
+
 function renderAchievements() {
   const data = state.achievements;
   if (!data) return;
@@ -1279,189 +1461,112 @@ function renderAchievements() {
   const note = document.getElementById("ach-count-note");
   note.textContent = `(showing ${items.length} of ${state.achTotal})`;
 
+  // Base Game vs DLC / Chapter filter bar when a single game has DLC groups
+  const groupBar = document.getElementById("ach-group-bar");
+  const groups = Array.isArray(data.groups) ? data.groups : [];
+  const hasMultipleGroups = /^\d+$/.test(state.achGameFilter) && groups.length > 1;
+  if (groupBar) {
+    groupBar.classList.toggle("hidden", !hasMultipleGroups);
+    if (hasMultipleGroups) {
+      const totalUn = groups.reduce((acc, g) => acc + (g.unlocked || 0), 0);
+      const totalAll = groups.reduce((acc, g) => acc + (g.total || 0), 0);
+      const baseGrp = groups.find((g) => !g.is_dlc);
+      const dlcGrps = groups.filter((g) => g.is_dlc);
+      const dlcUn = dlcGrps.reduce((acc, g) => acc + (g.unlocked || 0), 0);
+      const dlcAll = dlcGrps.reduce((acc, g) => acc + (g.total || 0), 0);
+
+      const makeChip = (val, label) => {
+        const b = el("button", label, `chip${state.achGroupFilter === val ? " active" : ""}`);
+        b.type = "button";
+        b.addEventListener("click", () => {
+          state.achGroupFilter = val;
+          fetchAchievements().catch((err) => showToast(err.message, false));
+        });
+        return b;
+      };
+
+      const chips = [makeChip("all", `All (${totalUn}/${totalAll})`)];
+      if (baseGrp) {
+        chips.push(makeChip("base", `Base Game (${baseGrp.unlocked}/${baseGrp.total})`));
+      }
+      if (dlcAll > 0) {
+        chips.push(makeChip("dlc", `DLC & Chapters (${dlcUn}/${dlcAll})`));
+      }
+      for (const dg of dlcGrps) {
+        chips.push(makeChip(dg.id, `${dg.name} (${dg.unlocked}/${dg.total})`));
+      }
+      groupBar.replaceChildren(...chips);
+    } else {
+      groupBar.replaceChildren();
+    }
+  }
+
   const unlockWrap = document.getElementById("unlock-list");
   if (items.length === 0) {
+    unlockWrap.className = "ach-grid";
     unlockWrap.replaceChildren(el("p", "No achievements match this filter.", "muted"));
-  } else {
-    unlockWrap.replaceChildren(
-      ...items.map((u) => {
-        const isUnlocked = u.unlocked !== undefined ? u.unlocked : true;
-        const masked = isHiddenMasked(u);
-        const displayTitle = masked ? hiddenPlaceholderTitle(u) : u.title;
-        const card = el(
-          "div",
-          null,
-          `ach-card clickable ${isUnlocked ? "unlocked" : "locked"}${masked ? " spoiler-masked" : ""}`
-        );
-        card.tabIndex = 0;
-        card.setAttribute("role", "button");
-        card.setAttribute("aria-label", `Inspect achievement ${displayTitle || ""}`);
-        card.addEventListener("click", () => openAchievementModal(u));
-        card.addEventListener("keydown", (e) => {
-          if (e.key === "Enter" || e.key === " ") {
-            e.preventDefault();
-            openAchievementModal(u);
-          }
+  } else if (hasMultipleGroups && state.achSortFilter === "default") {
+    // Group visually into Base Game + each DLC / Chapter section with per-section progress bar!
+    unlockWrap.className = "ach-groups-container";
+    const bucketMap = new Map();
+    for (const u of items) {
+      const gidKey = u.group_id || "default";
+      if (!bucketMap.has(gidKey)) {
+        bucketMap.set(gidKey, {
+          id: gidKey,
+          name: u.group_name || (u.is_dlc ? `DLC ${gidKey}` : "Base Game"),
+          is_dlc: Boolean(u.is_dlc),
+          items: [],
         });
-        const head = el("div", null, "ach-head");
-        head.appendChild(masked ? makeHiddenIconNode() : makeAchIconNode(u.icon, u.source, isUnlocked, false));
+      }
+      bucketMap.get(gidKey).items.push(u);
+    }
+    const sections = [];
+    for (const grp of bucketMap.values()) {
+      const secKey = `${state.achGameFilter}:${grp.id}`;
+      const collapsed = state.collapsedGroups.has(secKey);
+      const sec = el("div", null, "ach-group-section");
+      const unCount = grp.items.filter((x) => x.unlocked !== false).length;
+      const totCount = grp.items.length;
+      const pct = totCount > 0 ? Math.round((unCount / totCount) * 100) : 0;
 
-        const body = el("div", null, "ach-body");
-        body.appendChild(el("div", displayTitle, "ach-title"));
-        const meta = el("div", null, "ach-meta");
-        if (!/^\d+$/.test(state.achGameFilter)) {
-          meta.appendChild(el("span", u.game_name || "Global", "badge"));
-        }
-        meta.appendChild(
-          el("span", SOURCE_LABELS[u.source] || u.source, `badge src-${u.source}`)
-        );
-        const plats =
-          Array.isArray(u.platforms) && u.platforms.length > 0
-            ? u.platforms
-            : u.platform
-              ? [u.platform]
-              : [];
-        appendPlatformTags(meta, plats, u.unlocked_platforms || []);
-        if (u.grade) {
-          const gBadge = el("span", u.grade.toUpperCase(), `badge grade-${u.grade}`);
-          if (u.grade_inferred) {
-            gBadge.title = "Grade derived from global rarity (<10% Gold · <35% Silver · ≥35% Bronze)";
-          }
-          meta.appendChild(gBadge);
-        }
-        if (u.is_hidden) {
-          meta.appendChild(el("span", "Hidden", "badge hidden-badge"));
-        }
-        if (typeof u.rarity_percent === "number") {
-          const pct = u.rarity_percent;
-          const tier =
-            pct < 5 ? "ultra" : pct < 15 ? "very-rare" : pct < 35 ? "rare" : "common";
-          const label =
-            pct < 5
-              ? `Ultra Rare · ${pct.toFixed(1)}%`
-              : pct < 15
-                ? `Very Rare · ${pct.toFixed(1)}%`
-                : pct < 35
-                  ? `Rare · ${pct.toFixed(1)}%`
-                  : `${pct.toFixed(1)}%`;
-          meta.appendChild(el("span", label, `badge rarity-${tier}`));
-        }
-        const isSelfReported =
-          isUnlocked && (u.verification_level === "self_reported" || u.source === "tracker_manual");
-        if (isSelfReported) {
-          meta.appendChild(el("span", "0 XP · Self-Reported", "badge xp-pill zero"));
-        } else if (typeof u.xp === "number" && u.xp > 0) {
-          meta.appendChild(
-            el("span", isUnlocked ? `+${u.xp} XP` : `${u.xp} XP`, `badge xp-pill${isUnlocked ? "" : " locked"}`)
-          );
-        }
-        if (isUnlocked && u.verification_level && !isSelfReported) {
-          meta.appendChild(el("span", u.verification_level, "badge muted"));
-        } else if (!isUnlocked) {
-          meta.appendChild(el("span", "Locked", "badge muted"));
-        }
-        body.appendChild(meta);
-        if (masked) {
-          body.appendChild(
-            el(
-              "div",
-              "Hidden to avoid spoilers — click Reveal Spoiler to view, or unlock it in-game.",
-              "small muted ach-spoiler-note"
-            )
-          );
-        } else {
-          if (u.description) {
-            body.appendChild(el("div", u.description, "small muted"));
-          }
-          if (u.how_to_earn && u.how_to_earn !== u.description) {
-            const howBox = el("div", null, "small ach-how-note");
-            howBox.appendChild(el("span", isUnlocked ? "How earned:" : "How to earn:", "ach-how-label"));
-            howBox.appendChild(document.createTextNode(u.how_to_earn));
-            body.appendChild(howBox);
-          }
-        }
-        if (isUnlocked) {
-          const howLine = formatEarnedHow(u);
-          const timePart = u.unlocked_at ? ` · ${fmtTime(u.unlocked_at)}` : "";
-          body.appendChild(el("div", `${howLine}${timePart}`, "small muted"));
-        }
-        if (!masked && (!state.settings || state.settings.show_progress_bars !== false)) {
-          const prog = formatAchProgress(u);
-          const pWrap = el("div", null, "ach-progress-wrap");
-          const pHead = el("div", null, "ach-progress-head");
-          pHead.appendChild(el("span", prog.label));
-          pHead.appendChild(el("span", `${prog.pct}%`));
-          pWrap.appendChild(pHead);
-          const pTrack = el("div", null, "ach-progress-track");
-          const pFill = el("div", null, `ach-progress-fill${prog.done ? " done" : ""}`);
-          pFill.style.width = `${prog.pct}%`;
-          pTrack.appendChild(pFill);
-          pWrap.appendChild(pTrack);
-          body.appendChild(pWrap);
-        }
-        if (!isUnlocked && u.achievement_id) {
-          const act = el("div", null, "ach-actions");
-          if (u.is_hidden) {
-            const revBtn = el("button", masked ? "Reveal Spoiler" : "Hide Spoiler", "btn btn-tiny");
-            revBtn.type = "button";
-            revBtn.title = masked
-              ? "Reveal this hidden achievement's title, description, and icon"
-              : "Hide this achievement's spoilers again";
-            revBtn.addEventListener("click", (e) => {
-              e.stopPropagation();
-              toggleHiddenSpoiler(u);
-              renderAchievements();
-            });
-            act.appendChild(revBtn);
-          }
-          const btn = el("button", "Unlock (0 XP)", "btn btn-tiny");
-          btn.type = "button";
-          btn.title = "Temporarily mark unlocked in your hub (self-reported, awards 0 XP)";
-          btn.addEventListener("click", async (e) => {
-            e.stopPropagation();
-            btn.disabled = true;
-            try {
-              await postAction("/api/actions/toggle-achievement", {
-                achievement_id: u.achievement_id,
-                unlocked: true,
-              });
-              showToast(`Marked "${u.title}" unlocked (Self-Reported · 0 XP).`, true);
-              await refresh({ forceAchievements: true });
-            } catch (err) {
-              btn.disabled = false;
-              showToast(err.message, false);
-            }
-          });
-          act.appendChild(btn);
-          body.appendChild(act);
-        } else if (isSelfReported && u.achievement_id && u.verification_level === "self_reported") {
-          const act = el("div", null, "ach-actions");
-          const btn = el("button", "Undo", "btn btn-tiny");
-          btn.type = "button";
-          btn.title = "Revert this self-reported unlock back to Locked";
-          btn.addEventListener("click", async (e) => {
-            e.stopPropagation();
-            btn.disabled = true;
-            try {
-              await postAction("/api/actions/toggle-achievement", {
-                achievement_id: u.achievement_id,
-                unlocked: false,
-              });
-              showToast(`Reverted "${u.title}" back to Locked.`, true);
-              await refresh({ forceAchievements: true });
-            } catch (err) {
-              btn.disabled = false;
-              showToast(err.message, false);
-            }
-          });
-          act.appendChild(btn);
-          body.appendChild(act);
-        }
-        head.appendChild(body);
-        card.appendChild(head);
-        return card;
-      })
-    );
+      const hdr = el("button", null, "ach-group-header");
+      hdr.type = "button";
+      const left = el("div", null, "ach-group-title-row");
+      left.appendChild(el("span", collapsed ? "▸" : "▾", "muted"));
+      left.appendChild(
+        el("span", grp.is_dlc ? "DLC" : "BASE GAME", `badge ${grp.is_dlc ? "dlc-badge" : "base-badge"}`)
+      );
+      left.appendChild(el("span", grp.name, "ach-group-title"));
+      hdr.appendChild(left);
+
+      const right = el("div", null, "ach-group-stats");
+      right.appendChild(el("span", `${unCount} / ${totCount} (${pct}%)`));
+      const bar = el("div", null, "ach-group-mini-bar");
+      const fill = el("div", null, `ach-progress-fill${pct === 100 ? " done" : ""}`);
+      fill.style.width = `${pct}%`;
+      bar.appendChild(fill);
+      right.appendChild(bar);
+      hdr.appendChild(right);
+
+      hdr.addEventListener("click", () => {
+        if (state.collapsedGroups.has(secKey)) state.collapsedGroups.delete(secKey);
+        else state.collapsedGroups.add(secKey);
+        renderAchievements();
+      });
+      sec.appendChild(hdr);
+
+      if (!collapsed) {
+        const grid = el("div", null, "ach-grid");
+        grid.replaceChildren(...grp.items.map(buildAchievementCard));
+        sec.appendChild(grid);
+      }
+      sections.push(sec);
+    }
+    unlockWrap.replaceChildren(...sections);
+  } else {
+    unlockWrap.className = "ach-grid";
+    unlockWrap.replaceChildren(...items.map(buildAchievementCard));
   }
 
   const moreWrap = document.getElementById("ach-more-wrap");
@@ -1508,8 +1613,9 @@ async function postAction(url, body) {
 
 async function fetchAchievements({ append = false } = {}) {
   const offset = append ? state.achCatalog.length : 0;
+  const isSingleGame = /^\d+$/.test(state.achGameFilter);
   const params = new URLSearchParams();
-  params.set("limit", String(ACH_PAGE_SIZE));
+  params.set("limit", String(isSingleGame ? 500 : ACH_PAGE_SIZE));
   params.set("offset", String(offset));
   if (state.achGameFilter !== "all") params.set("game_id", state.achGameFilter);
   if (state.achPlatformFilter !== "all") params.set("platform", state.achPlatformFilter);
@@ -1517,6 +1623,7 @@ async function fetchAchievements({ append = false } = {}) {
   if (state.achStatusFilter !== "all") params.set("status", state.achStatusFilter);
   if (state.achGradeFilter !== "all") params.set("grade", state.achGradeFilter);
   if (state.achHiddenFilter !== "all") params.set("hidden", state.achHiddenFilter);
+  if (isSingleGame && state.achGroupFilter !== "all") params.set("group", state.achGroupFilter);
   if (state.achSortFilter !== "default") params.set("sort", state.achSortFilter);
   if (state.achSearch.trim()) params.set("q", state.achSearch.trim());
 
@@ -1922,6 +2029,7 @@ function openGameAchievements(gameId) {
     state.revealedHiddenIds.clear();
   }
   state.achGameFilter = String(gameId);
+  state.achGroupFilter = "all";
   const sel = document.getElementById("ach-game-filter");
   if (sel) sel.value = String(gameId);
   switchTab("achievements");
@@ -2861,6 +2969,7 @@ function wireEvents() {
   });
   document.getElementById("ach-game-filter").addEventListener("change", (e) => {
     state.achGameFilter = e.target.value;
+    state.achGroupFilter = "all";
     reloadAchievements();
   });
   document.getElementById("ach-platform-filter").addEventListener("change", (e) => {

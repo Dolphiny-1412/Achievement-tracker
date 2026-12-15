@@ -101,6 +101,9 @@ class ImportedAchievement:
     progress_current: float | None = None
     progress_target: float | None = None
     progress_unit: str | None = None
+    group_id: str | None = None
+    group_name: str | None = None
+    is_dlc: bool = False
 
 
 # -- Built-in adapter manifests (disabled by default!) ------------------------

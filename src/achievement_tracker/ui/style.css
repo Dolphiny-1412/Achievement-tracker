@@ -1574,6 +1574,77 @@ tr:last-child td { border-bottom: none; }
   align-items: center;
   gap: 12px;
 }
+.ach-group-bar {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+.ach-groups-container {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+.ach-group-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.ach-group-header {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--line-bright);
+  background: var(--panel);
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.ach-group-header:hover {
+  border-color: var(--accent);
+}
+.ach-group-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.ach-group-title {
+  font-weight: 700;
+  font-size: 0.96rem;
+}
+.ach-group-stats {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 0.8rem;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.ach-group-mini-bar {
+  width: 84px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  overflow: hidden;
+}
+.badge.dlc-badge {
+  color: #f59e0b;
+  border-color: rgba(245, 158, 11, 0.5);
+  background: rgba(245, 158, 11, 0.12);
+}
+.badge.base-badge {
+  color: var(--accent);
+  border-color: rgba(79, 163, 255, 0.5);
+  background: rgba(79, 163, 255, 0.12);
+}
 
 @media (max-width: 980px) {
   .app-shell { grid-template-columns: 1fr; }

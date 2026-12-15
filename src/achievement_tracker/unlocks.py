@@ -422,6 +422,22 @@ def record_imported_achievements(
                     """,
                     (p_cur, p_cur, float(item.progress_target), item.progress_unit, achievement_id),
                 )
+            if item.group_id is not None or item.group_name is not None or item.is_dlc:
+                conn.execute(
+                    """
+                    UPDATE achievements
+                    SET group_id = coalesce(?, group_id),
+                        group_name = coalesce(?, group_name),
+                        is_dlc = CASE WHEN ? = 1 THEN 1 ELSE is_dlc END
+                    WHERE id = ?
+                    """,
+                    (
+                        item.group_id,
+                        item.group_name,
+                        1 if item.is_dlc else 0,
+                        achievement_id,
+                    ),
+                )
             if not item.achieved:
                 continue
             occurred = item.unlocked_at or now
@@ -539,6 +555,7 @@ def sync_derived_platinums(
                 x
                 for x in unified
                 if str(x.get("grade") or "").lower() != "platinum"
+                and not bool(x.get("is_dlc"))
                 and str(x.get("source") or "") in ("platform_import", "game_connector", "emulator")
             ]
             if not platinums or len(non_plats) < MIN_NON_PLATINUM_FOR_DERIVED_PLATINUM:

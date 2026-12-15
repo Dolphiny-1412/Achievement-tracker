@@ -330,6 +330,50 @@ def fetch_psn_titles(
     return titles
 
 
+def fetch_psn_trophy_groups(
+    access_token: str,
+    np_communication_id: str,
+    *,
+    np_service_name: str,
+    transport: PsnTransport | None = None,
+) -> dict[str, str]:
+    """Fetch official PSN trophy group names (``'default'`` -> Base Game, ``'001'`` -> DLC/Chapter)."""
+    http = transport or UrllibPsnTransport()
+    hdrs = {"Authorization": f"Bearer {access_token}", "Accept-Language": "en-US"}
+    url = (
+        f"{_TROPHY_BASE}/npCommunicationIds/{np_communication_id}"
+        f"/trophyGroups?{urlencode({'npServiceName': np_service_name})}"
+    )
+    try:
+        resp = http.request("GET", url, headers=hdrs)
+    except AdapterError:
+        return {}
+    if resp.status != 200:
+        return {}
+    try:
+        doc = _json_obj(resp)
+    except AdapterError:
+        return {}
+    out: dict[str, str] = {}
+    for grp in doc.get("trophyGroups") or []:
+        if not isinstance(grp, dict):
+            continue
+        gid_s = str(grp.get("trophyGroupId") or "").strip()
+        gname = str(grp.get("trophyGroupName") or "").strip()
+        if gid_s:
+            out[gid_s] = "Base Game" if gid_s.lower() == "default" else (gname or f"DLC {gid_s}")
+    return out
+
+
+def _group_meta_for_trophy(entry: Mapping[str, Any], group_names: Mapping[str, str]) -> tuple[str | None, str | None, bool]:
+    raw_gid = str(entry.get("trophyGroupId") or "").strip()
+    if not raw_gid:
+        return (None, None, False)
+    if raw_gid.lower() == "default":
+        return ("default", "Base Game", False)
+    return (raw_gid, group_names.get(raw_gid) or f"DLC {raw_gid}", True)
+
+
 def fetch_psn_trophies_for_title(
     access_token: str,
     title: PsnTitle,
@@ -372,6 +416,12 @@ def fetch_psn_trophies_for_title(
         if isinstance(entry, dict) and entry.get("trophyId") is not None:
             earned_by_id[str(entry["trophyId"])] = entry
 
+    group_names = fetch_psn_trophy_groups(
+        access_token,
+        title.np_communication_id,
+        np_service_name=title.np_service_name,
+        transport=http,
+    )
     items: list[ImportedAchievement] = []
     all_ids = sorted(set(defs_by_id.keys()) | set(earned_by_id.keys()), key=lambda x: (len(x), x))
     for tid in all_ids:
@@ -386,6 +436,7 @@ def fetch_psn_trophies_for_title(
         achieved = bool(u.get("earned"))
         unlocked_at = _parse_psn_iso(u.get("earnedDateTime")) if achieved else None
         is_hidden = bool(d.get("trophyHidden") or u.get("trophyHidden"))
+        grp_id, grp_name, is_dlc = _group_meta_for_trophy(d, group_names)
         raw_rate = u.get("trophyEarnedRate")
         rarity_percent: float | None = None
         if raw_rate is not None and not isinstance(raw_rate, bool):
@@ -412,6 +463,9 @@ def fetch_psn_trophies_for_title(
                 icon_url=icon_url,
                 is_hidden=is_hidden,
                 rarity_percent=rarity_percent,
+                group_id=grp_id,
+                group_name=grp_name,
+                is_dlc=is_dlc,
             )
         )
     return items
@@ -468,6 +522,9 @@ def fetch_psn_trophy_catalog_only(
         raise AdapterError(f"PSN trophy catalog not found for {np_id} (HTTP {last_status})")
 
     plat_label = (psn_platform or ("PS5" if resolved_svc == "trophy2" else "PS4")).strip()
+    group_names = fetch_psn_trophy_groups(
+        access_token, np_id, np_service_name=resolved_svc, transport=http
+    )
     items: list[ImportedAchievement] = []
     for entry in def_data.get("trophies") or []:
         if not isinstance(entry, dict) or entry.get("trophyId") is None:
@@ -480,6 +537,7 @@ def fetch_psn_trophy_catalog_only(
         raw_icon = entry.get("trophyIconUrl")
         icon_url = str(raw_icon).strip() if isinstance(raw_icon, str) and raw_icon.strip() else None
         is_hidden = bool(entry.get("trophyHidden"))
+        grp_id, grp_name, is_dlc = _group_meta_for_trophy(entry, group_names)
         items.append(
             ImportedAchievement(
                 key=f"psn_{np_id}_{tid}",
@@ -496,6 +554,9 @@ def fetch_psn_trophy_catalog_only(
                 grade=grade,
                 icon_url=icon_url,
                 is_hidden=is_hidden,
+                group_id=grp_id,
+                group_name=grp_name,
+                is_dlc=is_dlc,
             )
         )
     return resolved_svc, items
@@ -1520,3 +1581,125 @@ def import_psn_json_file(
         newly_unlocked=newly,
         already_unlocked=already,
     )
+
+
+def sync_psn_trophy_groups_for_database(
+    conn: sqlite3.Connection,
+    *,
+    npsso: str,
+    data_dir: Path,
+    game_id: int | None = None,
+    transport: PsnTransport | None = None,
+) -> tuple[int, int]:
+    """Backfill official PSN trophy groups (Base Game vs DLC/Chapters) for PSN-linked games.
+
+    Returns ``(games_updated, rows_updated)``.
+    """
+    require_plugin_enabled(
+        BUILTIN_MANIFESTS["psn"],
+        data_dir=data_dir,
+        required_permission="network:psn",
+    )
+    sql = """
+        SELECT DISTINCT e.game_id, e.external_id, e.extra
+        FROM game_external_ids e
+        JOIN achievements a ON a.game_id = e.game_id AND lower(coalesce(a.platform, '')) = 'psn'
+        WHERE e.platform = 'psn'
+    """
+    params: tuple = ()
+    if game_id is not None:
+        sql += " AND e.game_id = ?"
+        params = (game_id,)
+    links = conn.execute(sql, params).fetchall()
+
+    # Also pick up any additional NPWR IDs present in achievements.key (e.g. merged PS4+PS5 games)
+    targets: dict[tuple[int, str], str] = {}
+    for link in links:
+        gid = int(link["game_id"])
+        np_id = str(link["external_id"] or "").strip()
+        if not np_id:
+            continue
+        svc_hint = "trophy2"
+        if link["extra"]:
+            try:
+                ex = json.loads(link["extra"])
+                if isinstance(ex, dict) and ex.get("np_service_name"):
+                    svc_hint = str(ex["np_service_name"]).strip()
+            except json.JSONDecodeError:
+                pass
+        targets[(gid, np_id)] = svc_hint
+
+    key_sql = (
+        "SELECT DISTINCT game_id, key FROM achievements "
+        "WHERE game_id IS NOT NULL AND lower(coalesce(platform, '')) = 'psn' AND key LIKE 'psn_%'"
+    )
+    key_params: tuple = ()
+    if game_id is not None:
+        key_sql += " AND game_id = ?"
+        key_params = (game_id,)
+    for r in conn.execute(key_sql, key_params).fetchall():
+        gid = int(r["game_id"])
+        parts = str(r["key"]).split("_")
+        # psn_NPWR12345_00_<tid>
+        if len(parts) >= 4 and parts[0] == "psn" and parts[1].startswith("NPWR"):
+            np_id = f"{parts[1]}_{parts[2]}"
+            targets.setdefault((gid, np_id), "trophy2")
+
+    if not targets:
+        return (0, 0)
+
+    http = transport or UrllibPsnTransport()
+    token = exchange_npsso_for_access_token(npsso, transport=http)
+    hdrs = {"Authorization": f"Bearer {token}", "Accept-Language": "en-US"}
+
+    updated_game_ids: set[int] = set()
+    rows_updated = 0
+    for (gid, np_id), svc_hint in targets.items():
+        svcs = [svc_hint, "trophy" if svc_hint == "trophy2" else "trophy2"]
+        def_doc: dict[str, Any] | None = None
+        resolved_svc = svc_hint
+        for svc in svcs:
+            url = (
+                f"{_TROPHY_BASE}/npCommunicationIds/{np_id}"
+                f"/trophyGroups/all/trophies?{urlencode({'npServiceName': svc})}"
+            )
+            try:
+                resp = http.request("GET", url, headers=hdrs)
+            except AdapterError:
+                continue
+            if resp.status == 200:
+                resolved_svc = svc
+                try:
+                    def_doc = _json_obj(resp)
+                except AdapterError:
+                    def_doc = None
+                break
+        if def_doc is None:
+            continue
+        group_names = fetch_psn_trophy_groups(
+            token, np_id, np_service_name=resolved_svc, transport=http
+        )
+        updates: list[tuple[str, str, int, int, str]] = []
+        for entry in def_doc.get("trophies") or []:
+            if not isinstance(entry, dict) or entry.get("trophyId") is None:
+                continue
+            tid = str(entry["trophyId"])
+            grp_id, grp_name, is_dlc = _group_meta_for_trophy(entry, group_names)
+            if grp_id is None:
+                continue
+            key = f"psn_{np_id}_{tid}"
+            updates.append((grp_id, grp_name or "Base Game", 1 if is_dlc else 0, gid, key))
+        if updates:
+            with transaction(conn):
+                cur = conn.executemany(
+                    """
+                    UPDATE achievements
+                    SET group_id = ?, group_name = ?, is_dlc = ?
+                    WHERE game_id = ? AND key = ?
+                    """,
+                    updates,
+                )
+                if cur.rowcount > 0:
+                    updated_game_ids.add(gid)
+                    rows_updated += cur.rowcount
+    return (len(updated_game_ids), rows_updated)

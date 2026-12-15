@@ -182,3 +182,227 @@ def test_user_settings_and_achievement_progress_bars(tmp_path: Path) -> None:
         srv.shutdown()
         srv.server_close()
         thread.join(timeout=5)
+
+
+def test_achievement_groups_base_vs_dlc_dedup_and_api(tmp_path: Path, clock) -> None:
+    """Base Game vs. DLC/Chapter groups inherit across PSN+Steam dedup and filter via /api/achievements."""
+    from achievement_tracker.dedup import load_deduplicated_achievements
+
+    db_path = tmp_path / "groups.db"
+    conn = open_database(db_path)
+    try:
+        gid = add_game(conn, "Bloodborne", clock=clock)
+        # Import PSN catalog with 5 Base Game non-Plat trophies + Platinum + 2 DLC ("001" -> The Old Hunters)
+        psn_items = [
+            ImportedAchievement(
+                key="psn_NPWR05818_00_0",
+                title="Bloodborne",
+                description="All trophies acquired. Hats off!",
+                achieved=False,
+                platform="psn",
+                grade="platinum",
+                group_id="default",
+                group_name="Base Game",
+                is_dlc=False,
+                unlocked_at=None,
+            ),
+            ImportedAchievement("psn_NPWR05818_00_1", "Father Gascoigne", "Defeat Gascoigne.", True, clock(), platform="psn", grade="bronze", group_id="default", group_name="Base Game", is_dlc=False),
+            ImportedAchievement("psn_NPWR05818_00_2", "Vicar Amelia", "Defeat Amelia.", True, clock(), platform="psn", grade="bronze", group_id="default", group_name="Base Game", is_dlc=False),
+            ImportedAchievement("psn_NPWR05818_00_3", "Shadow of Yharnam", "Defeat Shadows.", True, clock(), platform="psn", grade="bronze", group_id="default", group_name="Base Game", is_dlc=False),
+            ImportedAchievement("psn_NPWR05818_00_4", "Rom, the Vacuous Spider", "Defeat Rom.", True, clock(), platform="psn", grade="silver", group_id="default", group_name="Base Game", is_dlc=False),
+            ImportedAchievement("psn_NPWR05818_00_5", "Yharnam, Pthumerian Queen", "Defeat Yharnam.", True, clock(), platform="psn", grade="gold", group_id="default", group_name="Base Game", is_dlc=False),
+            ImportedAchievement(
+                key="psn_NPWR05818_00_6",
+                title="Ludwig, the Holy Blade",
+                description="Defeat the beast that once was Ludwig, the Holy Blade.",
+                achieved=False,
+                platform="psn",
+                grade="silver",
+                group_id="001",
+                group_name="Bloodborne: The Old Hunters",
+                is_dlc=True,
+                unlocked_at=None,
+            ),
+            ImportedAchievement(
+                key="psn_NPWR05818_00_7",
+                title="Orphan of Kos",
+                description="Defeat Great One: Orphan of Kos.",
+                achieved=False,
+                platform="psn",
+                grade="gold",
+                group_id="001",
+                group_name="Bloodborne: The Old Hunters",
+                is_dlc=True,
+                unlocked_at=None,
+            ),
+        ]
+        record_imported_achievements(
+            conn,
+            game_id=gid,
+            items=psn_items,
+            source="platform_import",
+            origin="platform_import",
+            verification_level="platform_verified",
+            adapter_id="psn",
+            clock=clock,
+        )
+        # Also add a matching Steam achievement without group metadata to verify PSN inheritance
+        steam_items = [
+            ImportedAchievement(
+                key="steam:999:LUDWIG",
+                title="Ludwig, the Holy Blade",
+                description="Defeat the beast that once was Ludwig, the Holy Blade.",
+                achieved=True,
+                platform="steam",
+                unlocked_at=clock(),
+            ),
+        ]
+        record_imported_achievements(
+            conn,
+            game_id=gid,
+            items=steam_items,
+            source="platform_import",
+            origin="platform_import",
+            verification_level="platform_verified",
+            adapter_id="steam",
+            clock=clock,
+        )
+
+        # Completing Base Game (all 5 non-plat base trophies unlocked) auto-unlocks Base Platinum
+        # even while DLC trophy "Orphan of Kos" is still locked!
+        unified = load_deduplicated_achievements(conn, game_id=gid)
+        plat = next(u for u in unified if u["title"] == "Bloodborne")
+        assert plat["unlocked"] is True
+
+        ludwig = next(u for u in unified if u["title"] == "Ludwig, the Holy Blade")
+        assert ludwig["is_dlc"] is True
+        assert ludwig["group_id"] == "001"
+        assert ludwig["group_name"] == "Bloodborne: The Old Hunters"
+        assert ludwig["unlocked"] is True
+        assert set(ludwig["platforms"]) == {"psn", "steam"}
+    finally:
+        conn.close()
+
+    srv = make_server(db_path, port=0)
+    thread = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    thread.start()
+    try:
+        port = srv.server_address[1]
+
+        def get_json(path: str):
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                c.request("GET", path, headers={"Host": f"127.0.0.1:{port}"})
+                r = c.getresponse()
+                return r.status, json.loads(r.read().decode("utf-8"))
+            finally:
+                c.close()
+
+        st, doc_all = get_json(f"/api/achievements?game_id={gid}&limit=50")
+        assert st == 200
+        assert len(doc_all["catalog"]) == 8
+        assert len(doc_all["groups"]) == 2
+        assert doc_all["groups"][0]["id"] == "default"
+        assert doc_all["groups"][0]["is_dlc"] is False
+        assert doc_all["groups"][0]["unlocked"] == 6
+        assert doc_all["groups"][0]["total"] == 6
+        assert doc_all["groups"][1]["id"] == "001"
+        assert doc_all["groups"][1]["name"] == "Bloodborne: The Old Hunters"
+        assert doc_all["groups"][1]["is_dlc"] is True
+        assert doc_all["groups"][1]["unlocked"] == 1
+        assert doc_all["groups"][1]["total"] == 2
+
+        # Default order puts Base Game first (Platinum -> Base trophies), then DLC group
+        assert doc_all["catalog"][0]["title"] == "Bloodborne"
+        assert all(i["is_dlc"] is False for i in doc_all["catalog"][:6])
+        assert all(i["is_dlc"] is True for i in doc_all["catalog"][6:])
+
+        st, doc_base = get_json(f"/api/achievements?game_id={gid}&group=base")
+        assert st == 200 and len(doc_base["catalog"]) == 6
+        assert all(i["is_dlc"] is False for i in doc_base["catalog"])
+
+        st, doc_dlc = get_json(f"/api/achievements?game_id={gid}&group=dlc")
+        assert st == 200 and len(doc_dlc["catalog"]) == 2
+        assert all(i["is_dlc"] is True for i in doc_dlc["catalog"])
+
+        st, doc_g1 = get_json(f"/api/achievements?game_id={gid}&group=001")
+        assert st == 200 and len(doc_g1["catalog"]) == 2
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=5)
+
+
+def test_sync_psn_trophy_groups_for_database(tmp_path: Path, clock) -> None:
+    """PSN trophyGroups backfill updates group_id, group_name, and is_dlc on existing rows."""
+    from achievement_tracker.adapters.psn import sync_psn_trophy_groups_for_database
+
+    db_path = tmp_path / "psn_groups.db"
+    conn = open_database(db_path)
+    try:
+        set_plugin_enabled(tmp_path, "psn", True)
+        gid = add_game(conn, "Zenless Zone Zero", clock=clock)
+        record_imported_achievements(
+            conn,
+            game_id=gid,
+            items=[
+                ImportedAchievement("psn_NPWR41929_00_0", "Base Plat", None, False, platform="psn", grade="platinum"),
+                ImportedAchievement("psn_NPWR41929_00_1", "Base One", None, False, platform="psn", grade="bronze"),
+                ImportedAchievement("psn_NPWR41929_00_2", "Chapter Four Boss", None, False, platform="psn", grade="silver"),
+            ],
+            source="platform_import",
+            origin="platform_import",
+            verification_level="platform_verified",
+            adapter_id="psn",
+            clock=clock,
+        )
+
+        class _FakePsnGroupTransport:
+            def request(self, method, url, *, headers=None, body=None, follow_redirects=True, timeout=20.0):
+                if "/oauth/authorize" in url:
+                    return PsnHttpResponse(302, {"location": "com.scee.psxandroid.scecompcall://redirect?code=v3.abc"}, b"")
+                if "/oauth/token" in url:
+                    return PsnHttpResponse(200, {}, json.dumps({"access_token": "tok_test"}).encode("utf-8"))
+                if "/trophyGroups" in url and "/trophies" not in url:
+                    return PsnHttpResponse(
+                        200,
+                        {},
+                        json.dumps({
+                            "trophyGroups": [
+                                {"trophyGroupId": "default", "trophyGroupName": "Zenless Zone Zero"},
+                                {"trophyGroupId": "001", "trophyGroupName": "Tour de Inferno"},
+                            ]
+                        }).encode("utf-8"),
+                    )
+                if "/trophies" in url:
+                    return PsnHttpResponse(
+                        200,
+                        {},
+                        json.dumps({
+                            "trophies": [
+                                {"trophyId": 0, "trophyGroupId": "default", "trophyName": "Base Plat"},
+                                {"trophyId": 1, "trophyGroupId": "default", "trophyName": "Base One"},
+                                {"trophyId": 2, "trophyGroupId": "001", "trophyName": "Chapter Four Boss"},
+                            ]
+                        }).encode("utf-8"),
+                    )
+                return PsnHttpResponse(404, {}, b"{}")
+
+        games_updated, rows_updated = sync_psn_trophy_groups_for_database(
+            conn,
+            npsso="n" * 64,
+            data_dir=tmp_path,
+            transport=_FakePsnGroupTransport(),
+        )
+        assert games_updated == 1
+        assert rows_updated == 3
+
+        rows = {
+            r["key"]: (r["group_id"], r["group_name"], int(r["is_dlc"]))
+            for r in conn.execute("SELECT key, group_id, group_name, is_dlc FROM achievements").fetchall()
+        }
+        assert rows["psn_NPWR41929_00_0"] == ("default", "Base Game", 0)
+        assert rows["psn_NPWR41929_00_1"] == ("default", "Base Game", 0)
+        assert rows["psn_NPWR41929_00_2"] == ("001", "Tour de Inferno", 1)
+    finally:
+        conn.close()

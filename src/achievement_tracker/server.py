@@ -46,6 +46,7 @@ from .adapters.psn import (
     sync_psn_catalog_for_game,
     sync_psn_hidden_and_descriptions,
     sync_psn_rarity_for_database,
+    sync_psn_trophy_groups_for_database,
 )
 from .adapters.steam import (
     auto_enrich_game_catalogs,
@@ -666,6 +667,7 @@ def build_achievements(
     status: str | None = None,
     grade: str | None = None,
     hidden: str | None = None,
+    group: str | None = None,
     search: str | None = None,
     sort: str = "default",
     offset: int = 0,
@@ -714,6 +716,7 @@ def build_achievements(
         SELECT a.id AS achievement_id, a.game_id, g.name AS game_name, a.key, a.title, a.description,
                a.how_to_earn, a.how_to_earn_source,
                a.progress_current, a.progress_target, a.progress_unit,
+               a.group_id, a.group_name, a.is_dlc,
                a.source, a.platform, a.grade, a.rarity_percent, a.icon_path, a.icon_locked_path,
                a.is_hidden, a.missable, a.hint_tags, a.pinned, a.pinned_at,
                u.unlocked_at, u.verification_level, u.origin
@@ -752,6 +755,9 @@ def build_achievements(
                 "progress_current": r["progress_current"],
                 "progress_target": r["progress_target"],
                 "progress_unit": r["progress_unit"],
+                "group_id": r["group_id"],
+                "group_name": r["group_name"],
+                "is_dlc": bool(r["is_dlc"]),
                 "source": r["source"],
                 "platform": r["platform"],
                 "grade": r["grade"],
@@ -830,7 +836,41 @@ def build_achievements(
             if g_k in counts_by_grade:
                 counts_by_grade[g_k] += 1
 
-    # Apply status, grade, hidden & search filters AFTER cross-platform merge (so unlocking on PSN marks unified card unlocked!)
+    # Build per-group summary (Base Game vs DLC / Chapters) when inspecting a single game
+    groups_summary: list[dict[str, Any]] = []
+    if game_id is not None:
+        grp_buckets: dict[str, dict[str, Any]] = {}
+        for u_item in unified:
+            raw_gid_s = str(u_item.get("group_id") or "").strip()
+            is_dlc_flag = bool(u_item.get("is_dlc"))
+            if not raw_gid_s:
+                raw_gid_s = "default"
+                is_dlc_flag = False
+            g_label = (
+                "Base Game"
+                if raw_gid_s.lower() == "default"
+                else (str(u_item.get("group_name") or "").strip() or f"DLC {raw_gid_s}")
+            )
+            bucket = grp_buckets.get(raw_gid_s)
+            if bucket is None:
+                bucket = {
+                    "id": raw_gid_s,
+                    "name": g_label,
+                    "is_dlc": is_dlc_flag,
+                    "unlocked": 0,
+                    "total": 0,
+                }
+                grp_buckets[raw_gid_s] = bucket
+            bucket["total"] += 1
+            if u_item["unlocked"]:
+                bucket["unlocked"] += 1
+        if any(b["is_dlc"] for b in grp_buckets.values()):
+            groups_summary = sorted(
+                grp_buckets.values(),
+                key=lambda b: (0 if not b["is_dlc"] else 1, str(b["id"])),
+            )
+
+    # Apply status, grade, hidden, group & search filters AFTER cross-platform merge (so unlocking on PSN marks unified card unlocked!)
     filtered = unified
     if status == "unlocked":
         filtered = [x for x in filtered if x["unlocked"]]
@@ -843,6 +883,18 @@ def build_achievements(
         filtered = [x for x in filtered if bool(x.get("is_hidden"))]
     elif hidden == "visible":
         filtered = [x for x in filtered if not bool(x.get("is_hidden"))]
+    if group and group not in ("all", ""):
+        want_grp = group.strip()
+        if want_grp.lower() == "base":
+            filtered = [x for x in filtered if not bool(x.get("is_dlc"))]
+        elif want_grp.lower() == "dlc":
+            filtered = [x for x in filtered if bool(x.get("is_dlc"))]
+        else:
+            filtered = [
+                x
+                for x in filtered
+                if str(x.get("group_id") or "default").strip().lower() == want_grp.lower()
+            ]
     if search and search.strip():
         needle = search.strip().casefold()
         filtered = [
@@ -920,10 +972,12 @@ def build_achievements(
             return 999999
 
         if game_id is not None:
-            # Exact PSN / Original catalog order: Platinum #0 first, then official trophyId order
-            # (keeping unlocked & locked in-place just like PlayStation), followed by unpaired non-PSN items.
+            # Exact PSN / Original catalog order: Base Game (Platinum #0 -> trophyId) first,
+            # followed by each DLC / Chapter group in official order.
             filtered.sort(
                 key=lambda x: (
+                    1 if bool(x.get("is_dlc")) else 0,
+                    str(x.get("group_id") or "default"),
                     0 if str(x.get("platform") or "").strip().lower() == "psn" else 1,
                     0 if str(x.get("grade") or "").strip().lower() == "platinum" else 1,
                     _psn_trophy_num(x),
@@ -995,6 +1049,13 @@ def build_achievements(
                         else 0.0
                     )
                 ),
+                "group_id": r.get("group_id") or "default",
+                "group_name": (
+                    "Base Game"
+                    if str(r.get("group_id") or "default").lower() == "default"
+                    else (r.get("group_name") or f"DLC {r.get('group_id')}")
+                ),
+                "is_dlc": bool(r.get("is_dlc")),
                 "source": r["source"],
                 "platform": r["platform"],
                 "platforms": r.get("platforms", []),
@@ -1057,6 +1118,7 @@ def build_achievements(
     return {
         "counts_by_source": counts_by_source,
         "counts_by_grade": counts_by_grade,
+        "groups": groups_summary,
         "catalog_total": catalog_total,
         "offset": offset,
         "has_more": (offset + len(catalog)) < catalog_total,
@@ -1500,6 +1562,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     status=status,
                     grade=grade_f,
                     hidden=hidden_f,
+                    group=(q.get("group") or [None])[-1],
                     search=(q.get("q") or [None])[-1],
                     sort=sort,
                     offset=offset,
@@ -2255,6 +2318,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
                             )
                             games_upd += pg
                             rows_upd += pr
+                            _gg, gr = sync_psn_trophy_groups_for_database(
+                                conn, npsso=npsso, data_dir=self.server.db_path.parent
+                            )
+                            rows_upd += gr
                             ran_any = True
                         except PluginDisabledError as exc:
                             last_disabled_m = exc
