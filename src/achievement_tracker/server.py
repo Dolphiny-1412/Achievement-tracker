@@ -89,6 +89,14 @@ from .hints import (
 )
 from .icons import MIME_BY_EXT, cache_icons_for_database, is_safe_cached_relpath
 from .paths import is_portable
+from .playtime import (
+    combine_game_playtime,
+    load_all_platform_playtime,
+    set_game_platform_playtime,
+    sync_psn_playtime,
+    sync_steam_playtime,
+)
+from .settings import load_user_settings, save_user_settings
 from .tray import TrayError, get_windows_startup, set_windows_startup
 from .plugins import (
     BUILTIN_MANIFESTS,
@@ -182,6 +190,9 @@ ACTION_ROUTES = frozenset(
         "/api/actions/sync-metadata",
         "/api/actions/import-gog-local",
         "/api/actions/sync-valorant",
+        "/api/actions/sync-playtime",
+        "/api/actions/set-platform-playtime",
+        "/api/actions/save-settings",
         "/api/actions/import-shadps4",
         "/api/actions/import-rpcs3",
         "/api/actions/sync-icons",
@@ -290,6 +301,10 @@ def build_summary(
     now = clock()
     stale_cutoff = to_iso(now - timedelta(seconds=STALE_AFTER_SECONDS))
     icons_dir = cache_dir if cache_dir is not None else _icons_cache_for_conn(conn)
+    data_dir_resolved = icons_dir.parent.parent if icons_dir is not None else None
+    user_settings = load_user_settings(data_dir_resolved) if data_dir_resolved is not None else None
+    combine_pt = bool(user_settings.combine_platform_playtime) if user_settings is not None else True
+    platform_playtime_by_game = load_all_platform_playtime(conn)
 
     # Separate real games from non-game apps/utilities ('app') so apps like Wallpaper Engine,
     # Desktop Mate, or launchers never inflate game counts, playtime, or XP.
@@ -506,8 +521,13 @@ def build_summary(
             if custom_devices is not None
             else sort_devices(inferred_devices_sets.get(gid, set()))
         )
-        playtime = sum(
+        local_playtime = sum(
             _duration(r["started_at"], r["ended_at"] or r["last_seen_at"]) for r in rows
+        )
+        playtime, playtime_breakdown = combine_game_playtime(
+            local_playtime,
+            platform_playtime_by_game.get(gid, {}),
+            combine=combine_pt,
         )
         if not is_app:
             total += playtime
@@ -526,6 +546,8 @@ def build_summary(
             "status": g["status"],
             "category": cat,
             "playtime_seconds": round(playtime, 3),
+            "local_playtime_seconds": round(local_playtime, 3),
+            "playtime_breakdown": playtime_breakdown,
             "session_count": len(rows),
             "unlock_count": unlock_counts.get(gid, 0),
             "achievement_total": def_counts.get(gid, 0),
@@ -691,6 +713,7 @@ def build_achievements(
         """
         SELECT a.id AS achievement_id, a.game_id, g.name AS game_name, a.key, a.title, a.description,
                a.how_to_earn, a.how_to_earn_source,
+               a.progress_current, a.progress_target, a.progress_unit,
                a.source, a.platform, a.grade, a.rarity_percent, a.icon_path, a.icon_locked_path,
                a.is_hidden, a.missable, a.hint_tags, a.pinned, a.pinned_at,
                u.unlocked_at, u.verification_level, u.origin
@@ -726,6 +749,9 @@ def build_achievements(
                 "description": r["description"],
                 "how_to_earn": r["how_to_earn"],
                 "how_to_earn_source": r["how_to_earn_source"],
+                "progress_current": r["progress_current"],
+                "progress_target": r["progress_target"],
+                "progress_unit": r["progress_unit"],
                 "source": r["source"],
                 "platform": r["platform"],
                 "grade": r["grade"],
@@ -943,6 +969,32 @@ def build_achievements(
                 "description": r["description"],
                 "how_to_earn": r.get("how_to_earn"),
                 "how_to_earn_source": r.get("how_to_earn_source"),
+                "progress_current": (
+                    float(r["progress_target"])
+                    if (is_unlocked and r.get("progress_target") is not None and float(r["progress_target"]) > 0)
+                    else (float(r["progress_current"]) if r.get("progress_current") is not None else (1.0 if is_unlocked else 0.0))
+                ),
+                "progress_target": (
+                    float(r["progress_target"])
+                    if (r.get("progress_target") is not None and float(r["progress_target"]) > 0)
+                    else 1.0
+                ),
+                "progress_unit": r.get("progress_unit"),
+                "progress_has_counter": bool(
+                    r.get("progress_target") is not None and float(r["progress_target"]) > 1
+                ),
+                "progress_fraction": (
+                    1.0
+                    if is_unlocked
+                    else (
+                        round(
+                            max(0.0, min(1.0, float(r.get("progress_current") or 0.0) / float(r["progress_target"]))),
+                            4,
+                        )
+                        if (r.get("progress_target") is not None and float(r["progress_target"]) > 0)
+                        else 0.0
+                    )
+                ),
                 "source": r["source"],
                 "platform": r["platform"],
                 "platforms": r.get("platforms", []),
@@ -1131,6 +1183,7 @@ def build_v1_events(
         f"""
         SELECT a.id, a.game_id, g.name AS game_name, a.key, a.title, a.description,
                a.how_to_earn, a.how_to_earn_source,
+               a.progress_current, a.progress_target, a.progress_unit,
                a.source, a.platform, a.grade, a.rarity_percent, a.icon_path,
                u.unlocked_at, u.recorded_at, u.verification_level, u.origin
         FROM achievement_unlocks u
@@ -1199,6 +1252,9 @@ def build_v1_events(
                 "description": r["description"],
                 "how_to_earn": r["how_to_earn"],
                 "how_to_earn_source": r["how_to_earn_source"],
+                "progress_current": r["progress_current"],
+                "progress_target": r["progress_target"],
+                "progress_unit": r["progress_unit"],
                 "source": r["source"],
                 "platform": r["platform"],
                 "platforms": plats,
@@ -1493,6 +1549,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     "secret_configured": secret_ok,
                 },
             )
+            return
+        if route == "/api/settings":
+            self._send_json(HTTPStatus.OK, load_user_settings(self.server.db_path.parent).to_dict())
             return
         if route == "/api/startup-status":
             supported = sys.platform == "win32"
@@ -2264,6 +2323,59 @@ class DashboardHandler(BaseHTTPRequestHandler):
                             "stats": vs.stats,
                         },
                     )
+                    return
+                if route == "/api/actions/sync-playtime":
+                    data_dir = self.server.db_path.parent
+                    steam_res = sync_steam_playtime(
+                        conn,
+                        api_key=resolve_secret("steam_api_key"),
+                        data_dir=data_dir,
+                        clock=self.server.clock,
+                    )
+                    psn_games = 0
+                    psn_hours = 0.0
+                    npsso = resolve_secret("psn_npsso") or ""
+                    if npsso:
+                        try:
+                            psn_res = sync_psn_playtime(
+                                conn,
+                                npsso=npsso,
+                                data_dir=data_dir,
+                                clock=self.server.clock,
+                            )
+                            psn_games = psn_res.games_updated
+                            psn_hours = psn_res.total_hours_synced
+                        except (AdapterError, PluginDisabledError):
+                            pass
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "steam_games": steam_res.games_updated,
+                            "steam_hours": steam_res.total_hours_synced,
+                            "psn_games": psn_games,
+                            "psn_hours": psn_hours,
+                        },
+                    )
+                    return
+                if route == "/api/actions/set-platform-playtime":
+                    gid = _body_int(body, "game_id")
+                    plat = _body_str(body, "platform").lower()
+                    raw_hours = body.get("hours")
+                    if isinstance(raw_hours, bool) or not isinstance(raw_hours, (int, float)) or raw_hours < 0:
+                        raise ValueError("hours must be a non-negative number")
+                    grow = conn.execute("SELECT name FROM games WHERE id = ?", (gid,)).fetchone()
+                    if grow is None:
+                        raise UnknownGameError(f"no game with id {gid}")
+                    set_game_platform_playtime(conn, gid, plat, float(raw_hours) * 3600.0, clock=self.server.clock)
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {"ok": True, "game_id": gid, "name": str(grow["name"]), "platform": plat, "hours": float(raw_hours)},
+                    )
+                    return
+                if route == "/api/actions/save-settings":
+                    saved = save_user_settings(self.server.db_path.parent, body)
+                    self._send_json(HTTPStatus.OK, {"ok": True, "settings": saved.to_dict()})
                     return
                 if route == "/api/actions/import-shadps4":
                     raw_dir = _body_opt_str(body, "directory")

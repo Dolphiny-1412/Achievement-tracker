@@ -78,6 +78,7 @@ from .paths import (
     default_db_path,
     is_portable,
 )
+from .playtime import sync_psn_playtime, sync_steam_playtime
 from .plugins import (
     PluginError,
     discover_plugins,
@@ -285,6 +286,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="backfill official Steam & PSN hidden-achievement flags and hidden achievement descriptions",
     )
     p.add_argument("--game", help="only this game (name or alias)")
+
+    sub.add_parser("sync-playtime", help="sync cross-account playtime from Steam (offline + web) and PSN")
 
     p = sub.add_parser("import-ra", help="read-only import of RetroAchievements (requires enabled retroachievements plugin)")
     p.add_argument("--game", required=True, help="registered game name or alias")
@@ -2262,6 +2265,27 @@ def _cmd_import_valorant(args, db_path: Path, _factory) -> int:
     return 0
 
 
+def _cmd_sync_playtime(_args, db_path: Path, _factory) -> int:
+    conn = open_database(db_path)
+    try:
+        st = sync_steam_playtime(
+            conn,
+            api_key=resolve_secret("steam_api_key"),
+            data_dir=db_path.parent,
+        )
+        print(f"Steam playtime synced: {st.games_updated} game(s) ({st.total_hours_synced:.1f}h total)")
+        npsso = resolve_secret("psn_npsso") or ""
+        if npsso:
+            try:
+                ps = sync_psn_playtime(conn, npsso=npsso, data_dir=db_path.parent)
+                print(f"PSN playtime synced:   {ps.games_updated} game(s) ({ps.total_hours_synced:.1f}h total)")
+            except (AdapterError, PluginDisabledError) as exc:
+                print(f"PSN playtime skipped:  {exc}")
+    finally:
+        conn.close()
+    return 0
+
+
 _COMMANDS = {
     "add-game": _cmd_add_game,
     "link-game": _cmd_link_game,
@@ -2290,6 +2314,7 @@ _COMMANDS = {
     "match-steam-catalog": _cmd_match_steam_catalog,
     "sync-rarity": _cmd_sync_rarity,
     "sync-metadata": _cmd_sync_metadata,
+    "sync-playtime": _cmd_sync_playtime,
     "import-ra": _cmd_import_ra,
     "import-psn": _cmd_import_psn,
     "import-shadps4": _cmd_import_shadps4,

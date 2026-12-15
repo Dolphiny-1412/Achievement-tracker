@@ -403,6 +403,25 @@ def record_imported_achievements(
                 is_hidden=item.is_hidden,
                 rarity_percent=item.rarity_percent,
             )
+            if item.progress_target is not None and item.progress_target > 0:
+                p_cur = (
+                    float(item.progress_target)
+                    if item.achieved
+                    else float(item.progress_current or 0.0)
+                )
+                conn.execute(
+                    """
+                    UPDATE achievements
+                    SET progress_current = CASE
+                            WHEN progress_current IS NULL OR ? > progress_current THEN ?
+                            ELSE progress_current
+                        END,
+                        progress_target = ?,
+                        progress_unit = coalesce(?, progress_unit)
+                    WHERE id = ?
+                    """,
+                    (p_cur, p_cur, float(item.progress_target), item.progress_unit, achievement_id),
+                )
             if not item.achieved:
                 continue
             occurred = item.unlocked_at or now

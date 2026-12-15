@@ -279,6 +279,27 @@ def deduplicate_catalog_rows(rows: Sequence[Mapping[str, Any]]) -> list[dict[str
 
         _apply_effective_grade(primary)
 
+        # Best numeric progress across linked platforms
+        prog_targets = [
+            float(x["progress_target"])
+            for x in grp
+            if x.get("progress_target") is not None and float(x["progress_target"]) > 0
+        ]
+        if prog_targets:
+            best_target = max(prog_targets)
+            prog_curs = [
+                float(x["progress_current"])
+                for x in grp
+                if x.get("progress_current") is not None
+            ]
+            primary["progress_target"] = best_target
+            primary["progress_current"] = (
+                best_target if primary["unlocked"] else min(best_target, max(prog_curs) if prog_curs else 0.0)
+            )
+            units = [str(x["progress_unit"]) for x in grp if x.get("progress_unit")]
+            if units and not primary.get("progress_unit"):
+                primary["progress_unit"] = units[0]
+
         # Best non-empty description
         descs = [str(x["description"]).strip() for x in grp if x.get("description") and str(x["description"]).strip()]
         if descs and not primary.get("description"):
@@ -361,6 +382,7 @@ def load_deduplicated_achievements(
         f"""
         SELECT a.id AS achievement_id, a.game_id, a.key, a.title, a.description,
                a.how_to_earn, a.how_to_earn_source,
+               a.progress_current, a.progress_target, a.progress_unit,
                a.source, a.platform, a.grade, a.rarity_percent, a.icon_path, a.icon_locked_path,
                a.is_hidden, a.missable, a.hint_tags, a.pinned, a.pinned_at,
                u.unlocked_at, u.verification_level, u.origin

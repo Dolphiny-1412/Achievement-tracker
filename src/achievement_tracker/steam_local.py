@@ -193,6 +193,30 @@ def _extract_user_unlocks(user_bin: Path) -> dict[str, tuple[int, dict[str, int]
     return unlocks
 
 
+def _extract_user_stat_values(user_bin: Path) -> dict[str, float]:
+    """Return ``stat_id -> numeric value`` for integer/float stats in ``UserGameStats_*.bin``."""
+    if not user_bin.is_file():
+        return {}
+    try:
+        parsed = parse_binary_vdf(user_bin.read_bytes())
+    except (OSError, LocalSteamError):
+        return {}
+    container = parsed.get("cache") if isinstance(parsed.get("cache"), dict) else None
+    if container is None and len(parsed) == 1:
+        only_val = next(iter(parsed.values()))
+        if isinstance(only_val, dict):
+            container = only_val
+    if not isinstance(container, dict):
+        return {}
+    vals: dict[str, float] = {}
+    for stat_id, entry in container.items():
+        if isinstance(entry, dict):
+            raw = entry.get("data")
+            if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+                vals[str(stat_id)] = float(raw)
+    return vals
+
+
 def read_local_steam_achievements(
     app_id: str | int,
     *,
@@ -227,9 +251,18 @@ def read_local_steam_achievements(
         return []
 
     acct_id = _detect_account_id(sdir, steam_root, steam_id)
-    user_unlocks = (
-        _extract_user_unlocks(sdir / f"UserGameStats_{acct_id}_{aid}.bin") if acct_id else {}
-    )
+    user_bin = (sdir / f"UserGameStats_{acct_id}_{aid}.bin") if acct_id else None
+    user_unlocks = _extract_user_unlocks(user_bin) if user_bin else {}
+    user_stat_vals = _extract_user_stat_values(user_bin) if user_bin else {}
+
+    # Map numeric stat names (from schema) -> user's current stat value for Steam progress bars
+    stat_val_by_name: dict[str, float] = {}
+    for sid_k, sinfo in stats.items():
+        if not isinstance(sinfo, dict):
+            continue
+        sname = str(sinfo.get("name") or "").strip()
+        if sname and str(sid_k) in user_stat_vals:
+            stat_val_by_name[sname.casefold()] = user_stat_vals[str(sid_k)]
 
     items: list[ImportedAchievement] = []
     for stat_id, sinfo in stats.items():
@@ -273,6 +306,30 @@ def read_local_steam_achievements(
                     if ts:
                         unlocked_at = datetime.fromtimestamp(ts, tz=timezone.utc)
 
+            prog_cur: float | None = None
+            prog_target: float | None = None
+            prog_node = binfo.get("progress")
+            if isinstance(prog_node, dict):
+                raw_max = prog_node.get("max_val")
+                try:
+                    t_val = float(raw_max) if raw_max is not None else 0.0
+                except (TypeError, ValueError):
+                    t_val = 0.0
+                if t_val > 0:
+                    prog_target = t_val
+                    val_node = prog_node.get("value")
+                    op1 = (
+                        str(val_node.get("operand1") or "").strip().casefold()
+                        if isinstance(val_node, dict)
+                        else ""
+                    )
+                    if achieved:
+                        prog_cur = t_val
+                    elif op1 and op1 in stat_val_by_name:
+                        prog_cur = max(0.0, min(t_val, stat_val_by_name[op1]))
+                    else:
+                        prog_cur = 0.0
+
             items.append(
                 ImportedAchievement(
                     key=apiname,
@@ -285,6 +342,8 @@ def read_local_steam_achievements(
                     icon_url=icon_url,
                     icon_locked_url=icon_locked_url,
                     is_hidden=is_hidden,
+                    progress_current=prog_cur,
+                    progress_target=prog_target,
                 )
             )
     return items

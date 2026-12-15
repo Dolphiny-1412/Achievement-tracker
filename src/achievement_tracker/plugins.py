@@ -98,6 +98,9 @@ class ImportedAchievement:
     icon_locked_url: str | None = None
     is_hidden: bool = False
     rarity_percent: float | None = None
+    progress_current: float | None = None
+    progress_target: float | None = None
+    progress_unit: str | None = None
 
 
 # -- Built-in adapter manifests (disabled by default!) ------------------------

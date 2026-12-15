@@ -120,6 +120,16 @@ const state = {
   achSearch: "",
   startupEnabled: false,
   startupSupported: false,
+  settings: {
+    profile_name: "",
+    theme: "dark-modern",
+    keep_revealed_spoilers: true,
+    show_progress_bars: true,
+    sound_enabled: true,
+    date_format: "dd/mm/yyyy",
+    combine_platform_playtime: true,
+    default_ach_sort: "default",
+  },
   revealedHiddenIds: new Set(),
   rehiddenIds: new Set(),
   showAllHidden: false,
@@ -162,6 +172,9 @@ function fmtDate(val) {
   const dd = String(d.getDate()).padStart(2, "0");
   const mm = String(d.getMonth() + 1).padStart(2, "0");
   const yyyy = String(d.getFullYear());
+  const fmt = (state.settings && state.settings.date_format) || "dd/mm/yyyy";
+  if (fmt === "mm/dd/yyyy") return `${mm}/${dd}/${yyyy}`;
+  if (fmt === "yyyy-mm-dd") return `${yyyy}-${mm}-${dd}`;
   return `${dd}/${mm}/${yyyy}`;
 }
 
@@ -195,6 +208,7 @@ function showToast(message, ok) {
 }
 
 function playUnlockSound(grade) {
+  if (state.settings && state.settings.sound_enabled === false) return;
   try {
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
     if (!AudioCtx) return;
@@ -1030,6 +1044,23 @@ function renderGameHero() {
     statItem("playtime", fmtDuration((game.playtime_seconds || 0) + extra)),
     statItem(game.session_count === 1 ? "session" : "sessions", String(game.session_count || 0)),
   ];
+  const bd = game.playtime_breakdown || {};
+  const bdKeys = Object.keys(bd).filter((k) => Number(bd[k]) > 0);
+  if (bdKeys.length > 0 && (bdKeys.length > 1 || bdKeys[0] !== "pc")) {
+    const bdLabels = {
+      psn: "PSN",
+      steam: "Steam",
+      epic: "Epic",
+      xbox: "Xbox",
+      gog: "GOG",
+      switch: "Switch",
+      pc_local: "PC (local)",
+      pc: "PC",
+      other: "Other",
+    };
+    const parts = bdKeys.map((k) => `${bdLabels[k] || k.toUpperCase()} ${fmtDuration(bd[k])}`);
+    statNodes.push(statItem("", `(${parts.join(" · ")})`));
+  }
   if (game.last_played) {
     statNodes.push(statItem("last played", fmtTime(game.last_played)));
   }
@@ -1121,6 +1152,7 @@ function syncGameSelects() {
   populate("merge-target-select", false, false, true);
   populate("watch-file-game", false, false, true);
   populate("hint-export-game", false, false, true);
+  populate("playtime-game-select", false, false, true);
 
   const achSel = document.getElementById("ach-game-filter");
   if (achSel && state.achGameFilter) {
@@ -1207,6 +1239,33 @@ function makeHiddenIconNode() {
   box.setAttribute("aria-hidden", "true");
   box.title = "Hidden achievement — artwork masked to prevent spoilers";
   return box;
+}
+
+function formatAchProgress(u) {
+  const isUnlocked = u.unlocked !== undefined ? Boolean(u.unlocked) : true;
+  const frac =
+    typeof u.progress_fraction === "number"
+      ? Math.max(0, Math.min(1, u.progress_fraction))
+      : isUnlocked
+        ? 1
+        : 0;
+  const pct = Math.round(frac * 100);
+  if (u.progress_has_counter && typeof u.progress_target === "number" && u.progress_target > 1) {
+    const cur = isUnlocked
+      ? u.progress_target
+      : Math.min(u.progress_target, Math.max(0, Number(u.progress_current || 0)));
+    const curStr = Number.isInteger(cur) ? cur.toLocaleString() : cur.toFixed(1);
+    const tgtStr = Number.isInteger(u.progress_target)
+      ? u.progress_target.toLocaleString()
+      : u.progress_target.toFixed(1);
+    const unit = u.progress_unit ? ` ${u.progress_unit}` : "";
+    return { pct, label: `${curStr} / ${tgtStr}${unit}`, done: isUnlocked || pct >= 100 };
+  }
+  return {
+    pct: isUnlocked ? 100 : pct,
+    label: isUnlocked ? "Completed" : "Not yet earned",
+    done: isUnlocked,
+  };
 }
 
 function renderAchievements() {
@@ -1325,6 +1384,20 @@ function renderAchievements() {
           const howLine = formatEarnedHow(u);
           const timePart = u.unlocked_at ? ` · ${fmtTime(u.unlocked_at)}` : "";
           body.appendChild(el("div", `${howLine}${timePart}`, "small muted"));
+        }
+        if (!masked && (!state.settings || state.settings.show_progress_bars !== false)) {
+          const prog = formatAchProgress(u);
+          const pWrap = el("div", null, "ach-progress-wrap");
+          const pHead = el("div", null, "ach-progress-head");
+          pHead.appendChild(el("span", prog.label));
+          pHead.appendChild(el("span", `${prog.pct}%`));
+          pWrap.appendChild(pHead);
+          const pTrack = el("div", null, "ach-progress-track");
+          const pFill = el("div", null, `ach-progress-fill${prog.done ? " done" : ""}`);
+          pFill.style.width = `${prog.pct}%`;
+          pTrack.appendChild(pFill);
+          pWrap.appendChild(pTrack);
+          body.appendChild(pWrap);
         }
         if (!isUnlocked && u.achievement_id) {
           const act = el("div", null, "ach-actions");
@@ -1462,6 +1535,7 @@ async function fetchAchievements({ append = false } = {}) {
 }
 
 function closeAchievementModal() {
+  const closingAch = state.modalAch;
   state.modalAch = null;
   state.modalHintsMaxTier = 0;
   state.modalHiddenRevealed = false;
@@ -1471,6 +1545,19 @@ function closeAchievementModal() {
   if (hintForm) hintForm.classList.add("hidden");
   const howForm = document.getElementById("form-modal-how");
   if (howForm) howForm.classList.add("hidden");
+  if (
+    closingAch &&
+    closingAch.is_hidden &&
+    !closingAch.unlocked &&
+    state.settings &&
+    state.settings.keep_revealed_spoilers === false
+  ) {
+    state.revealedHiddenIds.delete(closingAch.achievement_id);
+    if (state.showAllHidden) {
+      state.rehiddenIds.add(closingAch.achievement_id);
+    }
+    renderAchievements();
+  }
 }
 
 function renderModalHints(view) {
@@ -1635,6 +1722,23 @@ function renderAchievementModal() {
       }
       if (howFetchBtn) {
         howFetchBtn.classList.toggle("hidden", !u.game_id);
+      }
+    }
+  }
+
+  // Progress bar in modal (hidden while spoiler-masked)
+  const progSec = document.getElementById("ach-modal-progress-section");
+  if (progSec) {
+    const showProg = !maskHidden && (!state.settings || state.settings.show_progress_bars !== false);
+    progSec.classList.toggle("hidden", !showProg);
+    if (showProg) {
+      const prog = formatAchProgress(u);
+      const pTxt = document.getElementById("ach-modal-progress-text");
+      const pFill = document.getElementById("ach-modal-progress-fill");
+      if (pTxt) pTxt.textContent = `${prog.label} (${prog.pct}%)`;
+      if (pFill) {
+        pFill.style.width = `${prog.pct}%`;
+        pFill.className = `progress-fill${prog.done ? " done" : ""}`;
       }
     }
   }
@@ -1808,9 +1912,15 @@ function switchTab(target) {
     loadValorantStatus().catch(() => {});
     loadStartupStatus().catch(() => {});
   }
+  if (target === "settings") {
+    loadUserSettings().catch(() => {});
+  }
 }
 
 function openGameAchievements(gameId) {
+  if (state.settings && state.settings.keep_revealed_spoilers === false) {
+    state.revealedHiddenIds.clear();
+  }
   state.achGameFilter = String(gameId);
   const sel = document.getElementById("ach-game-filter");
   if (sel) sel.value = String(gameId);
@@ -1864,6 +1974,42 @@ async function loadValorantStatus() {
     }
   } catch {
     // Ignore when unavailable
+  }
+}
+
+function applyUserSettings(s, { applySort = false } = {}) {
+  if (!s || typeof s !== "object") return;
+  state.settings = { ...state.settings, ...s };
+  if (s.theme) applyTheme(s.theme);
+  if (applySort && s.default_ach_sort) {
+    state.achSortFilter = s.default_ach_sort;
+    const sortSel = document.getElementById("ach-sort-filter");
+    if (sortSel) sortSel.value = s.default_ach_sort;
+  }
+  const setVal = (id, val) => {
+    const node = document.getElementById(id);
+    if (node) node.value = val;
+  };
+  const setChk = (id, val) => {
+    const node = document.getElementById(id);
+    if (node) node.checked = Boolean(val);
+  };
+  setVal("set-profile-name", state.settings.profile_name || "");
+  setVal("set-theme", state.settings.theme || "dark-modern");
+  setVal("set-date-format", state.settings.date_format || "dd/mm/yyyy");
+  setVal("set-default-sort", state.settings.default_ach_sort || "default");
+  setChk("set-keep-spoilers", state.settings.keep_revealed_spoilers !== false);
+  setChk("set-show-progress", state.settings.show_progress_bars !== false);
+  setChk("set-sound-enabled", state.settings.sound_enabled !== false);
+  setChk("set-combine-playtime", state.settings.combine_platform_playtime !== false);
+}
+
+async function loadUserSettings({ applySort = false } = {}) {
+  try {
+    const data = await getJson("/api/settings");
+    applyUserSettings(data, { applySort });
+  } catch {
+    // Keep defaults if unavailable
   }
 }
 
@@ -1986,9 +2132,13 @@ function exportTrophyCardPng() {
   ctx.lineWidth = 2;
   ctx.stroke();
 
+  const cardHeader =
+    state.settings && state.settings.profile_name
+      ? `${String(state.settings.profile_name).toUpperCase()} · ACHIEVEMENT TRACKER PROFILE`
+      : "UNIVERSAL PORTABLE ACHIEVEMENT TRACKER · LOCAL PROFILE";
   ctx.fillStyle = accent;
   ctx.font = "700 15px Segoe UI, system-ui, sans-serif";
-  ctx.fillText("UNIVERSAL PORTABLE ACHIEVEMENT TRACKER · LOCAL PROFILE", 56, 66);
+  ctx.fillText(cardHeader, 56, 66);
 
   roundRect(56, 86, 112, 82, 14);
   ctx.fillStyle = bg;
@@ -2868,6 +3018,72 @@ function wireEvents() {
     }
   });
 
+  document.getElementById("btn-sync-playtime").addEventListener("click", async (e) => {
+    const btn = e.currentTarget;
+    const info = document.getElementById("sync-info");
+    btn.disabled = true;
+    info.textContent = "Syncing Steam & PSN playtime across your accounts...";
+    try {
+      const res = await postAction("/api/actions/sync-playtime", {});
+      const msg =
+        `Combined playtime synced: Steam ${res.steam_games} game(s) (${res.steam_hours}h), ` +
+        `PSN ${res.psn_games} game(s) (${res.psn_hours}h).`;
+      info.textContent = msg;
+      showToast(msg, true);
+      await refresh();
+    } catch (err) {
+      info.textContent = err.message;
+      showToast(err.message, false);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  document.getElementById("form-platform-playtime").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    try {
+      const res = await postAction("/api/actions/set-platform-playtime", {
+        game_id: Number(fd.get("game_id")),
+        platform: String(fd.get("platform") || "epic"),
+        hours: Number(fd.get("hours")),
+      });
+      document.getElementById("playtime-hours-input").value = "";
+      showToast(
+        `Saved ${res.hours}h ${res.platform.toUpperCase()} playtime for "${res.name}".`,
+        true
+      );
+      await refresh();
+    } catch (err) {
+      showToast(err.message, false);
+    }
+  });
+
+  document.getElementById("form-user-settings").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const info = document.getElementById("settings-info");
+    const payload = {
+      profile_name: String(document.getElementById("set-profile-name").value || "").trim(),
+      theme: String(document.getElementById("set-theme").value || "dark-modern"),
+      date_format: String(document.getElementById("set-date-format").value || "dd/mm/yyyy"),
+      default_ach_sort: String(document.getElementById("set-default-sort").value || "default"),
+      keep_revealed_spoilers: Boolean(document.getElementById("set-keep-spoilers").checked),
+      show_progress_bars: Boolean(document.getElementById("set-show-progress").checked),
+      sound_enabled: Boolean(document.getElementById("set-sound-enabled").checked),
+      combine_platform_playtime: Boolean(document.getElementById("set-combine-playtime").checked),
+    };
+    try {
+      const res = await postAction("/api/actions/save-settings", payload);
+      applyUserSettings(res.settings, { applySort: true });
+      if (info) info.textContent = "Settings saved.";
+      showToast("Saved user settings.", true);
+      await refresh({ forceAchievements: true });
+    } catch (err) {
+      if (info) info.textContent = err.message;
+      showToast(err.message, false);
+    }
+  });
+
   document.getElementById("btn-sync-game-icons").addEventListener("click", async (e) => {
     const btn = e.currentTarget;
     const info = document.getElementById("sync-info");
@@ -3355,6 +3571,10 @@ try {
 }
 wireEvents();
 ensureCsrfToken().catch(() => {});
+loadUserSettings({ applySort: true }).then(() => {
+  renderOverview();
+  if (state.activeTab === "achievements") renderAchievements();
+});
 const initialGame = new URLSearchParams(window.location.search).get("game");
 if (initialGame && /^\d+$/.test(initialGame)) {
   state.achGameFilter = initialGame;

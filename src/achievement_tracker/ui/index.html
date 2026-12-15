@@ -40,6 +40,7 @@
         <button type="button" class="nav-btn tab active" data-tab="overview">Overview</button>
         <button type="button" class="nav-btn tab" data-tab="achievements">All Achievements</button>
         <button type="button" class="nav-btn tab" data-tab="manage">Manage &amp; Sync</button>
+        <button type="button" class="nav-btn tab" data-tab="settings">Settings</button>
       </nav>
 
       <div class="library-panel">
@@ -382,6 +383,7 @@
               <button type="button" id="btn-match-catalog" class="btn">Find Missing Achievement Lists (Steam Catalog)</button>
               <button type="button" id="btn-sync-rarity" class="btn">Sync Global Rarity (%)</button>
               <button type="button" id="btn-sync-metadata" class="btn">Sync Hidden Flags &amp; Descriptions</button>
+              <button type="button" id="btn-sync-playtime" class="btn">Sync Combined Playtime (Steam + PSN)</button>
               <button type="button" id="btn-sync-game-icons" class="btn">Sync Game Icons (.exe / Steam / PSN)</button>
               <button type="button" id="btn-sync-icons" class="btn">Cache All Missing Achievement Icons</button>
               <p id="sync-info" class="muted small"></p>
@@ -565,6 +567,25 @@
               </label>
               <button type="submit" class="btn">Rename Game</button>
             </form>
+            <form id="form-platform-playtime" class="stack sub-form">
+              <div class="small"><strong>Add External Platform Playtime (e.g. Epic / Xbox)</strong></div>
+              <p class="muted small">Combine playtime from launchers that don't expose local playtime files (such as Epic Games for Fortnite).</p>
+              <label>Game
+                <select name="game_id" id="playtime-game-select" class="input" required></select>
+              </label>
+              <div class="filters">
+                <select name="platform" id="playtime-platform-select" class="input compact-select" aria-label="External platform">
+                  <option value="epic">Epic Games</option>
+                  <option value="xbox">Xbox</option>
+                  <option value="switch">Nintendo Switch</option>
+                  <option value="gog">GOG</option>
+                  <option value="psn">PlayStation (PSN)</option>
+                  <option value="steam">Steam</option>
+                </select>
+                <input name="hours" id="playtime-hours-input" type="number" min="0" step="0.5" class="input" required placeholder="Hours (e.g. 120.5)">
+              </div>
+              <button type="submit" class="btn">Save Platform Playtime</button>
+            </form>
           </section>
 
           <section class="panel">
@@ -586,6 +607,95 @@
             </div>
           </section>
         </div>
+      </div>
+
+      <!-- SETTINGS TAB (PER-USER PREFERENCES) -->
+      <div id="tab-settings" class="tab-panel hidden">
+        <section class="panel-glass">
+          <div class="section-head">
+            <div>
+              <h2 class="compact-title">User Settings</h2>
+              <p class="muted small">Saved locally in <code>settings.json</code> (travels with your portable USB folder).</p>
+            </div>
+          </div>
+          <form id="form-user-settings" class="settings-grid">
+            <div class="settings-card">
+              <h3>Profile &amp; Display</h3>
+              <div class="stack">
+                <label>Profile display name (optional — shown on Trophy Card PNG)
+                  <input id="set-profile-name" name="profile_name" class="input" maxlength="40" placeholder="e.g. Dolph">
+                </label>
+                <label>Dashboard theme
+                  <select id="set-theme" name="theme" class="input">
+                    <option value="dark-modern">Dark Modern</option>
+                    <option value="modern-minimalist">Modern Minimalist</option>
+                    <option value="collectors-edition">Collector's Edition</option>
+                    <option value="retro-archive">Retro Archive</option>
+                    <option value="cozy-workspace">Cozy Workspace</option>
+                    <option value="subtle-futurism">Subtle Futurism</option>
+                  </select>
+                </label>
+                <label>Date format
+                  <select id="set-date-format" name="date_format" class="input">
+                    <option value="dd/mm/yyyy">DD/MM/YYYY (e.g. 15/12/2026)</option>
+                    <option value="mm/dd/yyyy">MM/DD/YYYY (e.g. 12/15/2026)</option>
+                    <option value="yyyy-mm-dd">YYYY-MM-DD (e.g. 2026-12-15)</option>
+                  </select>
+                </label>
+                <label>Default achievement sort
+                  <select id="set-default-sort" name="default_ach_sort" class="input">
+                    <option value="default">PSN / Original order</option>
+                    <option value="recent">Unlocked first (newest)</option>
+                    <option value="rarity">Rarest first (% / Grade)</option>
+                    <option value="common">Most common first</option>
+                    <option value="grade">Trophy Grade (Plat → Bronze)</option>
+                    <option value="title">Title (A–Z)</option>
+                    <option value="locked">Locked first</option>
+                  </select>
+                </label>
+              </div>
+            </div>
+
+            <div class="settings-card">
+              <h3>Spoilers, Progress &amp; Playtime</h3>
+              <div class="stack">
+                <label class="setting-toggle">
+                  <input type="checkbox" id="set-keep-spoilers" name="keep_revealed_spoilers" checked>
+                  <span>
+                    <strong>Keep revealed hidden achievements open</strong>
+                    <span class="small muted setting-desc">When unchecked, closing a hidden achievement card automatically hides its spoiler again.</span>
+                  </span>
+                </label>
+                <label class="setting-toggle">
+                  <input type="checkbox" id="set-show-progress" name="show_progress_bars" checked>
+                  <span>
+                    <strong>Show progress bars on all achievements</strong>
+                    <span class="small muted setting-desc">Displays completion bars (and live stat counters like VALORANT headshots/damage &amp; Steam progress).</span>
+                  </span>
+                </label>
+                <label class="setting-toggle">
+                  <input type="checkbox" id="set-sound-enabled" name="sound_enabled" checked>
+                  <span>
+                    <strong>Play trophy &amp; achievement unlock sounds</strong>
+                    <span class="small muted setting-desc">Plays tiered Bronze, Silver, Gold, and Platinum fanfares when achievements unlock live.</span>
+                  </span>
+                </label>
+                <label class="setting-toggle">
+                  <input type="checkbox" id="set-combine-playtime" name="combine_platform_playtime" checked>
+                  <span>
+                    <strong>Combine playtime across all linked accounts</strong>
+                    <span class="small muted setting-desc">Sums PC sessions with synced PlayStation (PSN), Steam, Epic, and Xbox playtime without double-counting Steam PC sessions.</span>
+                  </span>
+                </label>
+              </div>
+            </div>
+
+            <div class="settings-actions">
+              <button type="submit" class="btn primary">Save Settings</button>
+              <span id="settings-info" class="muted small"></span>
+            </div>
+          </form>
+        </section>
       </div>
     </main>
   </div>
@@ -627,6 +737,16 @@
             <button type="button" id="btn-clear-how" class="btn btn-tiny">Clear</button>
           </div>
         </form>
+      </div>
+
+      <div id="ach-modal-progress-section" class="ach-modal-section hidden">
+        <div class="ach-modal-rarity-head">
+          <span class="ach-modal-label">Progress</span>
+          <span id="ach-modal-progress-text" class="small muted"></span>
+        </div>
+        <div class="progress-track">
+          <div id="ach-modal-progress-fill" class="progress-fill"></div>
+        </div>
       </div>
 
       <div class="ach-modal-section ach-modal-rarity-box">

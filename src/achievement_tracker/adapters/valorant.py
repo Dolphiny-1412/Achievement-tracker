@@ -587,12 +587,36 @@ def sync_valorant_matches(
     already_unlocked = 0
     unlocked_titles: list[str] = []
 
+    stat_units = {
+        "kills": "kills",
+        "wins": "wins",
+        "headshots": "headshots",
+        "damage": "damage",
+        "ability_casts": "abilities",
+        "ultimate_casts": "ultimates",
+        "aces": "aces",
+        "flawless": "flawless",
+        "clutches": "clutches",
+        "thrifties": "thrifties",
+        "clutch_defuses": "<1s defuses",
+    }
+
     with transaction(conn):
         for t in VALORANT_TROPHIES:
-            if not t.stat_key or stats.get(t.stat_key, 0) < t.target:
-                continue
             aid = by_norm.get(normalize_achievement_title(t.title))
             if aid is None:
+                continue
+            if t.stat_key:
+                cur_val = float(min(t.target, stats.get(t.stat_key, 0)))
+                conn.execute(
+                    """
+                    UPDATE achievements
+                    SET progress_current = ?, progress_target = ?, progress_unit = ?
+                    WHERE id = ?
+                    """,
+                    (cur_val, float(t.target), stat_units.get(t.stat_key, t.stat_key), aid),
+                )
+            if not t.stat_key or stats.get(t.stat_key, 0) < t.target:
                 continue
             existing_u = conn.execute(
                 "SELECT verification_level FROM achievement_unlocks WHERE achievement_id = ?",
