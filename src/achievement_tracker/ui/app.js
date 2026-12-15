@@ -117,6 +117,7 @@ const state = {
   achSortFilter: "default",
   achSearch: "",
   revealedHiddenIds: new Set(),
+  rehiddenIds: new Set(),
   showAllHidden: false,
   eventsCursor: null,
   popupQueue: [],
@@ -1085,8 +1086,24 @@ function isHiddenMasked(u) {
   if (!u || !u.is_hidden) return false;
   const isUnlocked = u.unlocked !== undefined ? Boolean(u.unlocked) : true;
   if (isUnlocked) return false; // Always automatically revealed once unlocked!
-  if (state.showAllHidden) return false;
+  if (state.showAllHidden) {
+    return state.rehiddenIds.has(u.achievement_id);
+  }
   return !state.revealedHiddenIds.has(u.achievement_id);
+}
+
+function toggleHiddenSpoiler(u) {
+  if (!u || !u.achievement_id) return;
+  const currentlyMasked = isHiddenMasked(u);
+  if (currentlyMasked) {
+    state.rehiddenIds.delete(u.achievement_id);
+    state.revealedHiddenIds.add(u.achievement_id);
+  } else {
+    state.revealedHiddenIds.delete(u.achievement_id);
+    if (state.showAllHidden) {
+      state.rehiddenIds.add(u.achievement_id);
+    }
+  }
 }
 
 function hiddenPlaceholderTitle(u) {
@@ -1210,7 +1227,7 @@ function renderAchievements() {
         }
         if (!isUnlocked && u.achievement_id) {
           const act = el("div", null, "ach-actions");
-          if (u.is_hidden && !state.showAllHidden) {
+          if (u.is_hidden) {
             const revBtn = el("button", masked ? "Reveal Spoiler" : "Hide Spoiler", "btn btn-tiny");
             revBtn.type = "button";
             revBtn.title = masked
@@ -1218,11 +1235,7 @@ function renderAchievements() {
               : "Hide this achievement's spoilers again";
             revBtn.addEventListener("click", (e) => {
               e.stopPropagation();
-              if (state.revealedHiddenIds.has(u.achievement_id)) {
-                state.revealedHiddenIds.delete(u.achievement_id);
-              } else {
-                state.revealedHiddenIds.add(u.achievement_id);
-              }
+              toggleHiddenSpoiler(u);
               renderAchievements();
             });
             act.appendChild(revBtn);
@@ -1416,7 +1429,7 @@ function renderAchievementModal() {
   const isUnlocked = u.unlocked !== undefined ? Boolean(u.unlocked) : true;
   const isSelfReported =
     isUnlocked && (u.verification_level === "self_reported" || u.source === "tracker_manual");
-  const maskHidden = Boolean(isHiddenMasked(u) && !state.modalHiddenRevealed);
+  const maskHidden = Boolean(isHiddenMasked(u));
 
   document
     .getElementById("ach-modal-icon")
@@ -1459,15 +1472,19 @@ function renderAchievementModal() {
     badges.appendChild(el("span", "Missable", "badge rarity-very-rare"));
   }
 
-  // Description (with spoiler mask for locked hidden achievements)
+  // Description (with spoiler mask + reveal/hide toggle for locked hidden achievements)
   const descEl = document.getElementById("ach-modal-desc");
   const revealBtn = document.getElementById("btn-reveal-hidden");
+  if (u.is_hidden && !isUnlocked) {
+    revealBtn.classList.remove("hidden");
+    revealBtn.textContent = maskHidden ? "Reveal Spoiler" : "Hide Spoiler";
+  } else {
+    revealBtn.classList.add("hidden");
+  }
   if (maskHidden) {
     descEl.textContent = "Hidden achievement details masked to prevent spoilers. Click Reveal Spoiler to view, or unlock it in-game.";
-    revealBtn.classList.remove("hidden");
   } else {
     descEl.textContent = u.description || "No description provided for this achievement.";
-    revealBtn.classList.add("hidden");
   }
 
   // Unlock rate (global synced rate + local tracker profile rate)
@@ -2769,16 +2786,18 @@ function wireEvents() {
   });
   document.getElementById("btn-toggle-hidden-spoilers").addEventListener("click", (e) => {
     state.showAllHidden = !state.showAllHidden;
+    state.revealedHiddenIds.clear();
+    state.rehiddenIds.clear();
     const btn = e.currentTarget;
     btn.classList.toggle("active", state.showAllHidden);
     btn.setAttribute("aria-pressed", String(state.showAllHidden));
     btn.textContent = state.showAllHidden ? "Hide Hidden Spoilers" : "Show Hidden Spoilers";
     renderAchievements();
+    if (state.modalAch) renderAchievementModal();
   });
   document.getElementById("btn-reveal-hidden").addEventListener("click", () => {
-    state.modalHiddenRevealed = true;
-    if (state.modalAch && state.modalAch.achievement_id) {
-      state.revealedHiddenIds.add(state.modalAch.achievement_id);
+    if (state.modalAch) {
+      toggleHiddenSpoiler(state.modalAch);
     }
     renderAchievementModal();
     renderAchievements();
