@@ -360,12 +360,16 @@
         <div class="manage-grid">
           <section class="panel">
             <h2>Scan &amp; Register Games</h2>
-            <p class="muted small">Offline auto-discovery for Steam, Epic v1/v2, Xbox / Game Pass, and custom folders — no internet needed.</p>
+            <p class="muted small">Offline auto-discovery for Steam, Epic, Xbox / Game Pass, Ubisoft Connect, Battle.net, GOG, Riot, and custom folders — no internet needed.</p>
             <form id="form-scan-library" class="stack">
               <div class="check-row">
                 <label class="inline-check"><input type="checkbox" name="steam" checked> Steam</label>
                 <label class="inline-check"><input type="checkbox" name="epic" checked> Epic Games</label>
                 <label class="inline-check"><input type="checkbox" name="xbox" checked> Xbox / Game Pass</label>
+                <label class="inline-check"><input type="checkbox" name="ubisoft" checked> Ubisoft Connect</label>
+                <label class="inline-check"><input type="checkbox" name="battlenet" checked> Battle.net</label>
+                <label class="inline-check"><input type="checkbox" name="gog" checked> GOG</label>
+                <label class="inline-check"><input type="checkbox" name="riot" checked> Riot Games</label>
               </div>
               <label>Custom games folder (optional)
                 <input name="folder" id="scan-custom-folder" class="input" placeholder="e.g. D:\Games">
@@ -424,7 +428,10 @@
               <label>Parent achievement folder
                 <input name="directory" id="appid-dir-path" class="input" required placeholder="e.g. C:\path\to\local_saves_root">
               </label>
-              <button type="submit" class="btn primary">Watch &amp; Sync Folder (by AppID)</button>
+              <div class="btn-row">
+                <button type="submit" class="btn primary">Watch &amp; Sync Folder (by AppID)</button>
+                <button type="button" id="btn-auto-find-appid-dirs" class="btn">Auto-Find Achievement Folders</button>
+              </div>
               <p id="appid-dir-info" class="muted small"></p>
             </form>
             <label class="toggle-row sub-form">
@@ -507,6 +514,14 @@
               </div>
               <p id="valorant-info" class="muted small"></p>
             </form>
+            <div class="stack sub-form">
+              <div class="small"><strong>Zenless Zone Zero Battle Chronicle (HoYoLAB · Read-Only)</strong></div>
+              <p class="muted small">Enable <code>hoyolab</code> above and save <code>hoyolab_ltuid</code> + <code>hoyolab_ltoken</code> in Windows Credential Manager to show your live Inter-Knot level &amp; total in-game ZZZ achievement count.</p>
+              <div class="btn-row">
+                <button type="button" id="btn-sync-hoyolab-zzz" class="btn">Sync ZZZ Battle Chronicle</button>
+              </div>
+              <p id="hoyolab-zzz-info" class="muted small"></p>
+            </div>
           </section>
 
           <section class="panel">

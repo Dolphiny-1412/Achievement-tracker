@@ -14,9 +14,13 @@ Architecture boundary (non-negotiable separation):
 from __future__ import annotations
 
 import configparser
+import ctypes
+from ctypes import wintypes
 import json
+import os
 import re
 import sqlite3
+import sys
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -868,6 +872,260 @@ def discover_install_dir_achievement_files(
             seen.add(key)
             found.append((int(row["id"]), str(row["name"]), cand, fmt))
     return found
+
+
+_AUTO_SCAN_SKIP_DIRS: frozenset[str] = frozenset(
+    {
+        "temp",
+        "tmp",
+        "cache",
+        "caches",
+        "code cache",
+        "gpucache",
+        "shader cache",
+        "crashdumps",
+        "crashreports",
+        "microsoft",
+        "windows",
+        "packages",
+        "programs",
+        "google",
+        "mozilla",
+        "braveSoftware".lower(),
+        "opera software",
+        "discord",
+        "spotify",
+        "slack",
+        "zoom",
+        "npm-cache",
+        "pip",
+        "node_modules",
+        ".git",
+        "python",
+        "jetbrains",
+        "vscode",
+        "code",
+        "nvidia",
+        "nvidia corporation",
+        "amd",
+        "intel",
+        "d3dscache",
+        "adobe",
+        "epicgameslauncher",
+        "battle.net",
+        "ubisoft game launcher",
+        "achievementtracker",
+    }
+)
+
+
+def default_achievement_search_roots() -> list[Path]:
+    """Return standard OS user-data roots for generic structural achievement folder discovery."""
+    cands: list[Path] = []
+    for env_key in ("APPDATA", "LOCALAPPDATA"):
+        val = os.environ.get(env_key)
+        if val:
+            cands.append(Path(val))
+    pub = os.environ.get("PUBLIC")
+    if pub:
+        cands.append(Path(pub) / "Documents")
+    home = Path.home()
+    cands.append(home / "Documents")
+    cands.append(home / "Saved Games")
+    out: list[Path] = []
+    seen: set[str] = set()
+    for p in cands:
+        try:
+            if not p.is_dir():
+                continue
+            key = str(p.resolve()).casefold()
+        except OSError:
+            continue
+        if key not in seen:
+            seen.add(key)
+            out.append(p)
+    return out
+
+
+def _walk_for_appid_parents(
+    root: Path,
+    target_appids: set[str],
+    *,
+    max_depth: int = 3,
+) -> dict[Path, list[tuple[str, Path, str]]]:
+    """Generically find parent folders containing ``<appid>/.../achievements.(json|ini|txt)``."""
+    found_parents: dict[Path, list[tuple[str, Path, str]]] = {}
+
+    def _visit(cur: Path, depth: int) -> None:
+        if depth > max_depth:
+            return
+        try:
+            children = sorted(cur.iterdir(), key=lambda p: p.name.lower())
+        except OSError:
+            return
+        for child in children:
+            try:
+                if not child.is_dir() or child.is_symlink():
+                    continue
+            except OSError:
+                continue
+            cname = child.name
+            if cname.isdigit() and (not target_appids or cname in target_appids):
+                hit = _find_achievement_file_in_dir(child, max_depth=2)
+                if hit is not None:
+                    fpath, fmt = hit
+                    found_parents.setdefault(cur, []).append((cname, fpath, fmt))
+                continue
+            if depth < max_depth and cname.lower() not in _AUTO_SCAN_SKIP_DIRS and not cname.startswith("."):
+                _visit(child, depth + 1)
+
+    _visit(root, 0)
+    return found_parents
+
+
+def auto_discover_appid_directories(
+    conn: sqlite3.Connection,
+    *,
+    search_roots: Sequence[Path] | None = None,
+) -> list[tuple[Path, int]]:
+    """Discover parent folders containing ``<steam_appid>/achievements.(json|ini|txt)`` for library games.
+
+    Uses purely structural matching (numeric subfolder matching a registered Steam AppID
+    with a standard ``achievements.json`` / ``.ini`` / ``.txt`` file inside) — zero
+    hardcoded third-party tool names or paths. Returns ``[(parent_dir, matched_game_count)]``.
+    """
+    target_appids = {
+        str(r[0]).strip()
+        for r in conn.execute(
+            "SELECT DISTINCT external_id FROM game_external_ids WHERE lower(platform) = 'steam'"
+        ).fetchall()
+        if str(r[0] or "").strip().isdigit()
+    }
+    if not target_appids:
+        return []
+    roots = list(search_roots) if search_roots is not None else default_achievement_search_roots()
+    agg: dict[str, tuple[Path, set[str]]] = {}
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for parent, hits in _walk_for_appid_parents(root, target_appids, max_depth=3).items():
+            try:
+                norm_key = str(parent.resolve()).casefold()
+            except OSError:
+                norm_key = str(parent).casefold()
+            entry = agg.get(norm_key)
+            if entry is None:
+                entry = (parent.resolve(), set())
+                agg[norm_key] = entry
+            for appid, _fp, _fmt in hits:
+                entry[1].add(appid)
+    results = [(p, len(appids)) for p, appids in agg.values() if appids]
+    results.sort(key=lambda pair: (-pair[1], str(pair[0]).casefold()))
+    return results
+
+
+def find_achievement_files_for_game(
+    conn: sqlite3.Connection,
+    game_id: int,
+    *,
+    search_roots: Sequence[Path] | None = None,
+) -> list[tuple[Path, str]]:
+    """Auto-search for local achievement files belonging to ``game_id`` (install_dir + standard roots)."""
+    found: list[tuple[Path, str]] = []
+    seen: set[str] = set()
+
+    def _add(p: Path, fmt: str) -> None:
+        try:
+            key = str(p.resolve()).casefold()
+        except OSError:
+            key = str(p).casefold()
+        if key not in seen:
+            seen.add(key)
+            found.append((p.resolve(), fmt))
+
+    # 1. Check the game's own registered install_dir(s)
+    for _gid, _gname, fpath, fmt in discover_install_dir_achievement_files(conn, game_ids=[game_id]):
+        _add(fpath, fmt)
+
+    # 2. Check standard OS user-data roots for this game's Steam AppID
+    appids = {
+        str(r[0]).strip()
+        for r in conn.execute(
+            "SELECT external_id FROM game_external_ids WHERE game_id = ? AND lower(platform) = 'steam'",
+            (game_id,),
+        ).fetchall()
+        if str(r[0] or "").strip().isdigit()
+    }
+    if appids:
+        roots = list(search_roots) if search_roots is not None else default_achievement_search_roots()
+        for root in roots:
+            if not root.is_dir():
+                continue
+            for _parent, hits in _walk_for_appid_parents(root, appids, max_depth=3).items():
+                for _aid, fpath, fmt in hits:
+                    _add(fpath, fmt)
+    return found
+
+
+def browse_achievement_file_dialog(
+    *,
+    title: str = "Select local achievement file",
+    initial_dir: Path | None = None,
+) -> Path | None:
+    """Open a native Windows file-open dialog (pure stdlib ``comdlg32.dll``) for ``.json/.ini/.txt``."""
+    if sys.platform != "win32" or "PYTEST_CURRENT_TEST" in os.environ:
+        return None
+
+    class OPENFILENAMEW(ctypes.Structure):
+        _fields_ = [
+            ("lStructSize", wintypes.DWORD),
+            ("hwndOwner", wintypes.HWND),
+            ("hInstance", wintypes.HINSTANCE),
+            ("lpstrFilter", wintypes.LPCWSTR),
+            ("lpstrCustomFilter", wintypes.LPWSTR),
+            ("nMaxCustFilter", wintypes.DWORD),
+            ("nFilterIndex", wintypes.DWORD),
+            ("lpstrFile", wintypes.LPWSTR),
+            ("nMaxFile", wintypes.DWORD),
+            ("lpstrFileTitle", wintypes.LPWSTR),
+            ("nMaxFileTitle", wintypes.DWORD),
+            ("lpstrInitialDir", wintypes.LPCWSTR),
+            ("lpstrTitle", wintypes.LPCWSTR),
+            ("Flags", wintypes.DWORD),
+            ("nFileOffset", wintypes.WORD),
+            ("nFileExtension", wintypes.WORD),
+            ("lpstrDefExt", wintypes.LPCWSTR),
+            ("lCustData", wintypes.LPARAM),
+            ("lpfnHook", wintypes.LPVOID),
+            ("lpTemplateName", wintypes.LPCWSTR),
+            ("pvReserved", wintypes.LPVOID),
+            ("dwReserved", wintypes.DWORD),
+            ("FlagsEx", wintypes.DWORD),
+        ]
+
+    comdlg32 = ctypes.windll.comdlg32
+    comdlg32.GetOpenFileNameW.argtypes = [ctypes.POINTER(OPENFILENAMEW)]
+    comdlg32.GetOpenFileNameW.restype = wintypes.BOOL
+
+    buf = ctypes.create_unicode_buffer(4096)
+    filt = "Achievement Files (*.json;*.ini;*.txt)\0*.json;*.ini;*.txt\0All Files (*.*)\0*.*\0\0"
+    ofn = OPENFILENAMEW()
+    ofn.lStructSize = ctypes.sizeof(OPENFILENAMEW)
+    ofn.lpstrFilter = filt
+    ofn.nFilterIndex = 1
+    ofn.lpstrFile = ctypes.cast(buf, wintypes.LPWSTR)
+    ofn.nMaxFile = len(buf)
+    ofn.lpstrTitle = title
+    if initial_dir is not None and initial_dir.is_dir():
+        ofn.lpstrInitialDir = str(initial_dir)
+    # OFN_FILEMUSTEXIST (0x1000) | OFN_PATHMUSTEXIST (0x0800) | OFN_NOCHANGEDIR (0x0008)
+    ofn.Flags = 0x00001808
+
+    if comdlg32.GetOpenFileNameW(ctypes.byref(ofn)):
+        picked = buf.value.strip()
+        if picked:
+            return Path(picked)
+    return None
 
 
 def sync_install_dir_achievements(

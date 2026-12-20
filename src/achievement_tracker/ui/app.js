@@ -2370,11 +2370,11 @@ async function loadWatchers() {
   const wrap = document.getElementById("watcher-list");
   const emuWrap = document.getElementById("emu-watch-dirs");
   const scanInstChk = document.getElementById("chk-scan-install-dirs");
+  const appidWrap = document.getElementById("appid-dir-list");
+  const data = await getJson("/api/watchers");
   if (scanInstChk) {
     scanInstChk.checked = Boolean(data.scan_install_dirs);
   }
-  const appidWrap = document.getElementById("appid-dir-list");
-  const data = await getJson("/api/watchers");
   if (appidWrap) {
     const adirs = data.appid_dirs || [];
     if (adirs.length === 0) {
@@ -2794,17 +2794,49 @@ function wireEvents() {
     const gid = Number(state.achGameFilter);
     const game = state.summary && state.summary.games.find((g) => g.id === gid);
     const label = game ? game.name : `Game #${gid}`;
-    const rawPath = window.prompt(
-      `Paste the full path to ${label}'s local achievement file (achievements.json, achievements.ini, or achievements.txt):`
-    );
-    if (!rawPath || !rawPath.trim()) return;
     const btn = e.currentTarget;
     btn.disabled = true;
-    btn.textContent = "Linking...";
+    btn.textContent = "Searching...";
     try {
+      let chosenPath = null;
+      try {
+        const found = await postAction("/api/actions/find-game-achievement-file", { game_id: gid });
+        if (found.files && found.files.length > 0) {
+          const top = found.files[0];
+          const okAuto = window.confirm(
+            `Found local achievement file for ${label}:\n${top.file_path}\n\nClick OK to link & sync it now, or Cancel to pick a different file.`
+          );
+          if (okAuto) chosenPath = top.file_path;
+        }
+      } catch (_err) {
+        // Fall through to native file picker / prompt
+      }
+      if (!chosenPath) {
+        btn.textContent = "Choose File...";
+        try {
+          const browsed = await postAction("/api/actions/browse-achievement-file", {
+            title: `Select achievement file for ${label}`,
+          });
+          if (browsed && browsed.file_path) {
+            chosenPath = browsed.file_path;
+          } else if (browsed && browsed.supported) {
+            return; // User cancelled native Windows file dialog
+          }
+        } catch (_err) {
+          // Non-Windows or dialog unavailable -> fallback prompt
+        }
+      }
+      if (!chosenPath) {
+        const rawPath = window.prompt(
+          `Paste the full path to ${label}'s local achievement file (achievements.json, achievements.ini, or achievements.txt):`
+        );
+        if (!rawPath || !rawPath.trim()) return;
+        chosenPath = rawPath.trim();
+      }
+      btn.textContent = "Linking...";
       const res = await postAction("/api/actions/add-watch-file", {
         game_id: gid,
-        file_path: rawPath.trim(),
+        file_path: chosenPath,
         format: "auto",
         sync: true,
       });
@@ -2926,6 +2958,34 @@ function wireEvents() {
       showToast(err.message, false);
     }
   });
+  const btnAutoFindAppid = document.getElementById("btn-auto-find-appid-dirs");
+  if (btnAutoFindAppid) {
+    btnAutoFindAppid.addEventListener("click", async () => {
+      const info = document.getElementById("appid-dir-info");
+      btnAutoFindAppid.disabled = true;
+      btnAutoFindAppid.textContent = "Scanning...";
+      if (info) info.textContent = "Scanning standard Windows folders for local achievement directories...";
+      try {
+        const res = await postAction("/api/actions/auto-find-appid-dirs", { add: true, sync: true });
+        const foundCount = (res.found || []).length;
+        const addedCount = (res.added_dirs || []).length;
+        const msg =
+          foundCount > 0
+            ? `Auto-find found ${foundCount} folder(s) (${addedCount} newly added): synced ${res.games_synced} game(s), ${res.total_newly_unlocked} newly unlocked.`
+            : "No local AppID achievement folders found in standard Windows directories.";
+        if (info) info.textContent = msg;
+        showToast(msg, foundCount > 0);
+        await loadWatchers();
+        if (res.total_newly_unlocked > 0) await refresh({ forceAchievements: true });
+      } catch (err) {
+        if (info) info.textContent = err.message;
+        showToast(err.message, false);
+      } finally {
+        btnAutoFindAppid.disabled = false;
+        btnAutoFindAppid.textContent = "Auto-Find Achievement Folders";
+      }
+    });
+  }
   const chkScanInstall = document.getElementById("chk-scan-install-dirs");
   if (chkScanInstall) {
     chkScanInstall.addEventListener("change", async () => {
@@ -3095,6 +3155,10 @@ function wireEvents() {
         steam: fd.get("steam") !== null,
         epic: fd.get("epic") !== null,
         xbox: fd.get("xbox") !== null,
+        ubisoft: fd.get("ubisoft") !== null,
+        battlenet: fd.get("battlenet") !== null,
+        gog: fd.get("gog") !== null,
+        riot: fd.get("riot") !== null,
         folder: (fd.get("folder") || "").toString().trim() || null,
         add: doAdd,
         by_folder: true,
@@ -3740,6 +3804,31 @@ function wireEvents() {
       btn.textContent = "Sync VALORANT Matches";
     }
   });
+
+  const btnSyncHoyo = document.getElementById("btn-sync-hoyolab-zzz");
+  if (btnSyncHoyo) {
+    btnSyncHoyo.addEventListener("click", async () => {
+      const info = document.getElementById("hoyolab-zzz-info");
+      btnSyncHoyo.disabled = true;
+      btnSyncHoyo.textContent = "Syncing ZZZ...";
+      if (info) info.textContent = "Fetching Zenless Zone Zero Battle Chronicle from HoYoLAB...";
+      try {
+        const res = await postAction("/api/actions/sync-hoyolab-zzz", {});
+        const msg =
+          `ZZZ (${res.nickname} · Inter-Knot Lv.${res.inter_knot_level}): ` +
+          `${res.achievement_count} in-game achievements · ${res.agents_count} Agents · ` +
+          `${res.bangboos_count} Bangboos · ${res.active_days} active days.`;
+        if (info) info.textContent = msg;
+        showToast(msg, true);
+      } catch (err) {
+        if (info) info.textContent = err.message;
+        showToast(err.message, false);
+      } finally {
+        btnSyncHoyo.disabled = false;
+        btnSyncHoyo.textContent = "Sync ZZZ Battle Chronicle";
+      }
+    });
+  }
 
   document.getElementById("form-rename-game").addEventListener("submit", async (e) => {
     e.preventDefault();

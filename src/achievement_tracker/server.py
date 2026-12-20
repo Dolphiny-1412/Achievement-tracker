@@ -37,6 +37,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from . import __version__
 from .adapters import AdapterError
+from .adapters.hoyolab import load_hoyolab_zzz_state, sync_hoyolab_zzz_summary
 from .adapters.psn import (
     auto_match_psn_catalogs,
     auto_sync_psn_catalog_for_game,
@@ -68,9 +69,13 @@ from .discovery import (
     _read_local_steam_appid,
     reclassify_known_apps,
     register_discovered,
+    scan_battlenet,
     scan_epic,
     scan_folder,
+    scan_gog,
+    scan_riot,
     scan_steam,
+    scan_ubisoft,
     scan_xbox,
     steam_library_paths,
     suggest_running_games,
@@ -145,6 +150,9 @@ from .watchers import (
     FileWatchSpec,
     WatcherConfig,
     WatcherConfigError,
+    auto_discover_appid_directories,
+    browse_achievement_file_dialog,
+    find_achievement_files_for_game,
     load_watcher_config,
     save_watcher_config,
     sync_appid_directory,
@@ -192,6 +200,7 @@ ACTION_ROUTES = frozenset(
         "/api/actions/sync-metadata",
         "/api/actions/import-gog-local",
         "/api/actions/sync-valorant",
+        "/api/actions/sync-hoyolab-zzz",
         "/api/actions/sync-playtime",
         "/api/actions/set-platform-playtime",
         "/api/actions/save-settings",
@@ -215,6 +224,9 @@ ACTION_ROUTES = frozenset(
         "/api/actions/toggle-pin",
         "/api/actions/add-appid-dir",
         "/api/actions/remove-appid-dir",
+        "/api/actions/auto-find-appid-dirs",
+        "/api/actions/find-game-achievement-file",
+        "/api/actions/browse-achievement-file",
         "/api/actions/set-watcher-options",
         "/api/actions/set-game-category",
         "/api/actions/classify-apps",
@@ -230,6 +242,7 @@ _PLUGIN_SECRETS = {
     "psn": "psn_npsso",
     "retroachievements": "ra_api_key",
     "valorant": "valorant_api_key",
+    "hoyolab": "hoyolab_ltoken",
 }
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
 
@@ -1617,6 +1630,20 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 },
             )
             return
+        if route == "/api/hoyolab-zzz-status":
+            data_dir = self.server.db_path.parent
+            hstate = load_hoyolab_zzz_state(data_dir)
+            enabled = "hoyolab" in load_enabled_plugins(data_dir)
+            secret_ok = bool(resolve_secret("hoyolab_ltuid") and resolve_secret("hoyolab_ltoken"))
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    **hstate,
+                    "enabled": enabled,
+                    "secret_configured": secret_ok,
+                },
+            )
+            return
         if route == "/api/settings":
             self._send_json(HTTPStatus.OK, load_user_settings(self.server.db_path.parent).to_dict())
             return
@@ -1875,11 +1902,24 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     do_steam = bool(body.get("steam", False))
                     do_epic = bool(body.get("epic", False))
                     do_xbox = bool(body.get("xbox", False))
+                    do_ubisoft = bool(body.get("ubisoft", False))
+                    do_battlenet = bool(body.get("battlenet", False))
+                    do_gog = bool(body.get("gog", False))
+                    do_riot = bool(body.get("riot", False))
                     folder_raw = _body_opt_str(body, "folder")
                     do_add = bool(body.get("add", False))
                     by_folder = bool(body.get("by_folder", True))
-                    if not (do_steam or do_epic or do_xbox or folder_raw):
-                        raise ValueError("select Steam, Epic, Xbox, or provide a games folder")
+                    if not (
+                        do_steam
+                        or do_epic
+                        or do_xbox
+                        or do_ubisoft
+                        or do_battlenet
+                        or do_gog
+                        or do_riot
+                        or folder_raw
+                    ):
+                        raise ValueError("select at least one launcher or provide a games folder")
 
                     discovered = []
                     skipped_count = 0
@@ -1893,6 +1933,22 @@ class DashboardHandler(BaseHTTPRequestHandler):
                         skipped_count += len(r.skipped)
                     if do_xbox:
                         r = scan_xbox()
+                        discovered.extend(r.games)
+                        skipped_count += len(r.skipped)
+                    if do_ubisoft:
+                        r = scan_ubisoft()
+                        discovered.extend(r.games)
+                        skipped_count += len(r.skipped)
+                    if do_battlenet:
+                        r = scan_battlenet()
+                        discovered.extend(r.games)
+                        skipped_count += len(r.skipped)
+                    if do_gog:
+                        r = scan_gog()
+                        discovered.extend(r.games)
+                        skipped_count += len(r.skipped)
+                    if do_riot:
+                        r = scan_riot()
                         discovered.extend(r.games)
                         skipped_count += len(r.skipped)
                     if folder_raw:
@@ -2393,6 +2449,34 @@ class DashboardHandler(BaseHTTPRequestHandler):
                             "already_unlocked": vs.already_unlocked,
                             "unlocked_titles": list(vs.unlocked_titles),
                             "stats": vs.stats,
+                        },
+                    )
+                    return
+                if route == "/api/actions/sync-hoyolab-zzz":
+                    raw_uid = _body_opt_str(body, "uid")
+                    raw_srv = _body_opt_str(body, "server")
+                    hres = sync_hoyolab_zzz_summary(
+                        data_dir=self.server.db_path.parent,
+                        ltuid=resolve_secret("hoyolab_ltuid") or "",
+                        ltoken=resolve_secret("hoyolab_ltoken") or "",
+                        uid=raw_uid,
+                        server=raw_srv,
+                        clock=self.server.clock,
+                    )
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "uid": hres.uid,
+                            "server": hres.server,
+                            "nickname": hres.nickname,
+                            "inter_knot_level": hres.inter_knot_level,
+                            "achievement_count": hres.achievement_count,
+                            "active_days": hres.active_days,
+                            "agents_count": hres.agents_count,
+                            "bangboos_count": hres.bangboos_count,
+                            "world_level_name": hres.world_level_name,
+                            "synced_at": hres.synced_at,
                         },
                     )
                     return
@@ -2975,6 +3059,81 @@ class DashboardHandler(BaseHTTPRequestHandler):
                             "scan_install_dirs": scan_flag,
                             "games_synced": synced_games,
                             "total_newly_unlocked": total_new,
+                        },
+                    )
+                    return
+                if route == "/api/actions/auto-find-appid-dirs":
+                    do_add = bool(body.get("add", True))
+                    do_sync = bool(body.get("sync", True))
+                    data_dir = self.server.db_path.parent
+                    found_pairs = auto_discover_appid_directories(conn)
+                    added_dirs: list[str] = []
+                    synced_games = 0
+                    total_new = 0
+                    if do_add and found_pairs:
+                        cfg = load_watcher_config(data_dir)
+                        existing = list(cfg.appid_dirs)
+                        existing_norm = {str(p.expanduser().resolve()).casefold() for p in existing}
+                        for p, _cnt in found_pairs:
+                            key = str(p.resolve()).casefold()
+                            if key not in existing_norm:
+                                existing.append(p)
+                                existing_norm.add(key)
+                                added_dirs.append(str(p))
+                        if added_dirs:
+                            save_watcher_config(
+                                data_dir,
+                                WatcherConfig(
+                                    shadps4_dirs=cfg.shadps4_dirs,
+                                    rpcs3_dirs=cfg.rpcs3_dirs,
+                                    appid_dirs=tuple(existing),
+                                    file_watchers=cfg.file_watchers,
+                                    scan_install_dirs=cfg.scan_install_dirs,
+                                ),
+                            )
+                    if do_sync:
+                        for p, _cnt in found_pairs:
+                            for _gid, _gn, _aid, ssum in sync_appid_directory(
+                                conn, p, clock=self.server.clock
+                            ):
+                                synced_games += 1
+                                total_new += ssum.newly_unlocked
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "found": [{"directory": str(p), "matched_games": cnt} for p, cnt in found_pairs],
+                            "added_dirs": added_dirs,
+                            "games_synced": synced_games,
+                            "total_newly_unlocked": total_new,
+                        },
+                    )
+                    return
+                if route == "/api/actions/find-game-achievement-file":
+                    gid = _body_int(body, "game_id")
+                    grow = conn.execute("SELECT name FROM games WHERE id = ?", (gid,)).fetchone()
+                    if grow is None:
+                        raise UnknownGameError(f"no game with id {gid}")
+                    hits = find_achievement_files_for_game(conn, gid)
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "game_id": gid,
+                            "game_name": str(grow["name"]),
+                            "files": [{"file_path": str(p), "format": fmt} for p, fmt in hits],
+                        },
+                    )
+                    return
+                if route == "/api/actions/browse-achievement-file":
+                    raw_title = _body_opt_str(body, "title") or "Select local achievement file"
+                    picked = browse_achievement_file_dialog(title=raw_title)
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "supported": sys.platform == "win32",
+                            "file_path": str(picked) if picked is not None else None,
                         },
                     )
                     return

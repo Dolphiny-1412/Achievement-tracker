@@ -995,6 +995,353 @@ def scan_xbox(
     return result
 
 
+def _mounted_drive_subfolders(*rel_paths: str) -> list[Path]:
+    found: list[Path] = []
+    seen: set[str] = set()
+    for ch in "CDEFGHIJKLMNOPQRSTUVWXYZ":
+        for rel in rel_paths:
+            cand = Path(f"{ch}:\\{rel}")
+            try:
+                if not cand.is_dir():
+                    continue
+                key = str(cand.resolve()).casefold()
+            except OSError:
+                continue
+            if key not in seen:
+                seen.add(key)
+                found.append(cand)
+    return found
+
+
+def _iter_windows_uninstall_entries() -> list[tuple[str, str, str, str]]:
+    """Return ``[(subkey, display_name, publisher, install_location)]`` from Windows Uninstall keys."""
+    if sys.platform != "win32":
+        return []
+    try:
+        import winreg
+    except ImportError:
+        return []
+    entries: list[tuple[str, str, str, str]] = []
+    hives = (
+        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"),
+        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+        (winreg.HKEY_CURRENT_USER, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+    )
+    for hive, reg_path in hives:
+        try:
+            with winreg.OpenKey(hive, reg_path) as k:
+                idx = 0
+                while True:
+                    try:
+                        sub = winreg.EnumKey(k, idx)
+                        idx += 1
+                    except OSError:
+                        break
+                    try:
+                        with winreg.OpenKey(k, sub) as sk:
+                            dn = str(winreg.QueryValueEx(sk, "DisplayName")[0]).strip()
+                            try:
+                                pub = str(winreg.QueryValueEx(sk, "Publisher")[0]).strip()
+                            except OSError:
+                                pub = ""
+                            try:
+                                loc = str(winreg.QueryValueEx(sk, "InstallLocation")[0]).strip()
+                            except OSError:
+                                loc = ""
+                            if dn:
+                                entries.append((sub, dn, pub, loc))
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return entries
+
+
+def _append_launcher_game(
+    result: ScanResult,
+    seen_dirs: set[str],
+    *,
+    launcher: str,
+    game_dir: Path,
+    manifest_title: str | None = None,
+    pe_reader=read_pe_version_strings,
+    require_exe: bool = True,
+) -> None:
+    try:
+        if not game_dir.is_dir():
+            return
+    except OSError:
+        return
+    norm = normalize_path(str(game_dir))
+    if norm in seen_dirs:
+        return
+    seen_dirs.add(norm)
+
+    exes, ignored = find_exes(game_dir)
+    if require_exe and not exes:
+        reason = f"only ignored exes: {ignored}" if ignored else "no .exe files found"
+        result.skipped.append(SkippedEntry(manifest_title or game_dir.name, game_dir, reason))
+        return
+    primary = exes[0] if exes else None
+    # Prefer rich PE title if manifest_title is a short acronym (e.g. "AFOP" -> "Avatar: Frontiers of Pandora")
+    effective_manifest = manifest_title
+    if effective_manifest and len(effective_manifest) <= 5 and effective_manifest.isupper() and primary is not None:
+        pe_title, pe_src = resolve_title(primary, manifest_title=None, top_folder_name=game_dir.name, pe_reader=pe_reader)
+        if pe_src == "pe_metadata" and len(pe_title) > len(effective_manifest):
+            effective_manifest = pe_title
+    title, src = resolve_title(
+        primary,
+        manifest_title=effective_manifest,
+        top_folder_name=game_dir.name,
+        pe_reader=pe_reader,
+    )
+    if is_non_game_app(title, exe_name=primary.name if primary else None):
+        result.skipped.append(SkippedEntry(title, game_dir, "non-game app / launcher"))
+        return
+    result.games.append(
+        DiscoveredGame(
+            title=title,
+            title_source=src,
+            launcher=launcher,
+            install_dir=game_dir,
+            primary_exe=primary,
+            candidate_exes=tuple(exes[:6]),
+        )
+    )
+
+
+def scan_ubisoft(
+    roots: Sequence[Path] | None = None,
+    *,
+    include_registry: bool = True,
+    pe_reader=read_pe_version_strings,
+) -> ScanResult:
+    """Scan Ubisoft Connect installations via Windows Registry and ``Ubisoft Games`` folders."""
+    result = ScanResult()
+    seen_dirs: set[str] = set()
+
+    if include_registry and sys.platform == "win32":
+        titles_by_id: dict[str, str] = {}
+        for sub, dn, _pub, loc in _iter_windows_uninstall_entries():
+            if sub.startswith("Uplay Install "):
+                uid = sub[len("Uplay Install ") :].strip()
+                if uid:
+                    titles_by_id[uid] = dn
+                if loc:
+                    _append_launcher_game(
+                        result,
+                        seen_dirs,
+                        launcher="Ubisoft",
+                        game_dir=Path(loc),
+                        manifest_title=dn,
+                        pe_reader=pe_reader,
+                    )
+        try:
+            import winreg
+
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Ubisoft\Launcher\Installs") as k:
+                idx = 0
+                while True:
+                    try:
+                        uid = winreg.EnumKey(k, idx)
+                        idx += 1
+                    except OSError:
+                        break
+                    try:
+                        with winreg.OpenKey(k, uid) as sk:
+                            loc = str(winreg.QueryValueEx(sk, "InstallDir")[0]).strip()
+                    except OSError:
+                        continue
+                    if loc:
+                        _append_launcher_game(
+                            result,
+                            seen_dirs,
+                            launcher="Ubisoft",
+                            game_dir=Path(loc),
+                            manifest_title=titles_by_id.get(uid),
+                            pe_reader=pe_reader,
+                        )
+        except OSError:
+            pass
+
+    targets = (
+        list(roots)
+        if roots is not None
+        else _mounted_drive_subfolders(
+            "Ubisoft Games",
+            r"Program Files (x86)\Ubisoft\Ubisoft Game Launcher\games",
+        )
+    )
+    for root in targets:
+        if not root.is_dir():
+            continue
+        for sub in sorted(root.iterdir()):
+            if sub.is_dir():
+                _append_launcher_game(
+                    result, seen_dirs, launcher="Ubisoft", game_dir=sub, pe_reader=pe_reader
+                )
+    return result
+
+
+def scan_battlenet(
+    roots: Sequence[Path] | None = None,
+    *,
+    include_registry: bool = True,
+    pe_reader=read_pe_version_strings,
+) -> ScanResult:
+    """Scan Battle.net installations via Windows Uninstall Registry and ``Battle.net`` folders."""
+    result = ScanResult()
+    seen_dirs: set[str] = set()
+
+    if include_registry and sys.platform == "win32":
+        for sub, dn, pub, loc in _iter_windows_uninstall_entries():
+            if not loc:
+                continue
+            low_dn = dn.lower()
+            low_sub = sub.lower()
+            if low_dn in ("battle.net", "battle.net launcher") or low_sub == "battle.net":
+                continue
+            if "blizzard" in pub.lower() or "battle.net" in loc.lower():
+                _append_launcher_game(
+                    result,
+                    seen_dirs,
+                    launcher="Battle.net",
+                    game_dir=Path(loc),
+                    manifest_title=dn,
+                    pe_reader=pe_reader,
+                )
+
+    targets = list(roots) if roots is not None else _mounted_drive_subfolders("Battle.net")
+    for root in targets:
+        if not root.is_dir():
+            continue
+        for sub in sorted(root.iterdir()):
+            if not sub.is_dir():
+                continue
+            if sub.name.lower().startswith("battle.net") or sub.name.startswith("."):
+                continue
+            _append_launcher_game(
+                result, seen_dirs, launcher="Battle.net", game_dir=sub, pe_reader=pe_reader
+            )
+    return result
+
+
+def scan_gog(
+    roots: Sequence[Path] | None = None,
+    *,
+    include_registry: bool = True,
+    pe_reader=read_pe_version_strings,
+) -> ScanResult:
+    """Scan GOG Galaxy / offline GOG installations via Windows Registry and ``GOG`` folders."""
+    result = ScanResult()
+    seen_dirs: set[str] = set()
+
+    if include_registry and sys.platform == "win32":
+        try:
+            import winreg
+
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\GOG.com\Games") as k:
+                idx = 0
+                while True:
+                    try:
+                        gid_key = winreg.EnumKey(k, idx)
+                        idx += 1
+                    except OSError:
+                        break
+                    try:
+                        with winreg.OpenKey(k, gid_key) as sk:
+                            gname = str(winreg.QueryValueEx(sk, "gameName")[0]).strip()
+                            gpath = str(winreg.QueryValueEx(sk, "path")[0]).strip()
+                    except OSError:
+                        continue
+                    if gpath:
+                        _append_launcher_game(
+                            result,
+                            seen_dirs,
+                            launcher="GOG",
+                            game_dir=Path(gpath),
+                            manifest_title=gname or None,
+                            pe_reader=pe_reader,
+                        )
+        except OSError:
+            pass
+
+    targets = (
+        list(roots)
+        if roots is not None
+        else _mounted_drive_subfolders(
+            "GOG Games",
+            "GOG Galaxy",
+            r"GOG Galaxy\Games",
+            r"Program Files (x86)\GOG Galaxy\Games",
+        )
+    )
+    for root in targets:
+        if not root.is_dir():
+            continue
+        for sub in sorted(root.iterdir()):
+            if not sub.is_dir():
+                continue
+            if sub.name.lower() in ("games", "plugins", "webcache", "redist", "notifications"):
+                continue
+            _append_launcher_game(
+                result, seen_dirs, launcher="GOG", game_dir=sub, pe_reader=pe_reader
+            )
+    return result
+
+
+def scan_riot(
+    installs_json: Path | None = None,
+    *,
+    include_registry: bool = True,
+    pe_reader=read_pe_version_strings,
+) -> ScanResult:
+    """Scan Riot Games installations via ``RiotClientInstalls.json`` and Uninstall Registry."""
+    result = ScanResult()
+    seen_dirs: set[str] = set()
+
+    if include_registry and sys.platform == "win32":
+        for sub, dn, _pub, loc in _iter_windows_uninstall_entries():
+            if not sub.startswith("Riot Game ") or not loc:
+                continue
+            low = dn.lower()
+            if "riot client" in low or "vanguard" in low or "repair tool" in low:
+                continue
+            _append_launcher_game(
+                result,
+                seen_dirs,
+                launcher="Riot",
+                game_dir=Path(loc),
+                manifest_title=dn,
+                pe_reader=pe_reader,
+            )
+
+    rc_path = installs_json
+    if rc_path is None:
+        pd = os.environ.get("PROGRAMDATA") or r"C:\ProgramData"
+        rc_path = Path(pd) / "Riot Games" / "RiotClientInstalls.json"
+    if rc_path.is_file():
+        try:
+            doc = json.loads(rc_path.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, json.JSONDecodeError):
+            doc = {}
+        assoc = doc.get("associated_client") if isinstance(doc, dict) else None
+        if isinstance(assoc, dict):
+            for raw_dir in assoc:
+                gdir = Path(str(raw_dir).strip())
+                # e.g. ".../Riot Games/VALORANT/live/" -> folder title is parent name "VALORANT"
+                title_hint = gdir.parent.name if gdir.name.lower() in ("live", "pbe") else gdir.name
+                _append_launcher_game(
+                    result,
+                    seen_dirs,
+                    launcher="Riot",
+                    game_dir=gdir,
+                    manifest_title=title_hint,
+                    pe_reader=pe_reader,
+                )
+    return result
+
+
 def _read_gog_title(game_dir: Path) -> str | None:
     for info in sorted(game_dir.glob("goggame-*.info")):
         try:

@@ -2,7 +2,7 @@
 
 A launcher-independent, local-first PC & cross-platform game session and achievement hub that works for **any** game — Steam, PlayStation, Xbox / Game Pass, Epic Games, GOG Galaxy, emulators (`shadPS4`, `RPCS3`, RetroAchievements), standalone/offline installs, and delisted titles. Stores everything in a local SQLite database and runs either installed or straight from a USB drive (portable mode) with **zero third-party Python dependencies** on 64-bit Windows.
 
-> See [docs/STATUS.md](docs/STATUS.md) for verified test results (`292` automated tests), live Windows verification notes, and known limitations.
+> See [docs/STATUS.md](docs/STATUS.md) for verified test results (`295` automated tests), live Windows verification notes, and known limitations.
 
 ## Highlights
 
@@ -14,7 +14,7 @@ A launcher-independent, local-first PC & cross-platform game session and achieve
   - Searchable, filterable two-pane library sidebar with **Console / Device** filters (`PC`, `PS5`, `PS4`, `PS3`, `PS Vita`, `Xbox`, `Switch`, `Steam Deck`, `Mobile`, `Retro`), **Status** tags (`Playing`, `Completed`, `Backlog`, `On Hold`, `Dropped`), and automatic **Game vs. App** separation (excludes launchers & desktop utilities from counts, playtime, and XP).
   - **Official HD Game Art & Hero Banners:** Fetches official `512×512` PS5 cover art, `616×353` Steam HD capsules, and `1920×620` Steam `library_hero.jpg` Game Page backdrops sized cleanly to each image's aspect ratio (plus a local **Set Cover Icon** image picker).
   - **Spoiler-Safe Hidden Achievements, Missable Warnings & Credited Unlock Guides:** Locked hidden achievements mask title, description, and artwork (`?`) with per-card & modal **Reveal Spoiler / Hide Spoiler** toggles, plain-English **"How earned"** provenance, progressive 3-tier spoiler-free hints (with portable JSON Hint Pack import/export), on-demand **Fetch Unlock Guide** caching (PowerPyx + automatic **Steam Community Achievement Guide** fallback with uploader attribution and automatic **Missable** badge tagging/filtering), and editable personal notes.
-  - **Profile Level, XP & Live Celebrations:** Rarity-aware XP & rank progression (`Explorer` → `Grandmaster`), Pinned Trophy Showcase (up to 6 trophies), Closest to 100% Mastery & Rarest Unlocks shelves, 90-day play activity heatmap, offline Canvas **Share Trophy Card (PNG)** export, and tiered Web Audio trophy fanfares (Bronze / Silver / Gold / extravagant Platinum particle burst) + native Windows toast notifications.
+  - **Profile Level, XP & Live Celebrations:** Rarity-aware XP & rank progression (`Explorer` → `Grandmaster`), Pinned Trophy Showcase (up to 6 trophies), Closest to 100% Mastery & Rarest Unlocks shelves, 90-day play activity heatmap, offline Canvas **Share Trophy Card (PNG)** export, tiered Web Audio dashboard fanfares (Bronze / Silver / Gold / extravagant Platinum particle burst), and pure-Win32 always-on-top desktop achievement overlay popups with native tiered WAV chimes (even when the browser tab is closed).
   - **Windows System Tray & Auto-Start:** Pure-Win32 system tray host (`Launch in System Tray.vbs`) with a one-click **Start with Windows (System Tray)** toggle in *Manage & Sync*.
 
 ## Three-Layer Achievement Architecture
@@ -25,7 +25,7 @@ A launcher-independent, local-first PC & cross-platform game session and achieve
   - General-purpose declarative local file & AppID-folder watchers (`watchers.json`, hot-reloaded live from *Manage & Sync* or any Game Page's **Link Achievement File** button) supporting `.json`, `.ini` (both per-section & flat `KEY=1`/timestamp), and `.txt` state files with live progress counter extraction (`CurProgress`/`MaxProgress`), optional install-folder scanning, automatic game-exit catch-up sync, and native Windows tiered trophy chimes even when the browser tab is closed.
 - **Layer 3 — Read-Only Platform & Emulator Importers + Offline Icon Cache:**
   - **Keyless offline readers (no API key, no internet):** Local Steam `appcache/stats/*.bin` reader (`import-steam-local`, auto-syncs on Steam game exit and works on Private profiles), local **GOG Galaxy** SQLite reader (`import-gog-local`), **shadPS4** PS4 `TROP.XML` + icon importer/watcher (`import-shadps4`), and **RPCS3** PS3 `TROPCONF.SFM` / `TROPUSR.DAT` importer/watcher (`import-rpcs3`).
-  - **Optional online adapters (strictly read-only, disabled by default; secrets stored only in Windows Credential Manager or env vars):** Steam Web API + full-library catalog matching + hidden-description & global rarity backfill, PlayStation Network (Trophy v1 OAuth, offline `--from-json`, 1-click PlayStation Store + friends/handle auto-resolution, and bulk **Auto-Match PSN Trophies**), and RetroAchievements.
+  - **Optional online adapters (strictly read-only, disabled by default; secrets stored only in Windows Credential Manager or env vars):** Steam Web API + full-library catalog matching + hidden-description & global rarity backfill, PlayStation Network (Trophy v1 OAuth, official Base Game vs. DLC/Chapter groups, offline `--from-json`, 1-click PlayStation Store + friends/handle auto-resolution, and bulk **Auto-Match PSN Trophies**), RetroAchievements, Vanguard-safe VALORANT match stats, and HoYoLAB Zenless Zone Zero Battle Chronicle summary.
   - **Offline local icon cache:** Validates raster magic bytes (PNG/JPEG/WebP/GIF — rejects SVG/HTML), enforces a 2 MiB cap, caches locally in `<data_dir>/cache/icons/`, and serves under strict CSP (`img-src 'self'`).
 
 ## Non-Negotiable Rules & Security
@@ -65,10 +65,8 @@ achievement-tracker serve --with-monitor
 ## Common CLI Commands
 
 ```bat
-rem Auto-discover games offline (Steam, Epic v1 & v2, Xbox / Game Pass, or custom folders)
-achievement-tracker scan --steam --add --by-folder
-achievement-tracker scan --epic --add --by-folder
-achievement-tracker scan --xbox --add --by-folder
+rem Auto-discover games offline (Steam, Epic v1 & v2, Xbox / Game Pass, Ubisoft Connect, Battle.net, GOG, Riot, or custom folders)
+achievement-tracker scan --steam --epic --xbox --ubisoft --battlenet --gog --riot --add --by-folder
 achievement-tracker scan --folder "D:\Games" --add --by-folder
 
 rem Offline keyless importers (Steam local cache, GOG Galaxy, shadPS4, RPCS3)
@@ -115,7 +113,7 @@ achievement-tracker build-portable dist\AchievementTracker-Portable --include-da
 | Path | Purpose |
 |---|---|
 | `src/achievement_tracker/` | Core package (pure Python stdlib runtime on 64-bit Windows, SQLite schema v16) |
-| `tests/` | Automated test suite (`292` tests via `pytest`) |
+| `tests/` | Automated test suite (`295` tests via `pytest`) |
 | `integrations/` | Playnite bridge & Heroic/custom launcher hooks |
 | `sdk/` | Layer 2 connector client SDK & external plugin example |
 | `fixtures/` | Runnable fake test game for Layer 2 connector protocol |

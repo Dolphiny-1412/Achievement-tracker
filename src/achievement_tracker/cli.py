@@ -19,6 +19,7 @@ from typing import Callable, Sequence
 
 from . import __version__
 from .adapters import AdapterError, PrivacyBlockedError
+from .adapters.hoyolab import sync_hoyolab_zzz_summary
 from .adapters.psn import (
     auto_sync_psn_catalog_for_game,
     import_psn_json_file,
@@ -46,9 +47,13 @@ from .discovery import (
     ScanResult,
     find_local_steam_id,
     register_discovered,
+    scan_battlenet,
     scan_epic,
     scan_folder,
+    scan_gog,
+    scan_riot,
     scan_steam,
+    scan_ubisoft,
     scan_xbox,
     steam_library_paths,
     suggest_running_games,
@@ -197,6 +202,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--steam", action="store_true", help="scan local Steam libraries")
     p.add_argument("--epic", action="store_true", help="scan local Epic Games manifests")
     p.add_argument("--xbox", action="store_true", help="scan local Xbox / PC Game Pass XboxGames folders")
+    p.add_argument("--ubisoft", action="store_true", help="scan local Ubisoft Connect installs")
+    p.add_argument("--battlenet", action="store_true", help="scan local Battle.net installs")
+    p.add_argument("--gog", action="store_true", help="scan local GOG Galaxy / GOG Games installs")
+    p.add_argument("--riot", action="store_true", help="scan local Riot Games installs (VALORANT, LoL, etc.)")
     p.add_argument("--folder", action="append", default=[], type=Path, help="scan a games folder (repeatable)")
     p.add_argument("--running", action="store_true", help="suggest unregistered games currently running")
     p.add_argument("--add", action="store_true", help="register discovered games into the database")
@@ -325,6 +334,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--tag", default=None, help="Riot ID tagline without # (saved locally after first run)")
     p.add_argument("--region", default=None, choices=["na", "eu", "ap", "kr", "latam", "br"], help="VALORANT region shard (default: eu)")
     p.add_argument("--size", type=int, default=10, help="recent matches to inspect (1..20, default: 10)")
+
+    p = sub.add_parser("sync-hoyolab-zzz", help="anti-cheat-safe read-only HoYoLAB Battle Chronicle summary sync for Zenless Zone Zero")
+    p.add_argument("--uid", default=None, help="optional ZZZ UID override (auto-detected from HoYoLAB cookies if omitted)")
+    p.add_argument("--server", default=None, help="optional ZZZ server region (e.g. prod_gf_eu, prod_gf_us)")
 
     p = sub.add_parser("watch-file", help="manage user-configured read-only local JSON/INI achievement file watchers")
     wsub = p.add_subparsers(dest="watch_action", required=True)
@@ -604,10 +617,28 @@ def _cmd_scan(args, db_path: Path, factory: ProviderFactory) -> int:
     use_steam = args.steam
     use_epic = args.epic
     use_xbox = args.xbox
-    if not (use_steam or use_epic or use_xbox or args.folder or args.running):
+    use_ubisoft = args.ubisoft
+    use_battlenet = args.battlenet
+    use_gog = args.gog
+    use_riot = args.riot
+    if not (
+        use_steam
+        or use_epic
+        or use_xbox
+        or use_ubisoft
+        or use_battlenet
+        or use_gog
+        or use_riot
+        or args.folder
+        or args.running
+    ):
         use_steam = True
         use_epic = True
         use_xbox = True
+        use_ubisoft = True
+        use_battlenet = True
+        use_gog = True
+        use_riot = True
 
     if args.running:
         conn = open_database(db_path)
@@ -639,6 +670,22 @@ def _cmd_scan(args, db_path: Path, factory: ProviderFactory) -> int:
         combined.skipped.extend(r.skipped)
     if use_xbox:
         r = scan_xbox()
+        combined.games.extend(r.games)
+        combined.skipped.extend(r.skipped)
+    if use_ubisoft:
+        r = scan_ubisoft()
+        combined.games.extend(r.games)
+        combined.skipped.extend(r.skipped)
+    if use_battlenet:
+        r = scan_battlenet()
+        combined.games.extend(r.games)
+        combined.skipped.extend(r.skipped)
+    if use_gog:
+        r = scan_gog()
+        combined.games.extend(r.games)
+        combined.skipped.extend(r.skipped)
+    if use_riot:
+        r = scan_riot()
         combined.games.extend(r.games)
         combined.skipped.extend(r.skipped)
     for folder in args.folder:
@@ -2366,6 +2413,24 @@ def _cmd_sync_guides(args, db_path: Path, _factory) -> int:
     return 0
 
 
+def _cmd_sync_hoyolab_zzz(args, db_path: Path, _factory) -> int:
+    ltuid = resolve_secret("hoyolab_ltuid") or ""
+    ltoken = resolve_secret("hoyolab_ltoken") or ""
+    res = sync_hoyolab_zzz_summary(
+        data_dir=db_path.parent,
+        ltuid=ltuid,
+        ltoken=ltoken,
+        uid=args.uid,
+        server=args.server,
+    )
+    print(
+        f"HoYoLAB ZZZ ({res.nickname} · UID {res.uid} · {res.server}): "
+        f"Inter-Knot Lv.{res.inter_knot_level} | {res.achievement_count} in-game achievements | "
+        f"{res.agents_count} Agents | {res.bangboos_count} Bangboos | {res.active_days} active days"
+    )
+    return 0
+
+
 _COMMANDS = {
     "add-game": _cmd_add_game,
     "link-game": _cmd_link_game,
@@ -2401,6 +2466,7 @@ _COMMANDS = {
     "import-rpcs3": _cmd_import_rpcs3,
     "import-gog-local": _cmd_import_gog_local,
     "import-valorant": _cmd_import_valorant,
+    "sync-hoyolab-zzz": _cmd_sync_hoyolab_zzz,
     "watch-file": _cmd_watch_file,
     "hints": _cmd_hints,
     "sync-icons": _cmd_sync_icons,

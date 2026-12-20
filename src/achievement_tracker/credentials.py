@@ -24,6 +24,8 @@ KNOWN_SECRETS: dict[str, str] = {
     "ra_api_key": "RA_API_KEY",
     "psn_npsso": "PSN_NPSSO",
     "valorant_api_key": "VALORANT_API_KEY",
+    "hoyolab_ltuid": "HOYOLAB_LTUID",
+    "hoyolab_ltoken": "HOYOLAB_LTOKEN",
 }
 
 

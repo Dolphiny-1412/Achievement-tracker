@@ -36,6 +36,7 @@ VALID_PERMISSIONS = frozenset(
         "network:retroachievements",
         "network:psn",
         "network:valorant",
+        "network:hoyolab",
         "read_files",
     }
 )
@@ -143,6 +144,15 @@ BUILTIN_MANIFESTS: dict[str, PluginManifest] = {
         description="100% Vanguard-safe read-only web sync of VALORANT PC match stats to track VALORANT's trophies locally.",
         source="platform_import",
         permissions=frozenset({"network:valorant"}),
+        trust="builtin",
+    ),
+    "hoyolab": PluginManifest(
+        id="hoyolab",
+        name="HoYoLAB Battle Chronicle (Read-Only, ZZZ Summary)",
+        version="1.0.0",
+        description="100% anti-cheat-safe read-only web sync of Zenless Zone Zero Battle Chronicle summary stats (Inter-Knot level, total in-game achievement count, agents & bangboos).",
+        source="platform_import",
+        permissions=frozenset({"network:hoyolab"}),
         trust="builtin",
     ),
 }
