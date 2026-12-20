@@ -268,6 +268,7 @@
             <button type="button" id="btn-hero-sync-psn" class="btn">Fetch PSN Trophies</button>
             <button type="button" id="btn-hero-sync-steam" class="btn">Fetch Steam Achievements</button>
             <button type="button" id="btn-hero-fetch-guide" class="btn">Fetch Unlock Guide</button>
+            <button type="button" id="btn-hero-link-file" class="btn">Link Achievement File</button>
             <button type="button" id="btn-hero-set-icon" class="btn">Set Cover Icon</button>
             <input type="file" id="hero-icon-file" class="hidden" accept="image/png,image/jpeg,image/webp,image/gif" aria-label="Choose custom cover icon">
             <button type="button" id="btn-hero-category" class="btn">Mark as App</button>
@@ -399,14 +400,15 @@
               <label>Game
                 <select name="game_id" id="watch-file-game" class="input" required></select>
               </label>
-              <label>Achievement file path (.json or .ini)
+              <label>Achievement file path (.json, .ini, or .txt)
                 <input name="file_path" id="watch-file-path" class="input" required placeholder="e.g. C:\path\to\achievements.json">
               </label>
               <label>Format
                 <select name="format" id="watch-file-format" class="input">
-                  <option value="auto">Auto-detect (.json / .ini)</option>
+                  <option value="auto">Auto-detect (.json / .ini / .txt)</option>
                   <option value="json_map">JSON map (json_map)</option>
                   <option value="ini_map">INI sections (ini_map)</option>
+                  <option value="txt_lines">Text key list (txt_lines)</option>
                 </select>
               </label>
               <button type="submit" class="btn primary">Watch &amp; Sync Now</button>
@@ -425,6 +427,10 @@
               <button type="submit" class="btn primary">Watch &amp; Sync Folder (by AppID)</button>
               <p id="appid-dir-info" class="muted small"></p>
             </form>
+            <label class="toggle-row sub-form">
+              <input type="checkbox" id="chk-scan-install-dirs">
+              <span class="small">Also watch local <code>achievements.json</code> / <code>.ini</code> / <code>.txt</code> inside each registered game's install folder</span>
+            </label>
             <div id="appid-dir-list" class="stack watcher-list"></div>
           </section>
 

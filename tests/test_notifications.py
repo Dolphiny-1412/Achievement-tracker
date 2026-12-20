@@ -115,3 +115,27 @@ def test_run_monitor_dispatches_unlock_notifications_for_new_unlocks(tmp_path: P
     titles = {n.title for n in fake.sent}
     assert "First Launch" in titles
     assert "Press Start" in titles
+
+
+def test_tiered_trophy_chime_wav_synthesis_and_silent_toast_xml() -> None:
+    from achievement_tracker.notifications import synthesize_trophy_chime_wav
+
+    bronze_wav = synthesize_trophy_chime_wav("bronze")
+    silver_wav = synthesize_trophy_chime_wav("silver")
+    gold_wav = synthesize_trophy_chime_wav("gold")
+    plat_wav = synthesize_trophy_chime_wav("platinum")
+
+    for wav_bytes in (bronze_wav, silver_wav, gold_wav, plat_wav):
+        assert wav_bytes[:4] == b"RIFF"
+        assert wav_bytes[8:12] == b"WAVE"
+        assert len(wav_bytes) > 4000
+    # Platinum fanfare is noticeably longer/richer than Bronze chime
+    assert len(plat_wav) > len(gold_wav) > len(bronze_wav)
+
+    xml_silent = build_toast_xml(
+        UnlockNotification(title="Platinum!", game_name="Bloodborne", grade="platinum"),
+        silent_audio=True,
+    )
+    root = ET.fromstring(xml_silent)
+    audio = root.find(".//audio")
+    assert audio is not None and audio.attrib.get("silent") == "true"

@@ -332,7 +332,7 @@ def build_parser() -> argparse.ArgumentParser:
     wa.add_argument("--id", required=True, help="unique watcher id (e.g. hollow_local)")
     wa.add_argument("--game", required=True, help="registered game name or alias")
     wa.add_argument("--path", type=Path, required=True, help="path to the local JSON or INI file to watch read-only")
-    wa.add_argument("--format", choices=["json_map", "ini_map"], required=True)
+    wa.add_argument("--format", choices=["json_map", "ini_map", "txt_lines"], required=True)
     wa.add_argument("--sync", action="store_true", help="immediately read and record unlocks now")
     wr = wsub.add_parser("remove", help="remove a configured file watcher by id")
     wr.add_argument("--id", required=True)
@@ -783,7 +783,11 @@ def run_monitor(
     connections must not be shared across threads)."""
     active_rules = list(rules) if rules is not None else []
     cache_root = db_path.parent / "cache" / "icons"
-    active_notifier = notifier if notifier is not None else (default_notifier() if enable_notifications else None)
+    active_notifier = (
+        notifier
+        if notifier is not None
+        else (default_notifier(data_dir=db_path.parent) if enable_notifications else None)
+    )
     live_watchers = watcher_manager
     if live_watchers is None and enable_watchers:
         try:
@@ -819,16 +823,20 @@ def run_monitor(
             ):
                 for unlock in evaluate_database(conn, active_rules):
                     print(f"unlocked: {_format_unlock(unlock)}", flush=True)
+            ended_gids = [gid for gid, _sid in poll_result.ended] if (not poll_result.error and poll_result.ended) else []
             if live_watchers is not None and not poll_result.error:
                 active_ids = list(tracker.active_sessions.keys())
-                for hit in live_watchers.poll(conn, active_game_ids=active_ids):
+                for hit in live_watchers.poll(
+                    conn,
+                    active_game_ids=active_ids,
+                    force_game_ids=ended_gids,
+                ):
                     print(
                         f"live unlock [{hit.source}] {hit.game_name}: "
                         f"{hit.newly_unlocked} new achievement(s)",
                         flush=True,
                     )
-            if sync_steam_on_exit and not poll_result.error and poll_result.ended:
-                ended_gids = [gid for gid, _sid in poll_result.ended]
+            if sync_steam_on_exit and ended_gids:
                 _sync_ended_steam_games(conn, ended_gids)
                 _sync_ended_valorant_if_configured(conn, db_path.parent, ended_gids)
             if active_notifier is not None and not poll_result.error:

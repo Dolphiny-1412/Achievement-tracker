@@ -43,13 +43,25 @@ from .unlocks import ImportRecordSummary, record_imported_achievements
 WATCHER_SCHEMA_VERSION = 1
 MAX_WATCH_FILE_BYTES = 2 * 1024 * 1024
 MAX_REGEX_LENGTH = 200
-VALID_FORMATS = frozenset({"json", "ini", "text_log", "json_map", "ini_map"})
-BULK_MAP_FORMATS = frozenset({"json_map", "ini_map"})
+VALID_FORMATS = frozenset({"json", "ini", "text_log", "json_map", "ini_map", "txt_lines"})
+BULK_MAP_FORMATS = frozenset({"json_map", "ini_map", "txt_lines"})
 VALID_OPS = frozenset({"truthy", "equals", "gte", "contains", "regex"})
 VALID_GRADES = frozenset({"bronze", "silver", "gold", "platinum"})
 _ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
 _EARNED_KEYS = ("earned", "achieved", "unlocked", "completed", "state")
-_TIME_KEYS = ("earned_time", "unlock_time", "unlocktime", "unlocked_at", "timestamp", "time")
+_TIME_KEYS = (
+    "earned_time",
+    "unlock_time",
+    "unlocktime",
+    "timeunlocked",
+    "achieved_time",
+    "achievedtime",
+    "unlocked_at",
+    "timestamp",
+    "time",
+)
+_CUR_PROGRESS_KEYS = ("curprogress", "cur_progress", "current_progress", "progress", "progress_current")
+_MAX_PROGRESS_KEYS = ("maxprogress", "max_progress", "progress_target", "target")
 
 
 class WatcherConfigError(ValueError):
@@ -86,6 +98,7 @@ class WatcherConfig:
     rpcs3_dirs: tuple[Path, ...] = ()
     appid_dirs: tuple[Path, ...] = ()
     file_watchers: tuple[FileWatchSpec, ...] = ()
+    scan_install_dirs: bool = False
 
 
 @dataclass(frozen=True)
@@ -238,11 +251,16 @@ def parse_watcher_config(data: Any) -> WatcherConfig:
             )
         )
 
+    raw_scan_inst = data.get("scan_install_dirs", False)
+    if not isinstance(raw_scan_inst, bool):
+        raise WatcherConfigError("scan_install_dirs must be a boolean")
+
     return WatcherConfig(
         shadps4_dirs=shad_dirs,
         rpcs3_dirs=rpcs3_dirs,
         appid_dirs=appid_dirs,
         file_watchers=tuple(specs),
+        scan_install_dirs=raw_scan_inst,
     )
 
 
@@ -269,6 +287,7 @@ def save_watcher_config(data_dir: Path, config: WatcherConfig) -> Path:
         "shadps4_dirs": [str(p) for p in config.shadps4_dirs],
         "rpcs3_dirs": [str(p) for p in config.rpcs3_dirs],
         "appid_dirs": [str(p) for p in config.appid_dirs],
+        "scan_install_dirs": bool(config.scan_install_dirs),
         "file_watchers": [
             {
                 "id": spec.id,
@@ -383,6 +402,44 @@ def _parse_flexible_timestamp(raw: Any) -> datetime | None:
     return None
 
 
+def _parse_optional_float(raw: Any) -> float | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        return float(raw)
+    if isinstance(raw, str):
+        s = raw.strip()
+        if not s:
+            return None
+        try:
+            return float(s)
+        except ValueError:
+            return None
+    return None
+
+
+def _extract_progress_pair(lower_map: Mapping[str, Any]) -> tuple[float | None, float | None]:
+    cur_val: float | None = None
+    max_val: float | None = None
+    for k in _CUR_PROGRESS_KEYS:
+        if k in lower_map:
+            cur_val = _parse_optional_float(lower_map[k])
+            if cur_val is not None:
+                break
+    for k in _MAX_PROGRESS_KEYS:
+        if k in lower_map:
+            max_val = _parse_optional_float(lower_map[k])
+            if max_val is not None:
+                break
+    if max_val is not None and max_val <= 0:
+        max_val = None
+    if cur_val is not None and cur_val < 0:
+        cur_val = 0.0
+    if max_val is None:
+        return None, None
+    return (cur_val if cur_val is not None else 0.0), max_val
+
+
 def _eval_json_map(spec: FileWatchSpec, text: str) -> list[ImportedAchievement]:
     """Parse a generic JSON key->state mapping or list of achievement state objects."""
     try:
@@ -401,6 +458,8 @@ def _eval_json_map(spec: FileWatchSpec, text: str) -> list[ImportedAchievement]:
         unlocked_at: datetime | None = None
         grade: str | None = None
         is_hidden = False
+        prog_cur: float | None = None
+        prog_max: float | None = None
 
         if isinstance(val, Mapping):
             lower_map = {str(k).lower(): v for k, v in val.items()}
@@ -413,6 +472,7 @@ def _eval_json_map(spec: FileWatchSpec, text: str) -> list[ImportedAchievement]:
                     unlocked_at = _parse_flexible_timestamp(lower_map[tk])
                     if unlocked_at is not None:
                         break
+            prog_cur, prog_max = _extract_progress_pair(lower_map)
             raw_title = lower_map.get("title") or lower_map.get("display_name") or lower_map.get("displayname")
             if isinstance(raw_title, str) and raw_title.strip():
                 title = raw_title.strip()
@@ -423,6 +483,9 @@ def _eval_json_map(spec: FileWatchSpec, text: str) -> list[ImportedAchievement]:
             if isinstance(raw_grade, str) and raw_grade.strip().lower() in VALID_GRADES:
                 grade = raw_grade.strip().lower()
             is_hidden = _parse_bool_flag(lower_map.get("hidden") or lower_map.get("is_hidden"))
+        elif isinstance(val, (int, float)) and not isinstance(val, bool) and val > 1_000_000_000:
+            achieved = True
+            unlocked_at = _parse_flexible_timestamp(val)
         else:
             achieved = _parse_bool_flag(val)
 
@@ -437,6 +500,8 @@ def _eval_json_map(spec: FileWatchSpec, text: str) -> list[ImportedAchievement]:
                 platform="local",
                 grade=grade,
                 is_hidden=is_hidden,
+                progress_current=prog_cur,
+                progress_target=prog_max,
             )
         )
 
@@ -454,13 +519,18 @@ def _eval_json_map(spec: FileWatchSpec, text: str) -> list[ImportedAchievement]:
 
 
 def _eval_ini_map(spec: FileWatchSpec, text: str) -> list[ImportedAchievement]:
-    """Parse a generic INI file storing achievement unlock flags.
+    """Parse a generic INI file storing achievement unlock flags and optional progress counters.
 
-    Supports both per-achievement sections (``[ACH_KEY]`` with ``Achieved`` / ``Earned`` /
-    ``Unlocked`` / ``State``) and flat list sections (``[SteamAchievements]`` / ``[Achievements]``
-    with numeric entries like ``00000 = ACH_KEY``).
+    Supports:
+    - Per-achievement sections (``[ACH_KEY]`` with ``Achieved`` / ``Earned`` /
+      ``Unlocked`` / ``State`` and optional ``CurProgress`` / ``MaxProgress``).
+    - Flat list sections (``[SteamAchievements]`` / ``[Achievements]`` / ``[Unlocked]``)
+      with numeric list entries (``00000 = ACH_KEY``) OR key-value entries
+      (``ACH_KEY = 1``, ``ACH_KEY = true``, or ``ACH_KEY = <unix_timestamp>``).
     """
     parser = configparser.ConfigParser(interpolation=None)
+    # Preserve option name casing so flat `[Achievements]` keys like `DefeatBoss = 1` keep their exact case
+    parser.optionxform = lambda opt: opt  # type: ignore[method-assign]
     try:
         parser.read_string(text.lstrip("\ufeff"))
     except configparser.Error:
@@ -468,7 +538,8 @@ def _eval_ini_map(spec: FileWatchSpec, text: str) -> list[ImportedAchievement]:
     items: list[ImportedAchievement] = []
     seen_keys: set[str] = set()
     for section in parser.sections():
-        sec_map = {k.lower(): v for k, v in parser.items(section)}
+        raw_items = list(parser.items(section))
+        sec_map = {k.lower(): v for k, v in raw_items}
         earned_val = None
         for ek in _EARNED_KEYS:
             if ek in sec_map:
@@ -476,9 +547,13 @@ def _eval_ini_map(spec: FileWatchSpec, text: str) -> list[ImportedAchievement]:
                 break
         if earned_val is None:
             if section.strip().lower() in ("achievements", "steamachievements", "unlocked"):
-                for k, v in sec_map.items():
-                    if k.isdigit():
-                        ach_key = v.strip()
+                for raw_k, raw_v in raw_items:
+                    k_clean = raw_k.strip()
+                    v_clean = raw_v.strip()
+                    if not k_clean or k_clean.lower() == "count":
+                        continue
+                    if k_clean.isdigit():
+                        ach_key = v_clean
                         if ach_key and ach_key.casefold() not in seen_keys:
                             seen_keys.add(ach_key.casefold())
                             items.append(
@@ -492,6 +567,23 @@ def _eval_ini_map(spec: FileWatchSpec, text: str) -> list[ImportedAchievement]:
                                     platform="local",
                                 )
                             )
+                    else:
+                        # Flat `ACH_KEY = 1` / `ACH_KEY = true` / `ACH_KEY = <unix_ts>`
+                        ts = _parse_flexible_timestamp(v_clean) if (v_clean.isdigit() and int(v_clean) > 1_000_000_000) else None
+                        is_done = (ts is not None) or _parse_bool_flag(v_clean)
+                        if k_clean.casefold() not in seen_keys:
+                            seen_keys.add(k_clean.casefold())
+                            items.append(
+                                ImportedAchievement(
+                                    key=k_clean,
+                                    title=k_clean,
+                                    description=None,
+                                    achieved=is_done,
+                                    unlocked_at=ts if is_done else None,
+                                    payload={"watcher_id": spec.id, "format": "ini_map"},
+                                    platform="local",
+                                )
+                            )
             continue
         achieved = _parse_bool_flag(earned_val)
         unlocked_at: datetime | None = None
@@ -500,6 +592,7 @@ def _eval_ini_map(spec: FileWatchSpec, text: str) -> list[ImportedAchievement]:
                 unlocked_at = _parse_flexible_timestamp(sec_map[tk])
                 if unlocked_at is not None:
                     break
+        prog_cur, prog_max = _extract_progress_pair(sec_map)
         title = (sec_map.get("title") or sec_map.get("displayname") or section).strip() or section
         desc = (sec_map.get("description") or sec_map.get("desc") or "").strip() or None
         clean_sec = section.strip()
@@ -512,6 +605,50 @@ def _eval_ini_map(spec: FileWatchSpec, text: str) -> list[ImportedAchievement]:
                 achieved=achieved,
                 unlocked_at=unlocked_at if achieved else None,
                 payload={"watcher_id": spec.id, "format": "ini_map"},
+                platform="local",
+                progress_current=prog_cur,
+                progress_target=prog_max,
+            )
+        )
+    return items
+
+
+def _eval_txt_lines(spec: FileWatchSpec, text: str) -> list[ImportedAchievement]:
+    """Parse a simple one-key-per-line ``achievements.txt`` file.
+
+    Accepts bare keys (``ACH_ONE``), ``KEY=1`` / ``KEY=0``, or ``KEY=<unix_timestamp>``.
+    Blank lines and ``#`` / ``;`` comment lines are ignored.
+    """
+    items: list[ImportedAchievement] = []
+    seen: set[str] = set()
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or line.startswith(";"):
+            continue
+        unlocked_at: datetime | None = None
+        achieved = True
+        if "=" in line:
+            left, right = line.split("=", 1)
+            key = left.strip()
+            val = right.strip()
+            if val.isdigit() and int(val) > 1_000_000_000:
+                unlocked_at = _parse_flexible_timestamp(val)
+                achieved = True
+            else:
+                achieved = _parse_bool_flag(val)
+        else:
+            key = line
+        if not key or key.casefold() in seen:
+            continue
+        seen.add(key.casefold())
+        items.append(
+            ImportedAchievement(
+                key=key,
+                title=key,
+                description=None,
+                achieved=achieved,
+                unlocked_at=unlocked_at if achieved else None,
+                payload={"watcher_id": spec.id, "format": "txt_lines"},
                 platform="local",
             )
         )
@@ -558,6 +695,9 @@ def _enrich_from_existing_catalog(
                 icon_locked_url=item.icon_locked_url or ref["icon_locked_url"],
                 is_hidden=bool(item.is_hidden or ref["is_hidden"]),
                 rarity_percent=item.rarity_percent if item.rarity_percent is not None else ref["rarity_percent"],
+                progress_current=item.progress_current,
+                progress_target=item.progress_target,
+                progress_unit=item.progress_unit,
             )
         )
     return enriched
@@ -606,16 +746,52 @@ def _copy_cached_catalog_icons(conn: sqlite3.Connection, game_id: int) -> None:
             )
 
 
-_APPID_CANDIDATE_FILES: tuple[tuple[str, str], ...] = (
-    ("achievements.json", "json_map"),
-    ("achievements.ini", "ini_map"),
-    ("stats/achievements.json", "json_map"),
-    ("stats/achievements.ini", "ini_map"),
-)
+_ACHIEVEMENT_FILENAMES: dict[str, str] = {
+    "achievements.json": "json_map",
+    "achievements.ini": "ini_map",
+    "achievements.txt": "txt_lines",
+}
+_INSTALL_SUBDIR_HINTS: tuple[str, ...] = ("", "stats", "settings", "saves", "save", "local", "remote", "steam_settings")
+
+
+def _find_achievement_file_in_dir(base_dir: Path, *, max_depth: int = 2) -> tuple[Path, str] | None:
+    """Locate an ``achievements.(json|ini|txt)`` file inside ``base_dir`` up to ``max_depth``."""
+    # Check prioritized generic subfolders first (fast O(1) stat calls)
+    for sub in _INSTALL_SUBDIR_HINTS:
+        target_dir = base_dir / sub if sub else base_dir
+        try:
+            if not target_dir.is_dir():
+                continue
+            entries = sorted(target_dir.iterdir(), key=lambda p: p.name.lower())
+        except OSError:
+            continue
+        for ent in entries:
+            fmt = _ACHIEVEMENT_FILENAMES.get(ent.name.lower())
+            if fmt and ent.is_file():
+                return ent, fmt
+    if max_depth <= 1:
+        return None
+    # Check any remaining immediate subdirectories (depth 1 -> file at depth 2)
+    try:
+        subdirs = sorted(
+            (p for p in base_dir.iterdir() if p.is_dir() and p.name.lower() not in _INSTALL_SUBDIR_HINTS),
+            key=lambda p: p.name.lower(),
+        )
+    except OSError:
+        return None
+    for sd in subdirs[:32]:
+        try:
+            for ent in sorted(sd.iterdir(), key=lambda p: p.name.lower()):
+                fmt = _ACHIEVEMENT_FILENAMES.get(ent.name.lower())
+                if fmt and ent.is_file():
+                    return ent, fmt
+        except OSError:
+            continue
+    return None
 
 
 def discover_appid_achievement_files(roots: Sequence[Path]) -> list[tuple[str, Path, str]]:
-    """Find ``<root>/<numeric_appid>/achievements.(json|ini)`` files inside user-selected folders."""
+    """Find ``<root>/<numeric_appid>/.../achievements.(json|ini|txt)`` files inside user-selected folders."""
     found: list[tuple[str, Path, str]] = []
     seen: set[str] = set()
     for root in roots:
@@ -634,19 +810,80 @@ def discover_appid_achievement_files(roots: Sequence[Path]) -> list[tuple[str, P
             except OSError:
                 continue
             appid = child.name
-            for rel, fmt in _APPID_CANDIDATE_FILES:
-                cand = child / rel
-                try:
-                    if not cand.is_file():
-                        continue
-                    key = str(cand.resolve()).casefold()
-                except OSError:
-                    continue
-                if key not in seen:
-                    seen.add(key)
-                    found.append((appid, cand, fmt))
-                break
+            hit = _find_achievement_file_in_dir(child, max_depth=2)
+            if hit is None:
+                continue
+            cand, fmt = hit
+            try:
+                key = str(cand.resolve()).casefold()
+            except OSError:
+                continue
+            if key not in seen:
+                seen.add(key)
+                found.append((appid, cand, fmt))
     return found
+
+
+def discover_install_dir_achievement_files(
+    conn: sqlite3.Connection,
+    *,
+    game_ids: Sequence[int] | None = None,
+) -> list[tuple[int, str, Path, str]]:
+    """Find local ``achievements.(json|ini|txt)`` files inside registered games' own install directories."""
+    sql = """
+        SELECT DISTINCT g.id, g.name, ge.install_dir
+        FROM games g
+        JOIN game_executables ge ON ge.game_id = g.id
+        WHERE g.category = 'game'
+          AND ge.excluded = 0
+          AND ge.install_dir IS NOT NULL
+          AND trim(ge.install_dir) != ''
+    """
+    params: list[Any] = []
+    if game_ids is not None:
+        ids = [int(x) for x in dict.fromkeys(game_ids)]
+        if not ids:
+            return []
+        placeholders = ",".join("?" for _ in ids)
+        sql += f" AND g.id IN ({placeholders})"
+        params.extend(ids)
+    sql += " ORDER BY g.id"
+
+    found: list[tuple[int, str, Path, str]] = []
+    seen: set[str] = set()
+    for row in conn.execute(sql, params).fetchall():
+        raw_dir = str(row["install_dir"] or "").strip()
+        if not raw_dir or raw_dir.startswith("{DRIVE}:"):
+            continue
+        base = Path(raw_dir)
+        hit = _find_achievement_file_in_dir(base, max_depth=2)
+        if hit is None:
+            continue
+        cand, fmt = hit
+        try:
+            key = str(cand.resolve()).casefold()
+        except OSError:
+            continue
+        if key not in seen:
+            seen.add(key)
+            found.append((int(row["id"]), str(row["name"]), cand, fmt))
+    return found
+
+
+def sync_install_dir_achievements(
+    conn: sqlite3.Connection,
+    *,
+    game_ids: Sequence[int] | None = None,
+    clock: Clock = utc_now,
+) -> list[tuple[int, str, ImportRecordSummary]]:
+    """Scan registered games' own install folders for local achievement files and sync them."""
+    results: list[tuple[int, str, ImportRecordSummary]] = []
+    for gid, gname, fpath, fmt in discover_install_dir_achievement_files(conn, game_ids=game_ids):
+        spec = FileWatchSpec(id=f"install_{gid}", game=gname, file_path=fpath, format=fmt)
+        synced = sync_file_watch_spec(conn, spec, clock=clock)
+        if synced is not None:
+            results.append(synced)
+    return results
 
 
 def sync_appid_directory(
@@ -726,6 +963,8 @@ def evaluate_file_watch_spec(spec: FileWatchSpec, content: bytes) -> list[Import
         return _eval_json_map(spec, text)
     if spec.format == "ini_map":
         return _eval_ini_map(spec, text)
+    if spec.format == "txt_lines":
+        return _eval_txt_lines(spec, text)
     items: list[ImportedAchievement] = []
 
     if spec.format == "json":
@@ -885,11 +1124,11 @@ class LiveWatcherManager:
             self._steam_stats_resolved = True
         return self._stats_dir, self._steam_acct_cache
 
-    def _has_changed(self, key: str, path: Path) -> bool:
+    def _has_changed(self, key: str, path: Path, *, force: bool = False) -> bool:
         fp = _file_fingerprint(path)
         if fp is None:
             return False
-        if self._fingerprints.get(key) == fp:
+        if not force and self._fingerprints.get(key) == fp:
             return False
         self._fingerprints[key] = fp
         return True
@@ -899,16 +1138,20 @@ class LiveWatcherManager:
         conn: sqlite3.Connection,
         *,
         active_game_ids: Sequence[int] = (),
+        force_game_ids: Sequence[int] = (),
         clock: Clock = utc_now,
     ) -> list[LiveWatchHit]:
         """Check all configured live watchers and record any newly observed unlocks."""
         self._reload_config_if_changed()
+        forced = set(int(x) for x in force_game_ids)
+        combined_steam = list(dict.fromkeys([*active_game_ids, *force_game_ids]))
         hits: list[LiveWatchHit] = []
-        hits.extend(self._poll_active_steam(conn, active_game_ids, clock=clock))
+        hits.extend(self._poll_active_steam(conn, combined_steam, forced_game_ids=forced, clock=clock))
         hits.extend(self._poll_shadps4(conn, clock=clock))
         hits.extend(self._poll_rpcs3(conn, clock=clock))
-        hits.extend(self._poll_appid_dirs(conn, clock=clock))
-        hits.extend(self._poll_file_watchers(conn, clock=clock))
+        hits.extend(self._poll_appid_dirs(conn, forced_game_ids=forced, clock=clock))
+        hits.extend(self._poll_install_dirs(conn, forced_game_ids=forced, clock=clock))
+        hits.extend(self._poll_file_watchers(conn, forced_game_ids=forced, clock=clock))
         return hits
 
     def _poll_active_steam(
@@ -916,6 +1159,7 @@ class LiveWatcherManager:
         conn: sqlite3.Connection,
         active_game_ids: Sequence[int],
         *,
+        forced_game_ids: set[int] | None = None,
         clock: Clock,
     ) -> list[LiveWatchHit]:
         if not active_game_ids:
@@ -924,6 +1168,7 @@ class LiveWatcherManager:
         if sdir is None or not acct:
             return []
         names = {g.id: g.name for g in list_games(conn)}
+        forced = forced_game_ids or set()
         hits: list[LiveWatchHit] = []
         for gid in dict.fromkeys(active_game_ids):
             links = [e for e in list_external_ids(conn, game_id=gid) if e.platform == "steam"]
@@ -931,7 +1176,7 @@ class LiveWatcherManager:
                 continue
             appid = links[0].external_id
             user_bin = sdir / f"UserGameStats_{acct}_{appid}.bin"
-            if not self._has_changed(f"steam:{gid}:{appid}", user_bin):
+            if not self._has_changed(f"steam:{gid}:{appid}", user_bin, force=(gid in forced)):
                 continue
             try:
                 items = self._steam_reader(
@@ -1041,31 +1286,64 @@ class LiveWatcherManager:
         self,
         conn: sqlite3.Connection,
         *,
+        forced_game_ids: set[int] | None = None,
         clock: Clock,
     ) -> list[LiveWatchHit]:
         if not self._config.appid_dirs:
             return []
-        appid_to_game: dict[str, str] = {}
+        appid_to_game: dict[str, tuple[int, str]] = {}
         for row in conn.execute(
             """
-            SELECT e.external_id, g.name
+            SELECT e.external_id, g.id, g.name
             FROM game_external_ids e
             JOIN games g ON g.id = e.game_id
             WHERE lower(e.platform) = 'steam'
             """
         ):
-            appid_to_game[str(row["external_id"]).strip()] = str(row["name"])
+            appid_to_game[str(row["external_id"]).strip()] = (int(row["id"]), str(row["name"]))
         if not appid_to_game:
             return []
+        forced = forced_game_ids or set()
         hits: list[LiveWatchHit] = []
         for appid, fpath, fmt in discover_appid_achievement_files(self._config.appid_dirs):
-            gname = appid_to_game.get(appid)
-            if not gname:
+            match = appid_to_game.get(appid)
+            if not match:
                 continue
+            target_gid, gname = match
             key = f"appid:{appid}:{str(fpath.resolve()).casefold()}"
-            if not self._has_changed(key, fpath):
+            if not self._has_changed(key, fpath, force=(target_gid in forced)):
                 continue
             spec = FileWatchSpec(id=f"appid_{appid}", game=gname, file_path=fpath, format=fmt)
+            synced = sync_file_watch_spec(conn, spec, clock=clock)
+            if synced is not None:
+                gid, name, summary = synced
+                if summary.newly_unlocked > 0:
+                    hits.append(
+                        LiveWatchHit(
+                            source="file_watcher",
+                            game_id=gid,
+                            game_name=name,
+                            newly_unlocked=summary.newly_unlocked,
+                        )
+                    )
+        return hits
+
+    def _poll_install_dirs(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        forced_game_ids: set[int] | None = None,
+        clock: Clock,
+    ) -> list[LiveWatchHit]:
+        if not self._config.scan_install_dirs:
+            return []
+        forced = forced_game_ids or set()
+        hits: list[LiveWatchHit] = []
+        for target_gid, gname, fpath, fmt in discover_install_dir_achievement_files(conn):
+            key = f"install:{target_gid}:{str(fpath.resolve()).casefold()}"
+            if not self._has_changed(key, fpath, force=(target_gid in forced)):
+                continue
+            spec = FileWatchSpec(id=f"install_{target_gid}", game=gname, file_path=fpath, format=fmt)
             synced = sync_file_watch_spec(conn, spec, clock=clock)
             if synced is not None:
                 gid, name, summary = synced
@@ -1084,14 +1362,22 @@ class LiveWatcherManager:
         self,
         conn: sqlite3.Connection,
         *,
+        forced_game_ids: set[int] | None = None,
         clock: Clock,
     ) -> list[LiveWatchHit]:
         if not self._config.file_watchers:
             return []
+        forced = forced_game_ids or set()
+        forced_names: set[str] = set()
+        if forced:
+            for g in list_games(conn):
+                if g.id in forced:
+                    forced_names.add(g.name.casefold())
         hits: list[LiveWatchHit] = []
         for spec in self._config.file_watchers:
             key = f"fw:{spec.id}:{str(spec.file_path).casefold()}"
-            if not self._has_changed(key, spec.file_path):
+            force_this = bool(forced_names and spec.game.strip().casefold() in forced_names)
+            if not self._has_changed(key, spec.file_path, force=force_this):
                 continue
             synced = sync_file_watch_spec(conn, spec, clock=clock)
             if synced is None:

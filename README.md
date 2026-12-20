@@ -2,7 +2,7 @@
 
 A launcher-independent, local-first PC & cross-platform game session and achievement hub that works for **any** game — Steam, PlayStation, Xbox / Game Pass, Epic Games, GOG Galaxy, emulators (`shadPS4`, `RPCS3`, RetroAchievements), standalone/offline installs, and delisted titles. Stores everything in a local SQLite database and runs either installed or straight from a USB drive (portable mode) with **zero third-party Python dependencies** on 64-bit Windows.
 
-> See [docs/STATUS.md](docs/STATUS.md) for verified test results (`290` automated tests), live Windows verification notes, and known limitations.
+> See [docs/STATUS.md](docs/STATUS.md) for verified test results (`292` automated tests), live Windows verification notes, and known limitations.
 
 ## Highlights
 
@@ -22,7 +22,7 @@ A launcher-independent, local-first PC & cross-platform game session and achieve
 - **Layer 1 — Zero-Handle Session Tracking (100% Offline):** Automatic zero-handle Windows process/session tracking (`NtQuerySystemInformation`, zero `OpenProcess` calls across the OS) plus optional custom JSON rule sets (`--rules`). Works for every PC game with no account, internet, or API key.
 - **Layer 2 — Connectors & Local File Watchers:**
   - Loopback-only TCP NDJSON connector protocol (`127.0.0.1`, per-session 256-bit token, automatic `<data_dir>/runtime-connector.json` discovery) with a zero-dependency Python SDK (`sdk/python_connector_client.py`) and runnable fake test game (`fixtures/test_game.py`).
-  - General-purpose declarative local file & AppID-folder watchers (`watchers.json`, hot-reloaded live from the *Manage & Sync* tab) supporting `.json` and `.ini` state files with automatic catalog icon & rarity enrichment.
+  - General-purpose declarative local file & AppID-folder watchers (`watchers.json`, hot-reloaded live from *Manage & Sync* or any Game Page's **Link Achievement File** button) supporting `.json`, `.ini` (both per-section & flat `KEY=1`/timestamp), and `.txt` state files with live progress counter extraction (`CurProgress`/`MaxProgress`), optional install-folder scanning, automatic game-exit catch-up sync, and native Windows tiered trophy chimes even when the browser tab is closed.
 - **Layer 3 — Read-Only Platform & Emulator Importers + Offline Icon Cache:**
   - **Keyless offline readers (no API key, no internet):** Local Steam `appcache/stats/*.bin` reader (`import-steam-local`, auto-syncs on Steam game exit and works on Private profiles), local **GOG Galaxy** SQLite reader (`import-gog-local`), **shadPS4** PS4 `TROP.XML` + icon importer/watcher (`import-shadps4`), and **RPCS3** PS3 `TROPCONF.SFM` / `TROPUSR.DAT` importer/watcher (`import-rpcs3`).
   - **Optional online adapters (strictly read-only, disabled by default; secrets stored only in Windows Credential Manager or env vars):** Steam Web API + full-library catalog matching + hidden-description & global rarity backfill, PlayStation Network (Trophy v1 OAuth, offline `--from-json`, 1-click PlayStation Store + friends/handle auto-resolution, and bulk **Auto-Match PSN Trophies**), and RetroAchievements.
@@ -115,7 +115,7 @@ achievement-tracker build-portable dist\AchievementTracker-Portable --include-da
 | Path | Purpose |
 |---|---|
 | `src/achievement_tracker/` | Core package (pure Python stdlib runtime on 64-bit Windows, SQLite schema v16) |
-| `tests/` | Automated test suite (`290` tests via `pytest`) |
+| `tests/` | Automated test suite (`292` tests via `pytest`) |
 | `integrations/` | Playnite bridge & Heroic/custom launcher hooks |
 | `sdk/` | Layer 2 connector client SDK & external plugin example |
 | `fixtures/` | Runnable fake test game for Layer 2 connector protocol |

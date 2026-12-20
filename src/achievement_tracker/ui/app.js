@@ -2369,6 +2369,10 @@ function exportTrophyCardPng() {
 async function loadWatchers() {
   const wrap = document.getElementById("watcher-list");
   const emuWrap = document.getElementById("emu-watch-dirs");
+  const scanInstChk = document.getElementById("chk-scan-install-dirs");
+  if (scanInstChk) {
+    scanInstChk.checked = Boolean(data.scan_install_dirs);
+  }
   const appidWrap = document.getElementById("appid-dir-list");
   const data = await getJson("/api/watchers");
   if (appidWrap) {
@@ -2785,6 +2789,38 @@ function wireEvents() {
       btn.textContent = "Fetch Unlock Guide";
     }
   });
+  document.getElementById("btn-hero-link-file").addEventListener("click", async (e) => {
+    if (!/^\d+$/.test(state.achGameFilter)) return;
+    const gid = Number(state.achGameFilter);
+    const game = state.summary && state.summary.games.find((g) => g.id === gid);
+    const label = game ? game.name : `Game #${gid}`;
+    const rawPath = window.prompt(
+      `Paste the full path to ${label}'s local achievement file (achievements.json, achievements.ini, or achievements.txt):`
+    );
+    if (!rawPath || !rawPath.trim()) return;
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    btn.textContent = "Linking...";
+    try {
+      const res = await postAction("/api/actions/add-watch-file", {
+        game_id: gid,
+        file_path: rawPath.trim(),
+        format: "auto",
+        sync: true,
+      });
+      const msg = res.exists
+        ? `Linked & synced ${res.game} (${res.format}): ${res.newly_unlocked} newly unlocked, ${res.already_unlocked} already unlocked.`
+        : `Linked ${res.game} (${res.format}) — waiting for file to appear.`;
+      showToast(msg, true);
+      await loadWatchers();
+      await refresh({ forceAchievements: true });
+    } catch (err) {
+      showToast(err.message, false);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "Link Achievement File";
+    }
+  });
   document.getElementById("btn-hero-set-icon").addEventListener("click", () => {
     if (!/^\d+$/.test(state.achGameFilter)) return;
     const inp = document.getElementById("hero-icon-file");
@@ -2890,6 +2926,34 @@ function wireEvents() {
       showToast(err.message, false);
     }
   });
+  const chkScanInstall = document.getElementById("chk-scan-install-dirs");
+  if (chkScanInstall) {
+    chkScanInstall.addEventListener("change", async () => {
+      const enabled = Boolean(chkScanInstall.checked);
+      const info = document.getElementById("appid-dir-info");
+      chkScanInstall.disabled = true;
+      try {
+        const res = await postAction("/api/actions/set-watcher-options", {
+          scan_install_dirs: enabled,
+          sync: enabled,
+        });
+        const msg = enabled
+          ? `Install-folder scanning enabled (${res.games_synced} game(s) synced, ${res.total_newly_unlocked} newly unlocked).`
+          : "Disabled automatic install-folder achievement scanning.";
+        if (info) info.textContent = msg;
+        showToast(msg, true);
+        if (enabled && res.total_newly_unlocked > 0) {
+          await refresh({ forceAchievements: true });
+        }
+      } catch (err) {
+        chkScanInstall.checked = !enabled;
+        if (info) info.textContent = err.message;
+        showToast(err.message, false);
+      } finally {
+        chkScanInstall.disabled = false;
+      }
+    });
+  }
   document.getElementById("form-appid-dir").addEventListener("submit", async (e) => {
     e.preventDefault();
     const info = document.getElementById("appid-dir-info");

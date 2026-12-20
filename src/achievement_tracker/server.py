@@ -149,6 +149,7 @@ from .watchers import (
     save_watcher_config,
     sync_appid_directory,
     sync_file_watch_spec,
+    sync_install_dir_achievements,
 )
 
 UI_DIR = Path(__file__).parent / "ui"
@@ -214,6 +215,7 @@ ACTION_ROUTES = frozenset(
         "/api/actions/toggle-pin",
         "/api/actions/add-appid-dir",
         "/api/actions/remove-appid-dir",
+        "/api/actions/set-watcher-options",
         "/api/actions/set-game-category",
         "/api/actions/classify-apps",
         "/api/actions/set-game-devices",
@@ -1660,6 +1662,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     "shadps4_dirs": [str(p) for p in cfg.shadps4_dirs],
                     "rpcs3_dirs": [str(p) for p in cfg.rpcs3_dirs],
                     "appid_dirs": [str(p) for p in cfg.appid_dirs],
+                    "scan_install_dirs": bool(cfg.scan_install_dirs),
                 },
             )
             return
@@ -2464,6 +2467,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                                     rpcs3_dirs=cfg.rpcs3_dirs,
                                     appid_dirs=cfg.appid_dirs,
                                     file_watchers=cfg.file_watchers,
+                                    scan_install_dirs=cfg.scan_install_dirs,
                                 ),
                             )
                         saved_watch = True
@@ -2516,6 +2520,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                                     rpcs3_dirs=tuple(existing_dirs),
                                     appid_dirs=cfg.appid_dirs,
                                     file_watchers=cfg.file_watchers,
+                                    scan_install_dirs=cfg.scan_install_dirs,
                                 ),
                             )
                         saved_watch = True
@@ -2699,11 +2704,16 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     raw_fmt = (_body_opt_str(body, "format") or "auto").lower()
                     if raw_fmt == "auto":
                         ext = fpath.suffix.lower()
-                        fmt = "ini_map" if ext in (".ini", ".cfg", ".conf", ".txt") else "json_map"
+                        if ext in (".ini", ".cfg", ".conf"):
+                            fmt = "ini_map"
+                        elif ext == ".txt":
+                            fmt = "txt_lines"
+                        else:
+                            fmt = "json_map"
                     elif raw_fmt in BULK_MAP_FORMATS:
                         fmt = raw_fmt
                     else:
-                        raise ValueError("format must be auto, json_map, or ini_map")
+                        raise ValueError("format must be auto, json_map, ini_map, or txt_lines")
                     custom_id = _body_opt_str(body, "id")
                     if custom_id:
                         wid = custom_id
@@ -2724,6 +2734,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                             rpcs3_dirs=cfg.rpcs3_dirs,
                             appid_dirs=cfg.appid_dirs,
                             file_watchers=updated,
+                            scan_install_dirs=cfg.scan_install_dirs,
                         ),
                     )
                     try:
@@ -2769,6 +2780,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                             rpcs3_dirs=cfg.rpcs3_dirs,
                             appid_dirs=cfg.appid_dirs,
                             file_watchers=remaining,
+                            scan_install_dirs=cfg.scan_install_dirs,
                         ),
                     )
                     self._send_json(HTTPStatus.OK, {"ok": True, "removed": wid})
@@ -2876,6 +2888,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                                 rpcs3_dirs=cfg.rpcs3_dirs,
                                 appid_dirs=tuple(existing),
                                 file_watchers=cfg.file_watchers,
+                                scan_install_dirs=cfg.scan_install_dirs,
                             ),
                         )
                     synced_games = []
@@ -2925,9 +2938,45 @@ class DashboardHandler(BaseHTTPRequestHandler):
                             rpcs3_dirs=cfg.rpcs3_dirs,
                             appid_dirs=remaining,
                             file_watchers=cfg.file_watchers,
+                            scan_install_dirs=cfg.scan_install_dirs,
                         ),
                     )
                     self._send_json(HTTPStatus.OK, {"ok": True, "removed": raw_dir})
+                    return
+                if route == "/api/actions/set-watcher-options":
+                    if not isinstance(body.get("scan_install_dirs"), bool):
+                        raise ValueError("scan_install_dirs must be a boolean")
+                    scan_flag = bool(body["scan_install_dirs"])
+                    do_sync = bool(body.get("sync", False))
+                    data_dir = self.server.db_path.parent
+                    cfg = load_watcher_config(data_dir)
+                    save_watcher_config(
+                        data_dir,
+                        WatcherConfig(
+                            shadps4_dirs=cfg.shadps4_dirs,
+                            rpcs3_dirs=cfg.rpcs3_dirs,
+                            appid_dirs=cfg.appid_dirs,
+                            file_watchers=cfg.file_watchers,
+                            scan_install_dirs=scan_flag,
+                        ),
+                    )
+                    synced_games = 0
+                    total_new = 0
+                    if scan_flag and do_sync:
+                        for _gid, _gname, ssum in sync_install_dir_achievements(
+                            conn, clock=self.server.clock
+                        ):
+                            synced_games += 1
+                            total_new += ssum.newly_unlocked
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "scan_install_dirs": scan_flag,
+                            "games_synced": synced_games,
+                            "total_newly_unlocked": total_new,
+                        },
+                    )
                     return
                 if route == "/api/actions/set-game-category":
                     gid = _body_int(body, "game_id")

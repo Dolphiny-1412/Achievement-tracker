@@ -1056,3 +1056,154 @@ def test_showcase_status_mastery_appid_dir_and_hint_export(tmp_path: Path) -> No
         srv.server_close()
         t.join(timeout=3)
 
+
+def test_extended_watcher_formats_progress_install_dirs_and_force_exit_sync(tmp_path: Path) -> None:
+    """Verify flat INI key=1/ts, CurProgress/MaxProgress, txt_lines, nested AppID dirs, install-dir scan, and forced exit sync."""
+    from achievement_tracker.watchers import (
+        FileWatchSpec,
+        WatcherConfig,
+        discover_appid_achievement_files,
+        evaluate_file_watch_spec,
+        sync_install_dir_achievements,
+    )
+
+    # 1. Flat [Achievements] INI with KEY = 1, KEY = unix_ts, and per-section CurProgress / MaxProgress
+    ini_text = (
+        "[Achievements]\n"
+        "Count=2\n"
+        "DefeatBoss = 1\n"
+        "BeatWorld1 = 1734300000\n"
+        "LockedOne = 0\n"
+        "[ParryMaster]\n"
+        "Achieved = 0\n"
+        "CurProgress = 15\n"
+        "MaxProgress = 20\n"
+    )
+    ini_items = {
+        it.key: it
+        for it in evaluate_file_watch_spec(
+            FileWatchSpec("t_ini", "Demo", tmp_path / "achievements.ini", "ini_map"),
+            ini_text.encode("utf-8"),
+        )
+    }
+    assert ini_items["DefeatBoss"].achieved is True
+    assert ini_items["BeatWorld1"].achieved is True and ini_items["BeatWorld1"].unlocked_at is not None
+    assert ini_items["LockedOne"].achieved is False
+    assert ini_items["ParryMaster"].achieved is False
+    assert ini_items["ParryMaster"].progress_current == 15.0
+    assert ini_items["ParryMaster"].progress_target == 20.0
+
+    # 2. JSON map with progress/max_progress and unix timestamp shorthand
+    json_text = json.dumps(
+        {
+            "ACH_COUNT": {"earned": False, "progress": 7, "max_progress": 10},
+            "ACH_TS": 1734300500,
+        }
+    )
+    json_items = {
+        it.key: it
+        for it in evaluate_file_watch_spec(
+            FileWatchSpec("t_json", "Demo", tmp_path / "achievements.json", "json_map"),
+            json_text.encode("utf-8"),
+        )
+    }
+    assert json_items["ACH_COUNT"].progress_current == 7.0
+    assert json_items["ACH_COUNT"].progress_target == 10.0
+    assert json_items["ACH_TS"].achieved is True and json_items["ACH_TS"].unlocked_at is not None
+
+    # 3. txt_lines format (bare keys, KEY=1, KEY=0, KEY=<unix_ts>, comments)
+    txt_text = "# comment\nACH_A\nACH_B=1\nACH_C=0\nACH_D=1734300900\n"
+    txt_items = {
+        it.key: it
+        for it in evaluate_file_watch_spec(
+            FileWatchSpec("t_txt", "Demo", tmp_path / "achievements.txt", "txt_lines"),
+            txt_text.encode("utf-8"),
+        )
+    }
+    assert txt_items["ACH_A"].achieved is True
+    assert txt_items["ACH_B"].achieved is True
+    assert txt_items["ACH_C"].achieved is False
+    assert txt_items["ACH_D"].achieved is True and txt_items["ACH_D"].unlocked_at is not None
+
+    # 4. Depth-2 subfolder inside AppID directory (e.g. <root>/268910/remote/achievements.txt)
+    appid_root = tmp_path / "appids"
+    nested = appid_root / "268910" / "remote"
+    nested.mkdir(parents=True)
+    (nested / "achievements.txt").write_text("DefeatBoss\n", encoding="utf-8")
+    discovered = discover_appid_achievement_files([appid_root])
+    assert len(discovered) == 1
+    assert discovered[0][0] == "268910" and discovered[0][2] == "txt_lines"
+
+    # 5. Opt-in install_dir scanning + server /api/actions/set-watcher-options + forced exit re-poll
+    db_path = tmp_path / "tracker.db"
+    game_dir = tmp_path / "MyStandaloneGame"
+    (game_dir / "stats").mkdir(parents=True)
+    ach_file = game_dir / "stats" / "achievements.json"
+    ach_file.write_text(json.dumps({"FIRST_WIN": {"earned": True, "earned_time": 1734301000}}), encoding="utf-8")
+
+    conn = open_database(db_path)
+    try:
+        gid = add_game(conn, "Standalone Quest")
+        add_executable(conn, gid, install_dir=str(game_dir))
+        res = sync_install_dir_achievements(conn)
+        assert len(res) == 1 and res[0][2].newly_unlocked == 1
+
+        # Verify force_game_ids forces re-read even if fingerprint was already cached
+        mgr = LiveWatcherManager(
+            config=WatcherConfig(scan_install_dirs=True),
+            include_default_shadps4=False,
+        )
+        assert mgr.poll(conn) == []  # caches current fingerprint
+        # Rewrite same size + manually verify force_game_ids re-reads
+        ach_file.write_text(
+            json.dumps(
+                {
+                    "FIRST_WIN": {"earned": True, "earned_time": 1734301000},
+                    "SECOND_WIN": {"earned": True, "earned_time": 1734302000},
+                }
+            ),
+            encoding="utf-8",
+        )
+        hits = mgr.poll(conn, force_game_ids=[gid])
+        assert len(hits) == 1 and hits[0].newly_unlocked == 1
+    finally:
+        conn.close()
+
+    # 6. /api/actions/set-watcher-options persists scan_install_dirs cleanly
+    import http.client
+
+    srv = make_server(db_path, port=0)
+    t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    t.start()
+    try:
+        port = srv.server_address[1]
+        host = f"127.0.0.1:{port}"
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        c.request("GET", "/api/csrf", headers={"Host": host})
+        csrf = json.loads(c.getresponse().read())["csrf_token"]
+        body = json.dumps({"scan_install_dirs": True, "sync": True}).encode("utf-8")
+        c.request(
+            "POST",
+            "/api/actions/set-watcher-options",
+            body=body,
+            headers={
+                "Host": host,
+                "Origin": f"http://{host}",
+                "Content-Type": "application/json",
+                "X-CSRF-Token": csrf,
+                "Content-Length": str(len(body)),
+            },
+        )
+        r = c.getresponse()
+        assert r.status == 200
+        doc = json.loads(r.read())
+        assert doc["scan_install_dirs"] is True and doc["games_synced"] == 1
+
+        c.request("GET", "/api/watchers", headers={"Host": host})
+        wdoc = json.loads(c.getresponse().read())
+        assert wdoc["scan_install_dirs"] is True
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        t.join(timeout=3)
+
