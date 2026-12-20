@@ -69,6 +69,7 @@ from .icons import cache_icons_for_database
 from .notifications import (
     Notifier,
     UnlockNotification,
+    WindowsOverlayNotifier,
     WindowsToastNotifier,
     default_notifier,
     dispatch_unlock_notifications,
@@ -876,8 +877,8 @@ def _cmd_monitor(args, db_path: Path, factory: ProviderFactory) -> int:
     return 0
 
 
-def _cmd_test_notify(args, _db_path: Path, _factory) -> int:
-    notifier = WindowsToastNotifier(async_dispatch=False, timeout=8.0)
+def _cmd_test_notify(args, db_path: Path, _factory) -> int:
+    notifier = WindowsOverlayNotifier(async_dispatch=False, data_dir=db_path.parent)
     ok = notifier.notify(
         UnlockNotification(
             title=args.title,
@@ -888,9 +889,9 @@ def _cmd_test_notify(args, _db_path: Path, _factory) -> int:
         )
     )
     if ok:
-        print(f"sent desktop toast notification: [{args.game}] {args.title}")
+        print(f"showed desktop overlay notification: [{args.game}] {args.title} ({args.grade})")
         return 0
-    print("desktop toast notification unavailable on this platform or session", file=sys.stderr)
+    print("desktop overlay notification unavailable on this platform or session", file=sys.stderr)
     return 1
 
 

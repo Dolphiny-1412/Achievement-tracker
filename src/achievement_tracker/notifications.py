@@ -14,9 +14,12 @@ Design & security:
 from __future__ import annotations
 
 import base64
+import ctypes
+from ctypes import wintypes
 import io
 import math
 import os
+import queue
 import re
 import sqlite3
 import struct
@@ -249,7 +252,7 @@ class WindowsToastNotifier:
         if self._data_dir is None:
             return True
         try:
-            return bool(load_user_settings(self._data_dir).get("sound_enabled", True))
+            return bool(load_user_settings(self._data_dir).sound_enabled)
         except OSError:
             return True
 
@@ -285,9 +288,386 @@ class WindowsToastNotifier:
         return True
 
 
+def _rgb(r: int, g: int, b: int) -> int:
+    """Pack RGB into a Win32 COLORREF (0x00BBGGRR)."""
+    return (r & 0xFF) | ((g & 0xFF) << 8) | ((b & 0xFF) << 16)
+
+
+_TIER_STYLE: dict[str, tuple[int, int, int, str, str]] = {
+    # grade -> (bg_colorref, accent_colorref, inner_accent, crest_glyph, header_text)
+    "platinum": (_rgb(12, 20, 44), _rgb(56, 189, 248), _rgb(167, 139, 250), "★", "★ PLATINUM TROPHY UNLOCKED ★"),
+    "gold": (_rgb(22, 20, 14), _rgb(251, 191, 36), _rgb(245, 158, 11), "G", "GOLD TROPHY UNLOCKED"),
+    "silver": (_rgb(18, 23, 34), _rgb(203, 213, 225), _rgb(148, 163, 184), "S", "SILVER TROPHY UNLOCKED"),
+    "bronze": (_rgb(24, 18, 14), _rgb(217, 119, 6), _rgb(180, 83, 9), "B", "BRONZE TROPHY UNLOCKED"),
+    "standard": (_rgb(15, 23, 42), _rgb(79, 163, 255), _rgb(59, 130, 246), "✓", "ACHIEVEMENT UNLOCKED"),
+}
+
+
+def _show_win32_overlay_popup(
+    item: UnlockNotification,
+    *,
+    play_chime: bool = True,
+    hold_ms: int | None = None,
+) -> bool:
+    """Render a borderless, always-on-top, non-focus-stealing Win32 achievement banner."""
+    if sys.platform != "win32":
+        return False
+
+    grade = (item.grade or "").strip().lower()
+    if grade not in _TIER_STYLE:
+        grade = "standard"
+    bg_col, accent_col, inner_col, glyph, header_text = _TIER_STYLE[grade]
+    is_plat = grade == "platinum"
+    width = 432 if is_plat else 392
+    height = 108 if is_plat else 96
+    display_hold_ms = hold_ms if hold_ms is not None else (5600 if is_plat else 4200)
+
+    title_text = _clean_text(item.title, limit=80) or "Achievement Unlocked"
+    game_text = _clean_text(item.game_name or "Global", limit=60)
+    src_label = _SOURCE_LABELS.get(item.source, item.source or "Tracker")
+    subtitle_text = f"{game_text} · {src_label}"
+    desc_text = _clean_text(item.description, limit=90) if is_plat and item.description else ""
+
+    user32 = ctypes.windll.user32
+    gdi32 = ctypes.windll.gdi32
+    kernel32 = ctypes.windll.kernel32
+
+    LRESULT = ctypes.c_ssize_t
+    WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+
+    class WNDCLASSEXW(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wintypes.UINT),
+            ("style", wintypes.UINT),
+            ("lpfnWndProc", WNDPROC),
+            ("cbClsExtra", ctypes.c_int),
+            ("cbWndExtra", ctypes.c_int),
+            ("hInstance", wintypes.HINSTANCE),
+            ("hIcon", wintypes.HICON),
+            ("hCursor", wintypes.HICON),
+            ("hbrBackground", wintypes.HBRUSH),
+            ("lpszMenuName", wintypes.LPCWSTR),
+            ("lpszClassName", wintypes.LPCWSTR),
+            ("hIconSm", wintypes.HICON),
+        ]
+
+    class PAINTSTRUCT(ctypes.Structure):
+        _fields_ = [
+            ("hdc", wintypes.HDC),
+            ("fErase", wintypes.BOOL),
+            ("rcPaint", wintypes.RECT),
+            ("fRestore", wintypes.BOOL),
+            ("fIncUpdate", wintypes.BOOL),
+            ("rgbReserved", ctypes.c_byte * 32),
+        ]
+
+    user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    user32.DefWindowProcW.restype = LRESULT
+    user32.RegisterClassExW.argtypes = [ctypes.POINTER(WNDCLASSEXW)]
+    user32.RegisterClassExW.restype = wintypes.ATOM
+    user32.UnregisterClassW.argtypes = [wintypes.LPCWSTR, wintypes.HINSTANCE]
+    user32.UnregisterClassW.restype = wintypes.BOOL
+    user32.CreateWindowExW.argtypes = [
+        wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, wintypes.LPVOID,
+    ]
+    user32.CreateWindowExW.restype = wintypes.HWND
+    user32.SetLayeredWindowAttributes.argtypes = [wintypes.HWND, wintypes.DWORD, ctypes.c_ubyte, wintypes.DWORD]
+    user32.SetLayeredWindowAttributes.restype = wintypes.BOOL
+    user32.SetWindowRgn.argtypes = [wintypes.HWND, wintypes.HRGN, wintypes.BOOL]
+    user32.SetWindowRgn.restype = ctypes.c_int
+    user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.ShowWindow.restype = wintypes.BOOL
+    user32.UpdateWindow.argtypes = [wintypes.HWND]
+    user32.UpdateWindow.restype = wintypes.BOOL
+    user32.SetTimer.argtypes = [wintypes.HWND, ctypes.c_size_t, wintypes.UINT, wintypes.LPVOID]
+    user32.SetTimer.restype = ctypes.c_size_t
+    user32.KillTimer.argtypes = [wintypes.HWND, ctypes.c_size_t]
+    user32.KillTimer.restype = wintypes.BOOL
+    user32.DestroyWindow.argtypes = [wintypes.HWND]
+    user32.DestroyWindow.restype = wintypes.BOOL
+    user32.PostQuitMessage.argtypes = [ctypes.c_int]
+    user32.BeginPaint.argtypes = [wintypes.HWND, ctypes.POINTER(PAINTSTRUCT)]
+    user32.BeginPaint.restype = wintypes.HDC
+    user32.EndPaint.argtypes = [wintypes.HWND, ctypes.POINTER(PAINTSTRUCT)]
+    user32.EndPaint.restype = wintypes.BOOL
+    user32.FillRect.argtypes = [wintypes.HDC, ctypes.POINTER(wintypes.RECT), wintypes.HBRUSH]
+    user32.FillRect.restype = ctypes.c_int
+    user32.DrawTextW.argtypes = [wintypes.HDC, wintypes.LPCWSTR, ctypes.c_int, ctypes.POINTER(wintypes.RECT), wintypes.UINT]
+    user32.DrawTextW.restype = ctypes.c_int
+    user32.SystemParametersInfoW.argtypes = [wintypes.UINT, wintypes.UINT, wintypes.LPVOID, wintypes.UINT]
+    user32.SystemParametersInfoW.restype = wintypes.BOOL
+    user32.GetMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT]
+    user32.GetMessageW.restype = wintypes.BOOL
+    user32.TranslateMessage.argtypes = [ctypes.POINTER(wintypes.MSG)]
+    user32.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
+
+    gdi32.CreateSolidBrush.argtypes = [wintypes.DWORD]
+    gdi32.CreateSolidBrush.restype = wintypes.HBRUSH
+    gdi32.CreatePen.argtypes = [ctypes.c_int, ctypes.c_int, wintypes.DWORD]
+    gdi32.CreatePen.restype = wintypes.HPEN
+    gdi32.CreateRoundRectRgn.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+    gdi32.CreateRoundRectRgn.restype = wintypes.HRGN
+    gdi32.RoundRect.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+    gdi32.RoundRect.restype = wintypes.BOOL
+    gdi32.SelectObject.argtypes = [wintypes.HDC, wintypes.HGDIOBJ]
+    gdi32.SelectObject.restype = wintypes.HGDIOBJ
+    gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+    gdi32.DeleteObject.restype = wintypes.BOOL
+    gdi32.SetBkMode.argtypes = [wintypes.HDC, ctypes.c_int]
+    gdi32.SetTextColor.argtypes = [wintypes.HDC, wintypes.DWORD]
+    gdi32.CreateFontW.argtypes = [
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD,
+        wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.LPCWSTR,
+    ]
+    gdi32.CreateFontW.restype = wintypes.HFONT
+    kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+    kernel32.GetModuleHandleW.restype = wintypes.HINSTANCE
+
+    # Bottom-right of primary desktop work area (above taskbar)
+    work = wintypes.RECT()
+    if user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(work), 0):  # SPI_GETWORKAREA
+        pos_x = max(work.left + 12, work.right - width - 20)
+        pos_y = max(work.top + 12, work.bottom - height - 20)
+    else:
+        pos_x, pos_y = 60, 60
+
+    WM_PAINT = 0x000F
+    WM_TIMER = 0x0113
+    WM_LBUTTONUP = 0x0202
+    WM_DESTROY = 0x0002
+    WS_POPUP = 0x80000000
+    WS_EX_TOPMOST = 0x00000008
+    WS_EX_TOOLWINDOW = 0x00000080
+    WS_EX_LAYERED = 0x00080000
+    WS_EX_NOACTIVATE = 0x08000000
+    SW_SHOWNOACTIVATE = 4
+    LWA_ALPHA = 0x02
+    DT_LEFT = 0x0000
+    DT_CENTER = 0x0001
+    DT_VCENTER = 0x0004
+    DT_SINGLELINE = 0x0020
+    DT_NOPREFIX = 0x0800
+    DT_END_ELLIPSIS = 0x8000
+
+    fade_in_ms = 220
+    fade_out_ms = 340
+    tick_ms = 20
+    elapsed = [0]
+
+    hinst = kernel32.GetModuleHandleW(None)
+    class_name = f"AchTrackerOverlay_{threading.get_ident()}_{os.getpid()}"
+
+    font_eyebrow = gdi32.CreateFontW(-12, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 5, 0, "Segoe UI")
+    font_title = gdi32.CreateFontW(-17, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 5, 0, "Segoe UI")
+    font_sub = gdi32.CreateFontW(-13, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, "Segoe UI")
+    font_glyph = gdi32.CreateFontW(-26, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 5, 0, "Segoe UI")
+
+    brush_bg = gdi32.CreateSolidBrush(bg_col)
+    brush_accent = gdi32.CreateSolidBrush(accent_col)
+    brush_crest = gdi32.CreateSolidBrush(_rgb(24, 34, 58) if is_plat else _rgb(26, 33, 50))
+    pen_border = gdi32.CreatePen(0, 2, accent_col)
+    pen_inner = gdi32.CreatePen(0, 1, inner_col)
+
+    def _wnd_proc(hwnd, msg, wparam, lparam):
+        if msg == WM_PAINT:
+            ps = PAINTSTRUCT()
+            hdc = user32.BeginPaint(hwnd, ctypes.byref(ps))
+            try:
+                full_rc = wintypes.RECT(0, 0, width, height)
+                user32.FillRect(hdc, ctypes.byref(full_rc), brush_bg)
+                # Rounded card outline
+                old_pen = gdi32.SelectObject(hdc, pen_border)
+                old_br = gdi32.SelectObject(hdc, brush_bg)
+                gdi32.RoundRect(hdc, 1, 1, width - 1, height - 1, 16, 16)
+                if is_plat:
+                    gdi32.SelectObject(hdc, pen_inner)
+                    gdi32.RoundRect(hdc, 4, 4, width - 4, height - 4, 12, 12)
+                # Left vertical tier stripe
+                stripe_rc = wintypes.RECT(1, 10, 7, height - 10)
+                user32.FillRect(hdc, ctypes.byref(stripe_rc), brush_accent)
+
+                # Left trophy crest box
+                crest_size = 58 if is_plat else 52
+                crest_x = 18
+                crest_y = (height - crest_size) // 2
+                gdi32.SelectObject(hdc, pen_border)
+                gdi32.SelectObject(hdc, brush_crest)
+                gdi32.RoundRect(hdc, crest_x, crest_y, crest_x + crest_size, crest_y + crest_size, 12, 12)
+
+                gdi32.SetBkMode(hdc, 1)  # TRANSPARENT
+                old_font = gdi32.SelectObject(hdc, font_glyph)
+                gdi32.SetTextColor(hdc, accent_col)
+                rc_glyph = wintypes.RECT(crest_x, crest_y, crest_x + crest_size, crest_y + crest_size)
+                user32.DrawTextW(hdc, glyph, -1, ctypes.byref(rc_glyph), DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX)
+
+                # Text column
+                tx = crest_x + crest_size + 14
+                tx_r = width - 16
+                gdi32.SelectObject(hdc, font_eyebrow)
+                gdi32.SetTextColor(hdc, accent_col)
+                rc_eye = wintypes.RECT(tx, 14, tx_r, 32)
+                user32.DrawTextW(hdc, header_text, -1, ctypes.byref(rc_eye), DT_LEFT | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS)
+
+                gdi32.SelectObject(hdc, font_title)
+                gdi32.SetTextColor(hdc, _rgb(248, 250, 252))
+                rc_t = wintypes.RECT(tx, 34, tx_r, 58)
+                user32.DrawTextW(hdc, title_text, -1, ctypes.byref(rc_t), DT_LEFT | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS)
+
+                gdi32.SelectObject(hdc, font_sub)
+                gdi32.SetTextColor(hdc, _rgb(148, 163, 184))
+                rc_s = wintypes.RECT(tx, 60, tx_r, 79)
+                user32.DrawTextW(hdc, subtitle_text, -1, ctypes.byref(rc_s), DT_LEFT | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS)
+
+                if desc_text:
+                    gdi32.SetTextColor(hdc, _rgb(186, 200, 222))
+                    rc_d = wintypes.RECT(tx, 80, tx_r, height - 8)
+                    user32.DrawTextW(hdc, desc_text, -1, ctypes.byref(rc_d), DT_LEFT | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS)
+
+                gdi32.SelectObject(hdc, old_font)
+                gdi32.SelectObject(hdc, old_br)
+                gdi32.SelectObject(hdc, old_pen)
+            finally:
+                user32.EndPaint(hwnd, ctypes.byref(ps))
+            return 0
+        if msg == WM_TIMER:
+            elapsed[0] += tick_ms
+            t_ms = elapsed[0]
+            total_ms = fade_in_ms + display_hold_ms + fade_out_ms
+            if t_ms <= fade_in_ms:
+                alpha = int(245 * (t_ms / max(1, fade_in_ms)))
+                user32.SetLayeredWindowAttributes(hwnd, 0, max(10, min(245, alpha)), LWA_ALPHA)
+            elif t_ms >= fade_in_ms + display_hold_ms:
+                rem = max(0, total_ms - t_ms)
+                alpha = int(245 * (rem / max(1, fade_out_ms)))
+                user32.SetLayeredWindowAttributes(hwnd, 0, max(0, min(245, alpha)), LWA_ALPHA)
+            if t_ms >= total_ms:
+                user32.KillTimer(hwnd, 1)
+                user32.DestroyWindow(hwnd)
+            return 0
+        if msg == WM_LBUTTONUP:
+            user32.KillTimer(hwnd, 1)
+            user32.DestroyWindow(hwnd)
+            return 0
+        if msg == WM_DESTROY:
+            user32.PostQuitMessage(0)
+            return 0
+        return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+    wndproc_cb = WNDPROC(_wnd_proc)
+    wc = WNDCLASSEXW()
+    wc.cbSize = ctypes.sizeof(WNDCLASSEXW)
+    wc.lpfnWndProc = wndproc_cb
+    wc.hInstance = hinst
+    wc.hbrBackground = brush_bg
+    wc.lpszClassName = class_name
+
+    atom = user32.RegisterClassExW(ctypes.byref(wc))
+    hwnd = None
+    try:
+        if not atom:
+            return False
+        hwnd = user32.CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE,
+            class_name,
+            "Achievement Unlocked",
+            WS_POPUP,
+            pos_x,
+            pos_y,
+            width,
+            height,
+            None,
+            None,
+            hinst,
+            None,
+        )
+        if not hwnd:
+            return False
+        rgn = gdi32.CreateRoundRectRgn(0, 0, width + 1, height + 1, 18, 18)
+        if rgn:
+            user32.SetWindowRgn(hwnd, rgn, True)
+        user32.SetLayeredWindowAttributes(hwnd, 0, 15, LWA_ALPHA)
+        user32.ShowWindow(hwnd, SW_SHOWNOACTIVATE)
+        user32.UpdateWindow(hwnd)
+        if play_chime:
+            play_trophy_chime(grade, sound_enabled=True)
+        user32.SetTimer(hwnd, 1, tick_ms, None)
+        msg = wintypes.MSG()
+        while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            user32.TranslateMessage(ctypes.byref(msg))
+            user32.DispatchMessageW(ctypes.byref(msg))
+        return True
+    finally:
+        if atom:
+            user32.UnregisterClassW(class_name, hinst)
+        for obj in (font_eyebrow, font_title, font_sub, font_glyph, brush_bg, brush_accent, brush_crest, pen_border, pen_inner):
+            if obj:
+                gdi32.DeleteObject(obj)
+
+
+class WindowsOverlayNotifier:
+    """Show sleek, always-on-top, non-focus-stealing Win32 achievement popups + tiered chimes.
+
+    Works reliably even when Windows Do Not Disturb / Focus Assist hides Action Center
+    toasts, and works in both ``.venv`` and the standalone embeddable Python portable bundle.
+    """
+
+    def __init__(
+        self,
+        *,
+        async_dispatch: bool = True,
+        data_dir: Path | None = None,
+        play_chime: bool = True,
+    ) -> None:
+        self._async = async_dispatch
+        self._data_dir = data_dir
+        self._play_chime = play_chime
+        self._queue: queue.Queue[UnlockNotification] = queue.Queue()
+        self._worker_lock = threading.Lock()
+        self._worker_started = False
+
+    def _sound_is_enabled(self) -> bool:
+        if not self._play_chime:
+            return False
+        if self._data_dir is None:
+            return True
+        try:
+            return bool(load_user_settings(self._data_dir).sound_enabled)
+        except OSError:
+            return True
+
+    def _worker_loop(self) -> None:
+        while True:
+            item = self._queue.get()
+            try:
+                _show_win32_overlay_popup(item, play_chime=self._sound_is_enabled())
+            except Exception:
+                pass
+            finally:
+                self._queue.task_done()
+
+    def _ensure_worker(self) -> None:
+        with self._worker_lock:
+            if not self._worker_started:
+                t = threading.Thread(target=self._worker_loop, daemon=True)
+                t.start()
+                self._worker_started = True
+
+    def notify(self, item: UnlockNotification) -> bool:
+        if sys.platform != "win32":
+            return False
+        if not self._async:
+            return _show_win32_overlay_popup(item, play_chime=self._sound_is_enabled())
+        self._ensure_worker()
+        self._queue.put(item)
+        return True
+
+
 def default_notifier(*, data_dir: Path | None = None) -> Notifier | None:
     if sys.platform == "win32" and "PYTEST_CURRENT_TEST" not in os.environ:
-        return WindowsToastNotifier(async_dispatch=True, data_dir=data_dir)
+        return WindowsOverlayNotifier(async_dispatch=True, data_dir=data_dir)
     return None
 
 
