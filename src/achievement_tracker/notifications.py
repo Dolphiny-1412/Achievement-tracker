@@ -102,33 +102,33 @@ _SAMPLE_RATE = 22050
 _CHIME_PATTERNS: dict[str, tuple[tuple[float, float, float, float], ...]] = {
     # Each tuple: (start_sec, duration_sec, freq_hz, volume)
     "standard": (
-        (0.00, 0.14, 523.25, 0.28),  # C5
-        (0.11, 0.24, 783.99, 0.30),  # G5
+        (0.00, 0.16, 523.25, 0.48),  # C5
+        (0.11, 0.28, 783.99, 0.52),  # G5
     ),
     "bronze": (
-        (0.00, 0.16, 587.33, 0.28),  # D5
-        (0.13, 0.28, 880.00, 0.30),  # A5
+        (0.00, 0.18, 587.33, 0.48),  # D5
+        (0.13, 0.34, 880.00, 0.54),  # A5
     ),
     "silver": (
-        (0.00, 0.14, 659.25, 0.26),  # E5
-        (0.10, 0.15, 830.61, 0.28),  # G#5
-        (0.20, 0.32, 987.77, 0.32),  # B5
+        (0.00, 0.16, 659.25, 0.45),  # E5
+        (0.10, 0.18, 830.61, 0.48),  # G#5
+        (0.20, 0.38, 987.77, 0.55),  # B5
     ),
     "gold": (
-        (0.00, 0.14, 698.46, 0.26),  # F5
-        (0.09, 0.15, 880.00, 0.28),  # A5
-        (0.18, 0.18, 1046.50, 0.30),  # C6
-        (0.28, 0.42, 1396.91, 0.34),  # F6
+        (0.00, 0.16, 698.46, 0.45),   # F5
+        (0.09, 0.18, 880.00, 0.48),   # A5
+        (0.18, 0.22, 1046.50, 0.52),  # C6
+        (0.28, 0.48, 1396.91, 0.56),  # F6
     ),
     "platinum": (
-        (0.00, 0.15, 523.25, 0.25),   # C5
-        (0.09, 0.15, 659.25, 0.26),   # E5
-        (0.18, 0.16, 783.99, 0.28),   # G5
-        (0.27, 0.20, 1046.50, 0.30),  # C6
-        (0.38, 0.22, 1318.51, 0.30),  # E6
-        (0.49, 0.65, 1567.98, 0.34),  # G6 shimmer
-        (0.49, 0.65, 1046.50, 0.22),  # C6 harmonic bed
-        (0.49, 0.65, 783.99, 0.18),   # G5 harmonic bed
+        (0.00, 0.18, 523.25, 0.42),   # C5
+        (0.09, 0.18, 659.25, 0.44),   # E5
+        (0.18, 0.20, 783.99, 0.46),   # G5
+        (0.27, 0.24, 1046.50, 0.50),  # C6
+        (0.38, 0.26, 1318.51, 0.50),  # E6
+        (0.49, 0.78, 1567.98, 0.54),  # G6 shimmer
+        (0.49, 0.78, 1046.50, 0.34),  # C6 harmonic bed
+        (0.49, 0.78, 783.99, 0.28),   # G5 harmonic bed
     ),
 }
 
@@ -151,7 +151,7 @@ def synthesize_trophy_chime_wav(grade: str | None) -> bytes:
             if idx >= total_samples:
                 break
             t = j / _SAMPLE_RATE
-            env = (j / attack) if j < attack else math.exp(-4.2 * (j - attack) / max(1, n_samp))
+            env = (j / attack) if j < attack else math.exp(-3.0 * (j - attack) / max(1, n_samp))
             # Gentle fundamental + soft 2nd harmonic for bell/chime warmth
             sig = math.sin(two_pi * freq * t) + 0.25 * math.sin(two_pi * freq * 2.0 * t)
             mix[idx] += sig * vol * env
@@ -169,15 +169,30 @@ def synthesize_trophy_chime_wav(grade: str | None) -> bytes:
     return buf.getvalue()
 
 
-def play_trophy_chime(grade: str | None, *, sound_enabled: bool = True) -> bool:
-    """Play the native tiered trophy chime on Windows via stdlib ``winsound`` (non-blocking)."""
+def play_trophy_chime(grade: str | None, *, sound_enabled: bool = True, blocking: bool = False) -> bool:
+    """Play the native tiered trophy chime on Windows via stdlib ``winsound``.
+
+    Python's ``winsound`` forbids combining ``SND_MEMORY`` with ``SND_ASYNC``,
+    so non-blocking playback runs ``winsound.PlaySound(wav, SND_MEMORY)`` on a
+    tiny daemon thread.
+    """
     if not sound_enabled or sys.platform != "win32" or "PYTEST_CURRENT_TEST" in os.environ:
         return False
     try:
         import winsound  # type: ignore[import-not-found]
 
         wav_data = synthesize_trophy_chime_wav(grade)
-        winsound.PlaySound(wav_data, winsound.SND_MEMORY | winsound.SND_ASYNC)
+        if blocking:
+            winsound.PlaySound(wav_data, winsound.SND_MEMORY)
+            return True
+
+        def _play() -> None:
+            try:
+                winsound.PlaySound(wav_data, winsound.SND_MEMORY)
+            except (OSError, RuntimeError):
+                pass
+
+        threading.Thread(target=_play, daemon=True).start()
         return True
     except (ImportError, OSError, RuntimeError):
         return False
