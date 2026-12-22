@@ -36,7 +36,7 @@ from typing import Any, Callable, Mapping
 from urllib.parse import parse_qs, urlsplit
 
 from . import __version__
-from .adapters import AdapterError
+from .adapters import AdapterError, PrivacyBlockedError
 from .adapters.hoyolab import load_hoyolab_zzz_state, sync_hoyolab_zzz_summary
 from .adapters.psn import (
     auto_match_psn_catalogs,
@@ -44,6 +44,7 @@ from .adapters.psn import (
     load_psn_lookup_handles,
     refresh_psn_game_icon_urls,
     save_psn_lookup_handles,
+    sync_psn_account,
     sync_psn_catalog_for_game,
     sync_psn_hidden_and_descriptions,
     sync_psn_rarity_for_database,
@@ -51,12 +52,20 @@ from .adapters.psn import (
 )
 from .adapters.steam import (
     auto_enrich_game_catalogs,
+    fetch_steam_achievements,
+    fetch_steam_schema_only,
     sync_steam_descriptions_and_hidden,
     sync_steam_rarity_for_database,
 )
 from .adapters.valorant import load_valorant_state, sync_valorant_matches
 from .backup import BackupError, backup_database
-from .credentials import KNOWN_SECRETS, resolve_secret
+from .credentials import (
+    KNOWN_SECRETS,
+    CredentialError,
+    CredentialStore,
+    default_credential_store,
+    resolve_secret,
+)
 from .db import open_database, transaction
 from .dedup import (
     deduplicate_catalog_rows,
@@ -67,6 +76,7 @@ from .dedup import (
 from .discovery import (
     DEFAULT_FOLDER_EXCLUDED_PROCESSES,
     _read_local_steam_appid,
+    find_local_steam_id,
     reclassify_known_apps,
     register_discovered,
     scan_battlenet,
@@ -193,6 +203,10 @@ ACTION_ROUTES = frozenset(
         "/api/actions/backup",
         "/api/actions/scan-library",
         "/api/actions/import-steam-local",
+        "/api/actions/import-steam",
+        "/api/actions/import-psn",
+        "/api/actions/save-account-secret",
+        "/api/actions/delete-account-secret",
         "/api/actions/match-steam-catalog",
         "/api/actions/match-psn-catalog",
         "/api/actions/fetch-psn-catalog",
@@ -246,6 +260,13 @@ _PLUGIN_SECRETS = {
     "valorant": "valorant_api_key",
     "hoyolab": "hoyolab_ltoken",
 }
+_PLUGIN_ALL_SECRETS: dict[str, tuple[str, ...]] = {
+    "steam": ("steam_api_key",),
+    "psn": ("psn_npsso",),
+    "retroachievements": ("ra_api_key",),
+    "valorant": ("valorant_api_key",),
+    "hoyolab": ("hoyolab_ltuid", "hoyolab_ltoken"),
+}
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
 
 
@@ -259,12 +280,14 @@ class DashboardServer(ThreadingHTTPServer):
         db_path: Path,
         clock: Clock = utc_now,
         provider_factory: Callable[[], ProcessProvider] | None = None,
+        credential_store: CredentialStore | None = None,
     ) -> None:
         super().__init__(("127.0.0.1", port), DashboardHandler)
         self.db_path = Path(db_path)
         self.clock = clock
         self.csrf_token = secrets.token_hex(32)
         self.provider_factory = provider_factory or default_process_provider
+        self.credential_store = credential_store
         self.connector_port: int | None = None
 
     @property
@@ -280,10 +303,17 @@ def make_server(
     port: int = 8765,
     clock: Clock = utc_now,
     provider_factory: Callable[[], ProcessProvider] | None = None,
+    credential_store: CredentialStore | None = None,
 ) -> DashboardServer:
     if host not in ALLOWED_BIND_HOSTS:
         raise ValueError(f"refusing to bind to {host!r}: the dashboard is loopback-only")
-    return DashboardServer(port, Path(db_path), clock, provider_factory=provider_factory)
+    return DashboardServer(
+        port,
+        Path(db_path),
+        clock,
+        provider_factory=provider_factory,
+        credential_store=credential_store,
+    )
 
 
 def _read_connection(db_path: Path) -> sqlite3.Connection:
@@ -1699,10 +1729,17 @@ class DashboardHandler(BaseHTTPRequestHandler):
         if route == "/api/plugins-status":
             data_dir = self.server.db_path.parent
             enabled_set = load_enabled_plugins(data_dir)
+            store = self.server.credential_store
             items = []
             for pid, manifest in sorted(BUILTIN_MANIFESTS.items()):
                 sec_name = _PLUGIN_SECRETS.get(pid)
-                sec_ok = bool(sec_name and resolve_secret(sec_name) is not None)
+                all_secs = _PLUGIN_ALL_SECRETS.get(pid, (sec_name,) if sec_name else ())
+                secrets_status = {
+                    sn: (resolve_secret(sn, store=store) is not None)
+                    for sn in all_secs
+                    if sn
+                }
+                sec_ok = bool(secrets_status) and all(secrets_status.values())
                 items.append(
                     {
                         "id": pid,
@@ -1712,6 +1749,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                         "secret_name": sec_name,
                         "secret_env": KNOWN_SECRETS.get(sec_name) if sec_name else None,
                         "secret_configured": sec_ok,
+                        "secrets_status": secrets_status,
                     }
                 )
             self._send_json(HTTPStatus.OK, {"plugins": items})
@@ -2570,6 +2608,192 @@ class DashboardHandler(BaseHTTPRequestHandler):
                             "already_unlocked": vs.already_unlocked,
                             "unlocked_titles": list(vs.unlocked_titles),
                             "stats": vs.stats,
+                        },
+                    )
+                    return
+                if route == "/api/actions/save-account-secret":
+                    plugin_id = _body_str(body, "plugin_id").lower()
+                    if plugin_id not in BUILTIN_MANIFESTS:
+                        raise ValueError(f"unknown account plugin: {plugin_id!r}")
+                    allowed_secs = set(_PLUGIN_ALL_SECRETS.get(plugin_id, ()))
+                    raw_secrets = body.get("secrets")
+                    if not isinstance(raw_secrets, dict) or not raw_secrets:
+                        raise ValueError("enter a key or token before saving")
+                    store = (
+                        self.server.credential_store
+                        if self.server.credential_store is not None
+                        else default_credential_store()
+                    )
+                    saved_names: list[str] = []
+                    for sname, sval in raw_secrets.items():
+                        clean_name = str(sname).strip()
+                        if clean_name not in KNOWN_SECRETS or clean_name not in allowed_secs:
+                            raise ValueError(f"unsupported credential {clean_name!r} for {plugin_id}")
+                        if not isinstance(sval, str) or not sval.strip():
+                            continue
+                        try:
+                            store.set(clean_name, sval.strip())
+                        except CredentialError as exc:
+                            raise ValueError(str(exc)) from exc
+                        saved_names.append(clean_name)
+                    if not saved_names:
+                        raise ValueError("enter a non-empty key or token to save")
+                    enable_flag = bool(body.get("enable_plugin", True))
+                    enabled_now = plugin_id in load_enabled_plugins(self.server.db_path.parent)
+                    if enable_flag:
+                        set_plugin_enabled(self.server.db_path.parent, plugin_id, True)
+                        enabled_now = True
+                    all_ok = all(
+                        resolve_secret(sn, store=store) is not None
+                        for sn in _PLUGIN_ALL_SECRETS.get(plugin_id, ())
+                    )
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "plugin_id": plugin_id,
+                            "saved": saved_names,
+                            "enabled": enabled_now,
+                            "secret_configured": all_ok,
+                        },
+                    )
+                    return
+                if route == "/api/actions/delete-account-secret":
+                    plugin_id = _body_str(body, "plugin_id").lower()
+                    if plugin_id not in BUILTIN_MANIFESTS:
+                        raise ValueError(f"unknown account plugin: {plugin_id!r}")
+                    store = (
+                        self.server.credential_store
+                        if self.server.credential_store is not None
+                        else default_credential_store()
+                    )
+                    removed_names: list[str] = []
+                    for sn in _PLUGIN_ALL_SECRETS.get(plugin_id, ()):
+                        try:
+                            if store.delete(sn):
+                                removed_names.append(sn)
+                        except CredentialError:
+                            pass
+                    if bool(body.get("disable_plugin", True)):
+                        set_plugin_enabled(self.server.db_path.parent, plugin_id, False)
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "plugin_id": plugin_id,
+                            "removed": removed_names,
+                            "enabled": False,
+                            "secret_configured": False,
+                        },
+                    )
+                    return
+                if route == "/api/actions/import-psn":
+                    data_dir = self.server.db_path.parent
+                    npsso = resolve_secret("psn_npsso", store=self.server.credential_store) or ""
+                    if not npsso:
+                        raise AdapterError("PlayStation token not saved yet — complete Step 2 above first.")
+                    summary = sync_psn_account(
+                        conn,
+                        npsso=npsso,
+                        data_dir=data_dir,
+                        clock=self.server.clock,
+                    )
+                    try:
+                        sync_psn_playtime(conn, npsso=npsso, data_dir=data_dir, clock=self.server.clock)
+                    except (AdapterError, PluginDisabledError):
+                        pass
+                    icons_dl = 0
+                    if bool(body.get("cache_icons", True)):
+                        icons_dir = data_dir / "cache" / "icons"
+                        ic = cache_icons_for_database(conn, cache_dir=icons_dir, platform="psn")
+                        icons_dl = ic.downloaded
+                        try:
+                            sync_game_icons(conn, cache_dir=icons_dir, download_remote=True)
+                        except OSError:
+                            pass
+                    sync_derived_platinums(conn, clock=self.server.clock)
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "games_synced": summary.games_synced,
+                            "games_created": summary.games_created,
+                            "games_linked_existing": summary.games_linked_existing,
+                            "trophies_seen": summary.trophies_seen,
+                            "newly_unlocked": summary.newly_unlocked,
+                            "already_unlocked": summary.already_unlocked,
+                            "icons_downloaded": icons_dl,
+                        },
+                    )
+                    return
+                if route == "/api/actions/import-steam":
+                    data_dir = self.server.db_path.parent
+                    api_key = resolve_secret("steam_api_key", store=self.server.credential_store) or ""
+                    if not api_key:
+                        raise AdapterError("Steam API key not saved yet — complete Step 2 above first.")
+                    steam_id = _body_opt_str(body, "steam_id") or find_local_steam_id()
+                    if not steam_id:
+                        raise AdapterError(
+                            "Could not auto-detect your Steam ID on this PC — enter your 17-digit SteamID64."
+                        )
+                    names_by_id = {g.id: g.name for g in list_games(conn)}
+                    targets = [
+                        (link.game_id, names_by_id[link.game_id], link.external_id)
+                        for link in list_external_ids(conn)
+                        if link.platform == "steam" and link.game_id in names_by_id
+                    ]
+                    total_defs = total_new = total_already = synced_games = 0
+                    for gid, _gname, aid in targets:
+                        try:
+                            items = fetch_steam_achievements(
+                                api_key=api_key,
+                                steam_id=steam_id,
+                                app_id=aid,
+                                data_dir=data_dir,
+                            )
+                        except PrivacyBlockedError:
+                            try:
+                                items = fetch_steam_schema_only(
+                                    api_key=api_key, app_id=aid, data_dir=data_dir
+                                )
+                            except AdapterError:
+                                continue
+                        except AdapterError:
+                            continue
+                        if not items:
+                            continue
+                        s = record_imported_achievements(
+                            conn,
+                            game_id=gid,
+                            items=items,
+                            source="platform_import",
+                            origin="platform_import",
+                            verification_level="platform_verified",
+                            adapter_id="steam",
+                            clock=self.server.clock,
+                        )
+                        synced_games += 1
+                        total_defs += s.definitions_seen
+                        total_new += s.newly_unlocked
+                        total_already += s.already_unlocked
+                    try:
+                        sync_steam_playtime(conn, api_key=api_key, data_dir=data_dir, clock=self.server.clock)
+                    except (AdapterError, PluginDisabledError):
+                        pass
+                    if bool(body.get("cache_icons", True)):
+                        cache_icons_for_database(
+                            conn, cache_dir=data_dir / "cache" / "icons", platform="steam"
+                        )
+                    sync_derived_platinums(conn, clock=self.server.clock)
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "steam_id": steam_id,
+                            "synced_games": synced_games,
+                            "definitions": total_defs,
+                            "newly_unlocked": total_new,
+                            "already_unlocked": total_already,
                         },
                     )
                     return

@@ -484,3 +484,80 @@ def test_hide_and_unhide_game_excludes_from_profile_achievements_and_restores(tm
         srv.shutdown()
         srv.server_close()
         t.join(timeout=3)
+
+
+def test_guided_connected_accounts_save_and_disconnect_secrets_never_leak(tmp_path: Path) -> None:
+    from achievement_tracker.credentials import MemoryCredentialStore
+
+    db_path = tmp_path / "acct_test.db"
+    open_database(db_path).close()
+    mem_store = MemoryCredentialStore()
+
+    srv = make_server(db_path, port=0, credential_store=mem_store)
+    t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    t.start()
+    try:
+        port = srv.server_address[1]
+        host = f"127.0.0.1:{port}"
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        c.request("GET", "/api/csrf", headers={"Host": host})
+        csrf = json.loads(c.getresponse().read())["csrf_token"]
+
+        def _post(path: str, payload: dict) -> tuple[int, dict]:
+            body = json.dumps(payload).encode("utf-8")
+            c.request(
+                "POST",
+                path,
+                body=body,
+                headers={
+                    "Host": host,
+                    "Origin": f"http://{host}",
+                    "Content-Type": "application/json",
+                    "X-CSRF-Token": csrf,
+                    "Content-Length": str(len(body)),
+                },
+            )
+            r = c.getresponse()
+            return r.status, json.loads(r.read())
+
+        # Save both HoYoLAB secrets in one click + auto-enable plugin
+        st, doc = _post(
+            "/api/actions/save-account-secret",
+            {
+                "plugin_id": "hoyolab",
+                "secrets": {"hoyolab_ltuid": "998877", "hoyolab_ltoken": "v2_super_secret_val"},
+                "enable_plugin": True,
+            },
+        )
+        assert st == 200
+        assert doc["ok"] is True
+        assert doc["enabled"] is True
+        assert doc["secret_configured"] is True
+        assert "v2_super_secret_val" not in json.dumps(doc)
+        assert mem_store.get("hoyolab_ltuid") == "998877"
+        assert mem_store.get("hoyolab_ltoken") == "v2_super_secret_val"
+
+        # /api/plugins-status reflects Connected without leaking any secret
+        c.request("GET", "/api/plugins-status", headers={"Host": host})
+        pdoc = json.loads(c.getresponse().read())
+        assert "v2_super_secret_val" not in json.dumps(pdoc)
+        hoyo = next(p for p in pdoc["plugins"] if p["id"] == "hoyolab")
+        assert hoyo["enabled"] is True and hoyo["secret_configured"] is True
+
+        # Unknown secret rejected
+        st_bad, _ = _post(
+            "/api/actions/save-account-secret",
+            {"plugin_id": "hoyolab", "secrets": {"psn_npsso": "wrong_plugin_secret"}},
+        )
+        assert st_bad == 400
+
+        # Disconnect deletes secrets and disables plugin
+        st_del, ddoc = _post("/api/actions/delete-account-secret", {"plugin_id": "hoyolab"})
+        assert st_del == 200
+        assert ddoc["enabled"] is False and ddoc["secret_configured"] is False
+        assert mem_store.get("hoyolab_ltuid") is None
+        assert mem_store.get("hoyolab_ltoken") is None
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        t.join(timeout=3)

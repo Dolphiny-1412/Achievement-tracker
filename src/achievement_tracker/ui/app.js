@@ -2319,51 +2319,28 @@ async function syncHoyolabZzzNow(triggerBtn, idleLabel) {
 }
 
 async function loadPluginsStatus() {
-  const wrap = document.getElementById("plugin-list");
-  if (!wrap) return;
   const data = await getJson("/api/plugins-status");
   const plugins = data.plugins || [];
-  if (plugins.length === 0) {
-    wrap.replaceChildren(el("p", "No plugins available.", "muted small"));
-    return;
-  }
-  wrap.replaceChildren(
-    ...plugins.map((p) => {
-      const item = el("div", null, "plugin-row");
-      const left = el("div", null, "ach-body");
-      left.appendChild(el("div", p.name, "ach-title"));
-      const meta = el("div", null, "ach-meta");
-      meta.appendChild(
-        el("span", p.enabled ? "Enabled" : "Disabled", `badge ${p.enabled ? "src-platform_import" : "muted"}`)
-      );
-      if (p.secret_name) {
-        meta.appendChild(
-          el("span", p.secret_configured ? "Key saved" : "Key not set", "badge muted")
-        );
+  for (const p of plugins) {
+    const badge = document.getElementById(`acct-badge-${p.id}`);
+    const connected = Boolean(p.enabled && p.secret_configured);
+    if (badge) {
+      if (connected) {
+        badge.textContent = "Connected ✓";
+        badge.className = "badge src-platform_import";
+      } else if (p.secret_configured) {
+        badge.textContent = "Key saved (paused)";
+        badge.className = "badge muted";
+      } else {
+        badge.textContent = "Not connected";
+        badge.className = "badge muted";
       }
-      left.appendChild(meta);
-      item.appendChild(left);
-
-      const btn = el("button", p.enabled ? "Disable" : "Enable", "btn small-btn");
-      btn.type = "button";
-      btn.addEventListener("click", async () => {
-        btn.disabled = true;
-        try {
-          await postAction("/api/actions/toggle-plugin", {
-            plugin_id: p.id,
-            enabled: !p.enabled,
-          });
-          showToast(`${p.name} ${!p.enabled ? "enabled" : "disabled"}.`, true);
-          await loadPluginsStatus();
-        } catch (err) {
-          btn.disabled = false;
-          showToast(err.message, false);
-        }
-      });
-      item.appendChild(btn);
-      return item;
-    })
-  );
+    }
+    const disBtn = document.getElementById(`btn-disconnect-${p.id}`);
+    if (disBtn) {
+      disBtn.classList.toggle("hidden", !(p.secret_configured || p.enabled));
+    }
+  }
 }
 
 function exportTrophyCardPng() {
@@ -4242,6 +4219,133 @@ function wireEvents() {
       btn.textContent = "Sync VALORANT Matches";
     }
   });
+
+  const wireAccountConnect = (formId, pluginId, fieldMap, infoId, label) => {
+    const form = document.getElementById(formId);
+    if (form) {
+      form.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const fd = new FormData(e.target);
+        const secretsObj = {};
+        for (const [fieldName, secretName] of Object.entries(fieldMap)) {
+          const val = String(fd.get(fieldName) || "").trim();
+          if (val) secretsObj[secretName] = val;
+        }
+        if (Object.keys(secretsObj).length === 0) {
+          showToast(`Paste your ${label} key first.`, false);
+          return;
+        }
+        const info = document.getElementById(infoId);
+        try {
+          const res = await postAction("/api/actions/save-account-secret", {
+            plugin_id: pluginId,
+            secrets: secretsObj,
+            enable_plugin: true,
+          });
+          e.target.reset();
+          const msg = res.secret_configured
+            ? `${label} connected! Your key is saved encrypted in Windows Credential Manager — continue to Step 3 below.`
+            : `Saved partial ${label} credentials. Fill in the remaining field to finish connecting.`;
+          if (info) info.textContent = msg;
+          showToast(msg, true);
+          await loadPluginsStatus();
+          if (pluginId === "hoyolab") await loadHoyolabZzzStatus();
+        } catch (err) {
+          if (info) info.textContent = err.message;
+          showToast(err.message, false);
+        }
+      });
+    }
+    const disBtn = document.getElementById(`btn-disconnect-${pluginId}`);
+    if (disBtn) {
+      disBtn.addEventListener("click", async () => {
+        const info = document.getElementById(infoId);
+        disBtn.disabled = true;
+        try {
+          await postAction("/api/actions/delete-account-secret", {
+            plugin_id: pluginId,
+            disable_plugin: true,
+          });
+          const msg = `Disconnected ${label} and removed its saved key from Windows Credential Manager.`;
+          if (info) info.textContent = msg;
+          showToast(msg, true);
+          await loadPluginsStatus();
+        } catch (err) {
+          showToast(err.message, false);
+        } finally {
+          disBtn.disabled = false;
+        }
+      });
+    }
+  };
+
+  wireAccountConnect("form-connect-psn", "psn", { psn_npsso: "psn_npsso" }, "psn-lookup-info", "PlayStation");
+  wireAccountConnect("form-connect-steam", "steam", { steam_api_key: "steam_api_key" }, "steam-connect-info", "Steam");
+  wireAccountConnect(
+    "form-connect-valorant",
+    "valorant",
+    { valorant_api_key: "valorant_api_key" },
+    "valorant-info",
+    "VALORANT"
+  );
+  wireAccountConnect(
+    "form-connect-hoyolab",
+    "hoyolab",
+    { hoyolab_ltuid: "hoyolab_ltuid", hoyolab_ltoken: "hoyolab_ltoken" },
+    "hoyolab-zzz-info",
+    "HoYoLAB"
+  );
+  wireAccountConnect("form-connect-ra", "retroachievements", { ra_api_key: "ra_api_key" }, "ra-connect-info", "RetroAchievements");
+
+  const btnImportPsnAll = document.getElementById("btn-import-psn-all");
+  if (btnImportPsnAll) {
+    btnImportPsnAll.addEventListener("click", async () => {
+      const info = document.getElementById("psn-lookup-info");
+      btnImportPsnAll.disabled = true;
+      btnImportPsnAll.textContent = "Syncing PSN Account...";
+      if (info) info.textContent = "Syncing all PlayStation trophies, icons, and playtime — this may take a minute...";
+      try {
+        const res = await postAction("/api/actions/import-psn", { cache_icons: true });
+        const msg =
+          `PlayStation sync complete: ${res.games_synced} game(s) (${res.games_created} new), ` +
+          `${res.trophies_seen} trophies (${res.newly_unlocked} newly unlocked, ${res.icons_downloaded} icons cached).`;
+        if (info) info.textContent = msg;
+        showToast(msg, true);
+        await refresh({ forceAchievements: true });
+      } catch (err) {
+        if (info) info.textContent = err.message;
+        showToast(err.message, false);
+      } finally {
+        btnImportPsnAll.disabled = false;
+        btnImportPsnAll.textContent = "Sync My PSN Trophies & Playtime";
+      }
+    });
+  }
+
+  const btnImportSteamOnline = document.getElementById("btn-import-steam-online");
+  if (btnImportSteamOnline) {
+    btnImportSteamOnline.addEventListener("click", async () => {
+      const info = document.getElementById("steam-connect-info");
+      btnImportSteamOnline.disabled = true;
+      btnImportSteamOnline.textContent = "Syncing Steam Online...";
+      if (info) info.textContent = "Syncing online Steam achievements, playtime, and icons...";
+      try {
+        const res = await postAction("/api/actions/import-steam", { cache_icons: true });
+        const msg =
+          `Steam online sync complete: ${res.synced_games} game(s), ` +
+          `${res.definitions} achievements (${res.newly_unlocked} newly unlocked).`;
+        if (info) info.textContent = msg;
+        showToast(msg, true);
+        await refresh({ forceAchievements: true });
+      } catch (err) {
+        if (info) info.textContent = err.message;
+        showToast(err.message, false);
+      } finally {
+        btnImportSteamOnline.disabled = false;
+        btnImportSteamOnline.textContent = "Sync Steam Online Achievements";
+      }
+    });
+  }
 
   const btnSyncHoyo = document.getElementById("btn-sync-hoyolab-zzz");
   if (btnSyncHoyo) {

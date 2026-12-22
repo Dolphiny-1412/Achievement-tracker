@@ -446,48 +446,190 @@
             <div id="appid-dir-list" class="stack watcher-list"></div>
           </section>
 
-          <section class="panel">
+          <section class="panel panel-wide">
             <h2>Connected Accounts</h2>
-            <p class="muted small">Optional read-only connections for PlayStation, Steam, VALORANT, RetroAchievements, and HoYoLAB. All keys stay securely in Windows Credential Manager.</p>
-            <div id="plugin-list" class="stack"></div>
-            <form id="form-psn-lookup" class="stack sub-form">
-              <label>PlayStation Auto-Match Profiles (optional Online IDs)
-                <input id="psn-lookup-handles" name="handles" class="input" placeholder="e.g. Optinooby, PowerPyx">
-              </label>
-              <p class="muted small">Helps match PlayStation trophy lists for games you play on PC.</p>
-              <div class="btn-row">
-                <button type="submit" class="btn">Save Profiles</button>
-                <button type="button" id="btn-match-psn-catalog" class="btn primary">Auto-Match PSN Trophies</button>
-              </div>
-              <p id="psn-lookup-info" class="muted small"></p>
-            </form>
-            <form id="form-valorant-sync" class="stack sub-form">
-              <div class="small"><strong>VALORANT Match Sync</strong></div>
-              <p class="muted small">Enable VALORANT above and enter your Riot ID to track match achievements automatically.</p>
-              <div class="filters">
-                <input id="val-name" name="name" class="input" placeholder="Riot Name" aria-label="VALORANT Riot Name">
-                <input id="val-tag" name="tag" class="input" placeholder="Tag (no #)" aria-label="VALORANT Riot Tag">
-                <select id="val-region" name="region" class="input compact-select" aria-label="VALORANT Region">
-                  <option value="eu">EU</option>
-                  <option value="na">NA</option>
-                  <option value="ap">AP</option>
-                  <option value="kr">KR</option>
-                  <option value="latam">LATAM</option>
-                  <option value="br">BR</option>
-                </select>
-              </div>
-              <div class="btn-row">
-                <button type="submit" id="btn-sync-valorant" class="btn primary">Sync VALORANT Matches</button>
-              </div>
-              <p id="valorant-info" class="muted small"></p>
-            </form>
-            <div class="stack sub-form">
-              <div class="small"><strong>Zenless Zone Zero (HoYoLAB)</strong></div>
-              <p class="muted small">Enable HoYoLAB above to display your live Inter-Knot level and total ZZZ achievement count.</p>
-              <div class="btn-row">
-                <button type="button" id="btn-sync-hoyolab-zzz" class="btn">Sync ZZZ Summary</button>
-              </div>
-              <p id="hoyolab-zzz-info" class="muted small"></p>
+            <p class="muted small">Follow the numbered steps for any account you want to link. All keys are read-only and saved encrypted in Windows Credential Manager (never in your database).</p>
+            <div class="account-cards">
+              <!-- 1. PLAYSTATION (PSN) -->
+              <details class="account-card" id="acct-card-psn">
+                <summary class="account-card-head">
+                  <div class="account-card-meta">
+                    <strong>PlayStation (PSN)</strong>
+                    <span class="small muted">Sync PS4 &amp; PS5 trophies, playtime, and DLC chapters</span>
+                  </div>
+                  <span id="acct-badge-psn" class="badge muted">Not connected</span>
+                </summary>
+                <div class="account-card-body">
+                  <ol class="setup-steps">
+                    <li>
+                      <strong>Get your PlayStation token:</strong> Sign in at <code>playstation.com</code> in your browser, then open <code>ca.account.sony.com/api/v1/ssocookie</code> and copy the 64-character value next to <code>npsso</code>.
+                    </li>
+                    <li>
+                      <strong>Save &amp; connect:</strong>
+                      <form id="form-connect-psn" class="account-step-form">
+                        <input id="input-psn-npsso" name="psn_npsso" type="password" autocomplete="off" class="input" placeholder="Paste your 64-character NPSSO token">
+                        <button type="submit" class="btn primary">Save &amp; Connect</button>
+                        <button type="button" id="btn-disconnect-psn" class="btn hidden">Disconnect</button>
+                      </form>
+                    </li>
+                    <li>
+                      <strong>Sync your trophies:</strong>
+                      <div class="btn-row">
+                        <button type="button" id="btn-import-psn-all" class="btn primary">Sync My PSN Trophies &amp; Playtime</button>
+                        <button type="button" id="btn-match-psn-catalog" class="btn">Match PSN Lists for PC Games</button>
+                      </div>
+                      <form id="form-psn-lookup" class="account-step-form sub-step">
+                        <input id="psn-lookup-handles" name="handles" class="input" placeholder="Optional: public PSN Online IDs (e.g. Optinooby, PowerPyx)" aria-label="Optional PlayStation lookup profiles">
+                        <button type="submit" class="btn">Save Profiles</button>
+                      </form>
+                    </li>
+                  </ol>
+                  <p id="psn-lookup-info" class="muted small"></p>
+                </div>
+              </details>
+
+              <!-- 2. STEAM (ONLINE) -->
+              <details class="account-card" id="acct-card-steam">
+                <summary class="account-card-head">
+                  <div class="account-card-meta">
+                    <strong>Steam (Online Sync &amp; Full Catalog)</strong>
+                    <span class="small muted">Optional — offline Steam sync already works without a key</span>
+                  </div>
+                  <span id="acct-badge-steam" class="badge muted">Not connected</span>
+                </summary>
+                <div class="account-card-body">
+                  <ol class="setup-steps">
+                    <li>
+                      <strong>Get your free Steam Web API key:</strong> Open <code>steamcommunity.com/dev/apikey</code> while signed in, enter <code>localhost</code> as the domain name, and copy the key.
+                    </li>
+                    <li>
+                      <strong>Save &amp; connect:</strong>
+                      <form id="form-connect-steam" class="account-step-form">
+                        <input id="input-steam-key" name="steam_api_key" type="password" autocomplete="off" class="input" placeholder="Paste your Steam Web API key">
+                        <button type="submit" class="btn primary">Save &amp; Connect</button>
+                        <button type="button" id="btn-disconnect-steam" class="btn hidden">Disconnect</button>
+                      </form>
+                    </li>
+                    <li>
+                      <strong>Sync your Steam account:</strong>
+                      <div class="btn-row">
+                        <button type="button" id="btn-import-steam-online" class="btn primary">Sync Steam Online Achievements</button>
+                      </div>
+                    </li>
+                  </ol>
+                  <p id="steam-connect-info" class="muted small"></p>
+                </div>
+              </details>
+
+              <!-- 3. VALORANT -->
+              <details class="account-card" id="acct-card-valorant">
+                <summary class="account-card-head">
+                  <div class="account-card-meta">
+                    <strong>VALORANT (PC Match Achievements)</strong>
+                    <span class="small muted">Tracks match stats &amp; trophies safely via web API (zero game contact)</span>
+                  </div>
+                  <span id="acct-badge-valorant" class="badge muted">Not connected</span>
+                </summary>
+                <div class="account-card-body">
+                  <ol class="setup-steps">
+                    <li>
+                      <strong>Get a free HenrikDev API key:</strong> Create a free key via <code>docs.henrikdev.xyz</code> (Discord bot).
+                    </li>
+                    <li>
+                      <strong>Save &amp; connect:</strong>
+                      <form id="form-connect-valorant" class="account-step-form">
+                        <input id="input-valorant-key" name="valorant_api_key" type="password" autocomplete="off" class="input" placeholder="Paste your HenrikDev API key">
+                        <button type="submit" class="btn primary">Save &amp; Connect</button>
+                        <button type="button" id="btn-disconnect-valorant" class="btn hidden">Disconnect</button>
+                      </form>
+                    </li>
+                    <li>
+                      <strong>Enter your Riot ID &amp; sync:</strong>
+                      <form id="form-valorant-sync" class="stack sub-step">
+                        <div class="filters">
+                          <input id="val-name" name="name" class="input" placeholder="Riot Name" aria-label="VALORANT Riot Name">
+                          <input id="val-tag" name="tag" class="input" placeholder="Tag (no #)" aria-label="VALORANT Riot Tag">
+                          <select id="val-region" name="region" class="input compact-select" aria-label="VALORANT Region">
+                            <option value="eu">EU</option>
+                            <option value="na">NA</option>
+                            <option value="ap">AP</option>
+                            <option value="kr">KR</option>
+                            <option value="latam">LATAM</option>
+                            <option value="br">BR</option>
+                          </select>
+                          <button type="submit" id="btn-sync-valorant" class="btn primary">Sync VALORANT Matches</button>
+                        </div>
+                      </form>
+                    </li>
+                  </ol>
+                  <p id="valorant-info" class="muted small"></p>
+                </div>
+              </details>
+
+              <!-- 4. ZENLESS ZONE ZERO (HOYOLAB) -->
+              <details class="account-card" id="acct-card-hoyolab">
+                <summary class="account-card-head">
+                  <div class="account-card-meta">
+                    <strong>Zenless Zone Zero (HoYoLAB)</strong>
+                    <span class="small muted">Displays your Inter-Knot level, total in-game achievements, Agents &amp; Bangboos</span>
+                  </div>
+                  <span id="acct-badge-hoyolab" class="badge muted">Not connected</span>
+                </summary>
+                <div class="account-card-body">
+                  <ol class="setup-steps">
+                    <li>
+                      <strong>Copy your 2 HoYoLAB cookies:</strong> Sign in on <code>hoyolab.com</code>, press <code>F12</code> → <strong>Application</strong> → <strong>Cookies</strong> → copy the values of <code>ltuid_v2</code> and <code>ltoken_v2</code>.
+                    </li>
+                    <li>
+                      <strong>Save &amp; connect:</strong>
+                      <form id="form-connect-hoyolab" class="stack sub-step">
+                        <div class="filters">
+                          <input id="input-hoyolab-ltuid" name="hoyolab_ltuid" type="text" autocomplete="off" class="input" placeholder="HoYoLAB User ID (ltuid_v2)">
+                          <input id="input-hoyolab-ltoken" name="hoyolab_ltoken" type="password" autocomplete="off" class="input" placeholder="HoYoLAB Session Token (ltoken_v2)">
+                        </div>
+                        <div class="btn-row">
+                          <button type="submit" class="btn primary">Save &amp; Connect</button>
+                          <button type="button" id="btn-disconnect-hoyolab" class="btn hidden">Disconnect</button>
+                        </div>
+                      </form>
+                    </li>
+                    <li>
+                      <strong>Sync your Battle Chronicle:</strong>
+                      <div class="btn-row">
+                        <button type="button" id="btn-sync-hoyolab-zzz" class="btn primary">Sync ZZZ Summary</button>
+                      </div>
+                    </li>
+                  </ol>
+                  <p id="hoyolab-zzz-info" class="muted small"></p>
+                </div>
+              </details>
+
+              <!-- 5. RETROACHIEVEMENTS -->
+              <details class="account-card" id="acct-card-ra">
+                <summary class="account-card-head">
+                  <div class="account-card-meta">
+                    <strong>RetroAchievements</strong>
+                    <span class="small muted">Track classic console achievements (PS1, PS2, SNES, GBA, etc.)</span>
+                  </div>
+                  <span id="acct-badge-retroachievements" class="badge muted">Not connected</span>
+                </summary>
+                <div class="account-card-body">
+                  <ol class="setup-steps">
+                    <li>
+                      <strong>Get your Web API key:</strong> Sign in at <code>retroachievements.org</code>, open <strong>Settings → Keys</strong>, and copy your Web API Key.
+                    </li>
+                    <li>
+                      <strong>Save &amp; connect:</strong>
+                      <form id="form-connect-ra" class="account-step-form">
+                        <input id="input-ra-key" name="ra_api_key" type="password" autocomplete="off" class="input" placeholder="Paste your RetroAchievements Web API key">
+                        <button type="submit" class="btn primary">Save &amp; Connect</button>
+                        <button type="button" id="btn-disconnect-retroachievements" class="btn hidden">Disconnect</button>
+                      </form>
+                    </li>
+                  </ol>
+                  <p id="ra-connect-info" class="muted small"></p>
+                </div>
+              </details>
             </div>
           </section>
 
