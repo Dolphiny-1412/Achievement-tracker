@@ -110,9 +110,11 @@ from .icons import MIME_BY_EXT, cache_icons_for_database, is_safe_cached_relpath
 from .paths import is_portable
 from .playtime import (
     combine_game_playtime,
-    load_all_platform_playtime,
+    load_all_platform_playtime_with_synced,
+    local_seconds_after,
     set_game_platform_playtime,
     sync_psn_playtime,
+    sync_save_playtime,
     sync_steam_playtime,
 )
 from .settings import load_user_settings, save_user_settings
@@ -368,7 +370,7 @@ def build_summary(
     data_dir_resolved = icons_dir.parent.parent if icons_dir is not None else None
     user_settings = load_user_settings(data_dir_resolved) if data_dir_resolved is not None else None
     combine_pt = bool(user_settings.combine_platform_playtime) if user_settings is not None else True
-    platform_playtime_by_game = load_all_platform_playtime(conn)
+    platform_playtime_with_synced = load_all_platform_playtime_with_synced(conn)
 
     # Separate real visible games from non-game apps ('app') and user-hidden entries ('hidden=1')
     # so hidden games/apps never appear in counts, playtime, shelves, recap, or XP.
@@ -595,10 +597,18 @@ def build_summary(
         local_playtime = sum(
             _duration(r["started_at"], r["ended_at"] or r["last_seen_at"]) for r in rows
         )
+        g_pt_raw = platform_playtime_with_synced.get(gid, {})
+        g_pt_secs = {p: pair[0] for p, pair in g_pt_raw.items()}
+        g_pt_after = {
+            p: local_seconds_after(rows, pair[1])
+            for p, pair in g_pt_raw.items()
+            if pair[1]
+        }
         playtime, playtime_breakdown = combine_game_playtime(
             local_playtime,
-            platform_playtime_by_game.get(gid, {}),
+            g_pt_secs,
             combine=combine_pt,
+            local_after_sync=g_pt_after,
         )
         if not is_excluded:
             total += playtime
@@ -2958,10 +2968,20 @@ class DashboardHandler(BaseHTTPRequestHandler):
                         steam_local_games += 1
                         steam_local_new += s.newly_unlocked
 
-                    # 2. Combined Steam + PSN playtime
+                    # 2. Combined Steam + PSN + Save-file playtime (strictly monotonic, never drops)
                     pt_steam = sync_steam_playtime(
                         conn, api_key=steam_key, data_dir=data_dir, clock=self.server.clock
                     )
+                    pt_save_hours = 0.0
+                    try:
+                        pt_save = sync_save_playtime(
+                            conn,
+                            search_roots=[] if "PYTEST_CURRENT_TEST" in os.environ else None,
+                            clock=self.server.clock,
+                        )
+                        pt_save_hours = pt_save.total_hours_synced
+                    except OSError:
+                        pass
                     pt_psn_hours = 0.0
                     if npsso:
                         try:
@@ -3029,6 +3049,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                             "steam_local_games": steam_local_games,
                             "steam_local_new": steam_local_new,
                             "playtime_steam_hours": round(pt_steam.total_hours_synced, 1),
+                            "playtime_save_hours": round(pt_save_hours, 1),
                             "playtime_psn_hours": round(pt_psn_hours, 1),
                             "rarity_updated": rarity_upd,
                             "metadata_updated": meta_upd,
@@ -3189,6 +3210,19 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     except OSError:
                         pass
 
+                    # 3.5. Monotonic save-file playtime check for this game (starts at save counter, never drops)
+                    save_playtime_updated = False
+                    try:
+                        pt_s = sync_save_playtime(
+                            conn,
+                            game_id=gid,
+                            search_roots=[] if "PYTEST_CURRENT_TEST" in os.environ else None,
+                            clock=self.server.clock,
+                        )
+                        save_playtime_updated = pt_s.games_updated > 0
+                    except OSError:
+                        pass
+
                     # 4. Unlock guides & missable flags if this game has achievements missing guides
                     missing_guides = conn.execute(
                         "SELECT 1 FROM achievements WHERE game_id = ? AND coalesce(trim(how_to_earn), '') = '' LIMIT 1",
@@ -3261,6 +3295,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                             "game_name": gname,
                             "newly_unlocked": newly_unlocked,
                             "save_files_synced": save_files_synced,
+                            "save_playtime_updated": save_playtime_updated,
                             "steam_definitions": steam_defs,
                             "psn_definitions": psn_defs,
                             "guides_matched": guides_matched,
@@ -3305,6 +3340,11 @@ class DashboardHandler(BaseHTTPRequestHandler):
                         data_dir=data_dir,
                         clock=self.server.clock,
                     )
+                    save_res = sync_save_playtime(
+                        conn,
+                        search_roots=[] if "PYTEST_CURRENT_TEST" in os.environ else None,
+                        clock=self.server.clock,
+                    )
                     psn_games = 0
                     psn_hours = 0.0
                     npsso = resolve_secret("psn_npsso") or ""
@@ -3326,6 +3366,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
                             "ok": True,
                             "steam_games": steam_res.games_updated,
                             "steam_hours": steam_res.total_hours_synced,
+                            "save_games": save_res.games_updated,
+                            "save_hours": save_res.total_hours_synced,
                             "psn_games": psn_games,
                             "psn_hours": psn_hours,
                         },

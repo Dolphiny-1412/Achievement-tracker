@@ -406,3 +406,82 @@ def test_sync_psn_trophy_groups_for_database(tmp_path: Path, clock) -> None:
         assert rows["psn_NPWR41929_00_2"] == ("001", "Tour de Inferno", 1)
     finally:
         conn.close()
+
+
+def test_save_file_playtime_seeds_counter_and_never_goes_down(tmp_path: Path) -> None:
+    from datetime import datetime, timezone
+
+    from achievement_tracker.playtime import (
+        extract_playtime_from_save_file,
+        sync_save_playtime,
+    )
+    from achievement_tracker.registry import add_executable
+    from achievement_tracker.server import build_summary
+
+    # 1. Self-describing JSON, INI, XML (Stardew millisecondsPlayed), and HH:MM:SS formats
+    f_json = tmp_path / "slot0.json"
+    f_json.write_text(json.dumps({"profile": {"playTime": 36000}}), encoding="utf-8")
+    assert extract_playtime_from_save_file(f_json) == 36000.0
+
+    f_xml = tmp_path / "SaveGameInfo"
+    f_xml.write_text("<Farmer><millisecondsPlayed>7200000</millisecondsPlayed></Farmer>", encoding="utf-8")
+    assert extract_playtime_from_save_file(f_xml) == 7200.0
+
+    f_ini = tmp_path / "save.ini"
+    f_ini.write_text("[Save]\nTotalPlayTime=12:30:00\n", encoding="utf-8")
+    assert extract_playtime_from_save_file(f_ini) == 12.5 * 3600.0
+
+    # Reject absurd Unix timestamps so timestamps are never mistaken for playtime
+    f_ts = tmp_path / "bad.json"
+    f_ts.write_text(json.dumps({"playtime": 1700000000}), encoding="utf-8")
+    assert extract_playtime_from_save_file(f_ts) is None
+
+    # 2. End-to-end monotonic counter: starts at save file (10h), ticks up with live session (+30m = 10.5h),
+    #    and NEVER goes down even if the save file is reset to 1h or deleted!
+    save_root = tmp_path / "AppData"
+    g_save_dir = save_root / "MomoGames" / "FlipWitch"
+    g_save_dir.mkdir(parents=True)
+    save_file = g_save_dir / "player_0.fun"
+    save_file.write_text(json.dumps({"playtime_seconds": 36000}), encoding="utf-8")  # 10h 00m
+
+    db_path = tmp_path / "save_pt.db"
+    conn = open_database(db_path)
+    try:
+        t0 = datetime(2026, 6, 10, 10, 0, 0, tzinfo=timezone.utc)
+        gid = add_game(conn, "FlipWitch", clock=lambda: t0)
+        add_executable(conn, gid, process_name="FlipWitch.exe", clock=lambda: t0)
+
+        # Initial save sync at 10:00 -> counter starts at 10h (36000s)
+        res1 = sync_save_playtime(conn, search_roots=[save_root], clock=lambda: t0)
+        assert res1.games_updated == 1
+        s1 = build_summary(conn, clock=lambda: t0)
+        assert s1["games"][0]["playtime_seconds"] == 36000.0
+
+        # Player plays a 30-minute session AFTER 10:00 (10:10 -> 10:40) -> counter ticks UP to 10h 30m (37800s)!
+        conn.execute(
+            "INSERT INTO sessions (game_id, started_at, ended_at, last_seen_at, end_reason) "
+            "VALUES (?, '2026-06-10T10:10:00.000Z', '2026-06-10T10:40:00.000Z', '2026-06-10T10:40:00.000Z', 'process_exit')",
+            (gid,),
+        )
+        conn.commit()
+        t1 = datetime(2026, 6, 10, 11, 0, 0, tzinfo=timezone.utc)
+        s2 = build_summary(conn, clock=lambda: t1)
+        assert s2["games"][0]["playtime_seconds"] == 37800.0
+
+        # Save file gets reset to 1h (3600s) — re-sync MUST NOT lower counter!
+        save_file.write_text(json.dumps({"playtime_seconds": 3600}), encoding="utf-8")
+        res2 = sync_save_playtime(conn, search_roots=[save_root], clock=lambda: t1)
+        assert res2.games_updated == 0
+        s3 = build_summary(conn, clock=lambda: t1)
+        assert s3["games"][0]["playtime_seconds"] == 37800.0
+
+        # Save file increases to 15h (54000s) after offline play -> counter smoothly rises to 15h!
+        save_file.write_text(json.dumps({"playtime_seconds": 54000}), encoding="utf-8")
+        t2 = datetime(2026, 6, 10, 18, 0, 0, tzinfo=timezone.utc)
+        res3 = sync_save_playtime(conn, search_roots=[save_root], clock=lambda: t2)
+        assert res3.games_updated == 1
+        s4 = build_summary(conn, clock=lambda: t2)
+        assert s4["games"][0]["playtime_seconds"] == 54000.0
+    finally:
+        conn.close()
+

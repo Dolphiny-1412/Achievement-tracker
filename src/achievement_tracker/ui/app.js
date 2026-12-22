@@ -1161,6 +1161,7 @@ function renderGameHero() {
       xbox: "Xbox",
       gog: "GOG",
       switch: "Switch",
+      save: "Save file",
       pc_local: "PC (local)",
       pc: "PC",
       other: "Other",
@@ -3169,6 +3170,7 @@ function wireEvents() {
         const parts = [];
         if (res.newly_unlocked > 0) parts.push(`${res.newly_unlocked} newly unlocked`);
         if (res.save_files_synced > 0) parts.push(`${res.save_files_synced} save file(s) synced`);
+        if (res.save_playtime_updated) parts.push("save playtime synced");
         if (res.steam_definitions > 0) parts.push(`${res.steam_definitions} Steam achievements`);
         if (res.psn_definitions > 0) parts.push(`${res.psn_definitions} PSN trophies`);
         if (res.guides_matched > 0) parts.push(`${res.guides_matched} guides`);
