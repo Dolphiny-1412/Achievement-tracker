@@ -763,7 +763,17 @@ _ACHIEVEMENT_FILENAMES: dict[str, str] = {
     "achievements.ini": "ini_map",
     "achievements.txt": "txt_lines",
 }
-_INSTALL_SUBDIR_HINTS: tuple[str, ...] = ("", "stats", "settings", "saves", "save", "local", "remote", "steam_settings")
+_INSTALL_SUBDIR_HINTS: tuple[str, ...] = (
+    "",
+    "stats",
+    "settings",
+    "saves",
+    "save",
+    "local",
+    "remote",
+    "steam_settings",
+    "steamdata",
+)
 
 
 def _find_achievement_file_in_dir(base_dir: Path, *, max_depth: int = 2) -> tuple[Path, str] | None:
@@ -870,6 +880,16 @@ def discover_install_dir_achievement_files(
         base = Path(raw_dir)
         hit = _find_achievement_file_in_dir(base, max_depth=2)
         if hit is None:
+            # Handle nested archive layouts like Games/<Title>/<Title>/SteamData/achievements.json
+            try:
+                for child in sorted(base.iterdir(), key=lambda p: p.name.lower())[:12]:
+                    if child.is_dir() and not child.name.startswith("."):
+                        hit = _find_achievement_file_in_dir(child, max_depth=2)
+                        if hit is not None:
+                            break
+            except OSError:
+                pass
+        if hit is None:
             continue
         cand, fmt = hit
         try:
@@ -938,6 +958,7 @@ def default_achievement_search_roots() -> list[Path]:
     if pub:
         cands.append(Path(pub) / "Documents")
     home = Path.home()
+    cands.append(home / "AppData" / "LocalLow")
     cands.append(home / "Documents")
     cands.append(home / "Saved Games")
     out: list[Path] = []
