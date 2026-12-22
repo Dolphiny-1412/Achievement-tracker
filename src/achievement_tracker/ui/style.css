@@ -1560,6 +1560,17 @@ tr:last-child td { border-bottom: none; }
 }
 .suggest-info { min-width: 0; flex: 1; }
 .sub-form { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line); }
+.toggle-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  cursor: pointer;
+  line-height: 1.4;
+}
+.toggle-row input[type="checkbox"] {
+  margin-top: 3px;
+  flex-shrink: 0;
+}
 
 .ach-card.spoiler-masked {
   border-style: dashed;
