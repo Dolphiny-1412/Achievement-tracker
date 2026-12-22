@@ -19,7 +19,6 @@
             <h1 class="brand-title">Achievement Tracker</h1>
             <div class="brand-sub">
               <span id="live-pill" class="pill muted">Idle</span>
-              <span id="mode-pill" class="pill">Mode: -</span>
             </div>
           </div>
         </div>
@@ -123,7 +122,7 @@
                 <span class="xp-rank" id="xp-rank">Explorer</span>
                 <span class="badge xp-pill" id="xp-total">0 XP</span>
                 <span class="badge muted" id="xp-mastery">0 Mastered</span>
-                <button type="button" id="btn-export-card" class="btn btn-tiny xp-card-btn">Share Trophy Card (PNG)</button>
+                <button type="button" id="btn-export-card" class="btn btn-tiny xp-card-btn">Share Trophy Card</button>
               </div>
               <div class="xp-bar-track"><div class="xp-bar-fill" id="xp-bar-fill"></div></div>
               <div class="small muted" id="xp-next-note">0 / 150 XP to Level 2</div>
@@ -195,7 +194,7 @@
                 <button type="button" id="btn-recap-month" class="chip active">This Month</button>
                 <button type="button" id="btn-recap-year" class="chip">This Year</button>
               </div>
-              <button type="button" id="btn-export-recap" class="btn small-btn primary">Share Recap Card (PNG)</button>
+              <button type="button" id="btn-export-recap" class="btn small-btn primary">Share Recap Card</button>
             </div>
           </div>
           <div id="recap-stats" class="recap-kpis"></div>
@@ -209,20 +208,6 @@
               <div id="recap-rarest" class="recap-rarest-box"></div>
             </div>
           </div>
-        </section>
-
-        <section class="detect-bar panel-glass">
-          <div class="section-head">
-            <div>
-              <h2 class="compact-title">Detect running games</h2>
-              <p class="muted small">Spots unregistered games running from Steam or a custom games folder.</p>
-            </div>
-            <div class="filters">
-              <input id="extra-games-folder" type="text" class="input" placeholder="Extra games folder (e.g. D:\Games)" aria-label="Extra games folder">
-              <button type="button" id="btn-detect-running" class="btn primary">Detect Running Games</button>
-            </div>
-          </div>
-          <div id="running-suggestions" class="suggest-list"></div>
         </section>
 
         <section class="panel-glass">
@@ -246,7 +231,7 @@
           <div class="table-wrap">
             <table>
               <thead>
-                <tr><th>Game</th><th>Started</th><th>Ended</th><th>Duration</th><th>End reason</th></tr>
+                <tr><th>Game</th><th>Started</th><th>Ended</th><th>Duration</th></tr>
               </thead>
               <tbody id="sessions"></tbody>
             </table>
@@ -293,15 +278,15 @@
               <option value="on_hold">On Hold</option>
               <option value="dropped">Dropped</option>
             </select>
-            <button type="button" id="btn-hero-sync-psn" class="btn">Fetch PSN Trophies</button>
-            <button type="button" id="btn-hero-sync-steam" class="btn">Fetch Steam Achievements</button>
-            <button type="button" id="btn-hero-fetch-guide" class="btn">Fetch Unlock Guide</button>
-            <button type="button" id="btn-hero-link-file" class="btn">Link Achievement File</button>
-            <button type="button" id="btn-hero-set-icon" class="btn">Set Cover Icon</button>
+            <button type="button" id="btn-hero-sync-psn" class="btn">Sync PSN Trophies</button>
+            <button type="button" id="btn-hero-sync-steam" class="btn">Sync Steam List</button>
+            <button type="button" id="btn-hero-fetch-guide" class="btn">Load Unlock Guide</button>
+            <button type="button" id="btn-hero-link-file" class="btn">Link Save File</button>
+            <button type="button" id="btn-hero-set-icon" class="btn">Change Cover</button>
             <input type="file" id="hero-icon-file" class="hidden" accept="image/png,image/jpeg,image/webp,image/gif" aria-label="Choose custom cover icon">
             <button type="button" id="btn-hero-category" class="btn">Mark as App</button>
             <button type="button" id="btn-hero-hide" class="btn">Hide Game</button>
-            <button type="button" id="btn-hero-all" class="btn">All Games</button>
+            <button type="button" id="btn-hero-all" class="btn">← All Games</button>
           </div>
         </section>
 
@@ -327,10 +312,10 @@
             <label class="small muted">Source
               <select id="ach-source-filter" class="input">
                 <option value="all">All sources</option>
-                <option value="platform_import">Platform Import (Steam / PSN / GOG)</option>
-                <option value="game_connector">Game Connector / Watched Files</option>
-                <option value="emulator">Emulator (shadPS4 / RPCS3 / RA)</option>
-                <option value="tracker_manual">Manual (Self-Reported)</option>
+                <option value="platform_import">Official Platforms</option>
+                <option value="game_connector">Local Save Files</option>
+                <option value="emulator">Emulators</option>
+                <option value="tracker_manual">Manual Unlocks</option>
               </select>
             </label>
             <label class="small muted">Status
@@ -349,11 +334,11 @@
                 <option value="bronze">Bronze</option>
               </select>
             </label>
-            <label class="small muted">Visibility
+            <label class="small muted">Type
               <select id="ach-hidden-filter" class="input">
-                <option value="all">All visibility</option>
-                <option value="hidden">Hidden only</option>
-                <option value="visible">Non-hidden</option>
+                <option value="all">All types</option>
+                <option value="hidden">Hidden / Secret only</option>
+                <option value="visible">Standard only</option>
                 <option value="missable">Missable only</option>
               </select>
             </label>
@@ -368,7 +353,7 @@
                 <option value="locked">Locked first</option>
               </select>
             </label>
-            <button type="button" id="btn-toggle-hidden-spoilers" class="btn small-btn" aria-pressed="false" title="Show or hide spoilers for locked hidden achievements">Show Hidden Spoilers</button>
+            <button type="button" id="btn-toggle-hidden-spoilers" class="btn small-btn" aria-pressed="false" title="Show or hide spoilers for locked hidden achievements">Reveal Hidden</button>
           </div>
         </section>
 
@@ -388,8 +373,8 @@
       <div id="tab-manage" class="tab-panel hidden">
         <div class="manage-grid">
           <section class="panel">
-            <h2>Scan &amp; Register Games</h2>
-            <p class="muted small">Offline auto-discovery for Steam, Epic, Xbox / Game Pass, Ubisoft Connect, Battle.net, GOG, Riot, and custom folders — no internet needed.</p>
+            <h2>Find Your Games</h2>
+            <p class="muted small">Automatically discovers installed PC games from your launchers or any custom folder — 100% offline.</p>
             <form id="form-scan-library" class="stack">
               <div class="check-row">
                 <label class="inline-check"><input type="checkbox" name="steam" checked> Steam</label>
@@ -404,128 +389,73 @@
                 <input name="folder" id="scan-custom-folder" class="input" placeholder="e.g. D:\Games">
               </label>
               <div class="btn-row">
-                <button type="button" id="btn-scan-preview" class="btn">Preview Scan</button>
-                <button type="submit" class="btn primary">Scan &amp; Register</button>
+                <button type="submit" class="btn primary">Scan for Games</button>
               </div>
               <p id="scan-info" class="muted small"></p>
             </form>
+            <div class="stack sub-form">
+              <div class="small"><strong>Add a Currently Running Game</strong></div>
+              <div class="filters">
+                <input id="extra-games-folder" type="text" class="input" placeholder="Extra games folder (optional)" aria-label="Extra games folder">
+                <button type="button" id="btn-detect-running" class="btn">Detect Running Game</button>
+              </div>
+              <div id="running-suggestions" class="suggest-list"></div>
+            </div>
           </section>
 
           <section class="panel">
-            <h2>Offline Steam Sync &amp; Icons</h2>
-            <p class="muted small">Reads Steam's local <code>appcache\stats</code> offline (no API key, works on Private profiles) and extracts local game icons.</p>
+            <h2>Sync Achievements &amp; Artwork</h2>
+            <p class="muted small">Import your Steam achievements offline (works even on private profiles) and keep icons, rarity, and playtime up to date.</p>
             <div class="stack">
-              <button type="button" id="btn-steam-local" class="btn primary">Sync Local Steam Achievements (Keyless)</button>
-              <button type="button" id="btn-match-catalog" class="btn">Find Missing Achievement Lists (Steam Catalog)</button>
-              <button type="button" id="btn-sync-rarity" class="btn">Sync Global Rarity (%)</button>
-              <button type="button" id="btn-sync-metadata" class="btn">Sync Hidden Flags &amp; Descriptions</button>
-              <button type="button" id="btn-sync-playtime" class="btn">Sync Combined Playtime (Steam + PSN)</button>
-              <button type="button" id="btn-sync-game-icons" class="btn">Sync Game Icons (.exe / Steam / PSN)</button>
-              <button type="button" id="btn-sync-icons" class="btn">Cache All Missing Achievement Icons</button>
+              <button type="button" id="btn-steam-local" class="btn primary">Import Steam Achievements (Offline)</button>
+              <button type="button" id="btn-match-catalog" class="btn">Find Missing Steam Lists</button>
+              <button type="button" id="btn-sync-rarity" class="btn">Update Global Unlock Rates (%)</button>
+              <button type="button" id="btn-sync-metadata" class="btn">Refresh Descriptions &amp; DLC Groups</button>
+              <button type="button" id="btn-sync-playtime" class="btn">Sync Steam &amp; PSN Playtime</button>
+              <button type="button" id="btn-sync-game-icons" class="btn">Refresh Game Cover Art</button>
+              <button type="button" id="btn-sync-icons" class="btn">Download Missing Icons</button>
               <p id="sync-info" class="muted small"></p>
             </div>
           </section>
 
           <section class="panel">
-            <h2>Watch Local Achievement File</h2>
-            <p class="muted small">Point at any standalone game's local JSON or INI achievement file. Unlocks are detected live (no launcher needed) and matched to real icons &amp; rarity.</p>
-            <form id="form-watch-file" class="stack">
-              <label>Game
-                <select name="game_id" id="watch-file-game" class="input" required></select>
-              </label>
-              <label>Achievement file path (.json, .ini, or .txt)
-                <input name="file_path" id="watch-file-path" class="input" required placeholder="e.g. C:\path\to\achievements.json">
-              </label>
-              <label>Format
-                <select name="format" id="watch-file-format" class="input">
-                  <option value="auto">Auto-detect (.json / .ini / .txt)</option>
-                  <option value="json_map">JSON map (json_map)</option>
-                  <option value="ini_map">INI sections (ini_map)</option>
-                  <option value="txt_lines">Text key list (txt_lines)</option>
-                </select>
-              </label>
-              <button type="submit" class="btn primary">Watch &amp; Sync Now</button>
-              <p id="watch-file-info" class="muted small"></p>
-            </form>
-            <div id="watcher-list" class="stack watcher-list"></div>
-          </section>
-
-          <section class="panel">
-            <h2>Watch Achievement Folder (by AppID)</h2>
-            <p class="muted small">Point at any parent folder containing <code>&lt;appid&gt;\achievements.json</code> (or <code>.ini</code>) subfolders to auto-link and live-watch all matching games in your library at once.</p>
+            <h2>Local Save Folders</h2>
+            <p class="muted small">Automatically finds local achievement folders on this PC and tracks new unlocks live while you play.</p>
             <form id="form-appid-dir" class="stack">
-              <label>Parent achievement folder
-                <input name="directory" id="appid-dir-path" class="input" required placeholder="e.g. C:\path\to\local_saves_root">
+              <label>Add a save folder manually (optional)
+                <input name="directory" id="appid-dir-path" class="input" required placeholder="e.g. C:\Users\Public\Documents\...">
               </label>
               <div class="btn-row">
-                <button type="submit" class="btn primary">Watch &amp; Sync Folder (by AppID)</button>
-                <button type="button" id="btn-auto-find-appid-dirs" class="btn">Auto-Find Achievement Folders</button>
+                <button type="button" id="btn-auto-find-appid-dirs" class="btn primary">Auto-Find Folders</button>
+                <button type="submit" class="btn">Add Folder</button>
               </div>
               <p id="appid-dir-info" class="muted small"></p>
             </form>
             <label class="toggle-row sub-form">
               <input type="checkbox" id="chk-scan-install-dirs">
-              <span class="small">Also watch local <code>achievements.json</code> / <code>.ini</code> / <code>.txt</code> inside each registered game's install folder</span>
+              <span class="small">Also check inside each game's install folder for local achievement files</span>
             </label>
             <div id="appid-dir-list" class="stack watcher-list"></div>
           </section>
 
           <section class="panel">
-            <h2>Spoiler-Free Hint Packs</h2>
-            <p class="muted small">Import or export portable JSON hint packs (Tier 1–3) for any game — completely offline.</p>
-            <div class="stack">
-              <label>Export hints for game
-                <select id="hint-export-game" class="input"></select>
-              </label>
-              <button type="button" id="btn-export-hints" class="btn">Download Hint Pack (.json)</button>
-              <label>Import hint pack (.json file)
-                <input type="file" id="hint-import-file" class="input" accept=".json,application/json">
-              </label>
-              <button type="button" id="btn-import-hints" class="btn primary">Import Selected Hint Pack</button>
-              <p id="hint-pack-info" class="muted small"></p>
-            </div>
-          </section>
-
-          <section class="panel">
-            <h2>Emulators &amp; GOG Galaxy</h2>
-            <p class="muted small">Import &amp; live-watch PS4 (<code>shadPS4</code>) and PS3 (<code>RPCS3</code>) trophy folders, or sync local GOG Galaxy achievements offline.</p>
-            <div class="stack">
-              <form id="form-shadps4" class="stack">
-                <label>shadPS4 folder (optional — blank auto-detects)
-                  <input name="directory" id="shadps4-dir" class="input" placeholder="e.g. C:\shadPS4\user\game_data">
-                </label>
-                <button type="submit" class="btn primary">Import &amp; Watch shadPS4 (PS4)</button>
-              </form>
-              <form id="form-rpcs3" class="stack">
-                <label>RPCS3 folder (contains dev_hdd0\home\...\trophy)
-                  <input name="directory" id="rpcs3-dir" class="input" required placeholder="e.g. D:\Emulators\RPCS3">
-                </label>
-                <button type="submit" class="btn">Import &amp; Watch RPCS3 (PS3)</button>
-              </form>
-              <button type="button" id="btn-gog-local" class="btn">Import Local GOG Galaxy (Keyless)</button>
-              <p id="emu-info" class="muted small"></p>
-              <div id="emu-watch-dirs" class="stack"></div>
-            </div>
-          </section>
-
-          <section class="panel">
-            <h2>Optional Plugins (Layer 3)</h2>
-            <p class="muted small">Read-only platform adapters are disabled by default. Secrets stay in Windows Credential Manager (never stored here).</p>
+            <h2>Connected Accounts</h2>
+            <p class="muted small">Optional read-only connections for PlayStation, Steam, VALORANT, RetroAchievements, and HoYoLAB. All keys stay securely in Windows Credential Manager.</p>
             <div id="plugin-list" class="stack"></div>
             <form id="form-psn-lookup" class="stack sub-form">
-              <label>PSN Auto-Lookup Profiles (optional, comma-separated Online IDs)
+              <label>PlayStation Auto-Match Profiles (optional Online IDs)
                 <input id="psn-lookup-handles" name="handles" class="input" placeholder="e.g. Optinooby, PowerPyx">
               </label>
-              <p class="muted small">Used alongside your own PSN account &amp; friends list when auto-resolving PSN trophies for games you played on PC.</p>
+              <p class="muted small">Helps match PlayStation trophy lists for games you play on PC.</p>
               <div class="btn-row">
-                <button type="submit" class="btn">Save PSN Lookup Profiles</button>
-                <button type="button" id="btn-match-psn-catalog" class="btn primary">Auto-Match PSN Trophies (Played Games)</button>
+                <button type="submit" class="btn">Save Profiles</button>
+                <button type="button" id="btn-match-psn-catalog" class="btn primary">Auto-Match PSN Trophies</button>
               </div>
               <p id="psn-lookup-info" class="muted small"></p>
             </form>
             <form id="form-valorant-sync" class="stack sub-form">
-              <div class="small"><strong>VALORANT PC Match Stats (Vanguard-Safe)</strong></div>
-              <p class="muted small">Enable the <code>valorant</code> plugin above and save a free HenrikDev key via <code>achievement-tracker secret set valorant_api_key</code>.</p>
+              <div class="small"><strong>VALORANT Match Sync</strong></div>
+              <p class="muted small">Enable VALORANT above and enter your Riot ID to track match achievements automatically.</p>
               <div class="filters">
                 <input id="val-name" name="name" class="input" placeholder="Riot Name" aria-label="VALORANT Riot Name">
                 <input id="val-tag" name="tag" class="input" placeholder="Tag (no #)" aria-label="VALORANT Riot Tag">
@@ -544,121 +474,180 @@
               <p id="valorant-info" class="muted small"></p>
             </form>
             <div class="stack sub-form">
-              <div class="small"><strong>Zenless Zone Zero Battle Chronicle (HoYoLAB · Read-Only)</strong></div>
-              <p class="muted small">Enable <code>hoyolab</code> above and save <code>hoyolab_ltuid</code> + <code>hoyolab_ltoken</code> in Windows Credential Manager to show your live Inter-Knot level &amp; total in-game ZZZ achievement count.</p>
+              <div class="small"><strong>Zenless Zone Zero (HoYoLAB)</strong></div>
+              <p class="muted small">Enable HoYoLAB above to display your live Inter-Knot level and total ZZZ achievement count.</p>
               <div class="btn-row">
-                <button type="button" id="btn-sync-hoyolab-zzz" class="btn">Sync ZZZ Battle Chronicle</button>
+                <button type="button" id="btn-sync-hoyolab-zzz" class="btn">Sync ZZZ Summary</button>
               </div>
               <p id="hoyolab-zzz-info" class="muted small"></p>
             </div>
           </section>
 
           <section class="panel">
-            <h2>Merge Duplicate Games</h2>
-            <p class="muted small">Combine two entries (e.g. PC + PSN editions) atomically without losing sessions, rules, or achievements.</p>
-            <form id="form-merge-games" class="stack">
-              <label>Duplicate game to merge FROM (will be removed)
-                <select name="source_id" id="merge-source-select" class="input" required></select>
-              </label>
-              <label>Target game to KEEP
-                <select name="target_id" id="merge-target-select" class="input" required></select>
-              </label>
-              <button type="submit" class="btn">Merge Games</button>
-            </form>
-          </section>
-
-          <section class="panel">
-            <h2>Add game manually</h2>
-            <p class="muted small">Provide at least one match rule (process name, executable path, or install folder).</p>
-            <form id="form-add-game" class="stack">
-              <label>Game title
-                <input name="name" class="input" required placeholder="e.g. Lethal Company">
-              </label>
-              <label>Process name (optional)
-                <input name="process_name" class="input" placeholder="e.g. Lethal Company.exe">
-              </label>
-              <label>Install folder (optional)
-                <input name="install_dir" class="input" placeholder="e.g. D:\Games\Lethal Company">
-              </label>
-              <label>Executable path (optional)
-                <input name="exe_path" class="input" placeholder="e.g. D:\Games\Lethal Company\Lethal Company.exe">
-              </label>
-              <label>Alias (optional)
-                <input name="alias" class="input" placeholder="e.g. LC">
-              </label>
-              <button type="submit" class="btn primary">Add Game</button>
-            </form>
-          </section>
-
-          <section class="panel">
-            <h2>Record manual achievement</h2>
-            <p class="muted small">Always recorded as <code>tracker_manual</code> / <code>self_reported</code> — never mixed with official imports.</p>
-            <form id="form-manual-ach" class="stack">
-              <label>Game (or Global)
-                <select name="game_id" id="manual-ach-game" class="input"></select>
-              </label>
-              <label>Achievement title
-                <input name="title" class="input" required placeholder="e.g. Beat Boss Without Taking Damage">
-              </label>
-              <label>Description (optional)
-                <input name="description" class="input" placeholder="Short note about what you achieved">
-              </label>
-              <button type="submit" class="btn primary">Record Manual Unlock</button>
-            </form>
-          </section>
-
-          <section class="panel">
-            <h2>Rename game</h2>
-            <p class="muted small">Renames display title without losing sessions, rules, or achievements.</p>
-            <form id="form-rename-game" class="stack">
-              <label>Game
-                <select name="game_id" id="rename-game-select" class="input" required></select>
-              </label>
-              <label>New title
-                <input name="new_name" class="input" required placeholder="New display name">
-              </label>
-              <button type="submit" class="btn">Rename Game</button>
-            </form>
-            <form id="form-platform-playtime" class="stack sub-form">
-              <div class="small"><strong>Add External Platform Playtime (e.g. Epic / Xbox)</strong></div>
-              <p class="muted small">Combine playtime from launchers that don't expose local playtime files (such as Epic Games for Fortnite).</p>
-              <label>Game
-                <select name="game_id" id="playtime-game-select" class="input" required></select>
-              </label>
-              <div class="filters">
-                <select name="platform" id="playtime-platform-select" class="input compact-select" aria-label="External platform">
-                  <option value="epic">Epic Games</option>
-                  <option value="xbox">Xbox</option>
-                  <option value="switch">Nintendo Switch</option>
-                  <option value="gog">GOG</option>
-                  <option value="psn">PlayStation (PSN)</option>
-                  <option value="steam">Steam</option>
-                </select>
-                <input name="hours" id="playtime-hours-input" type="number" min="0" step="0.5" class="input" required placeholder="Hours (e.g. 120.5)">
-              </div>
-              <button type="submit" class="btn">Save Platform Playtime</button>
-            </form>
-          </section>
-
-          <section class="panel">
-            <h2>Backup &amp; Maintenance</h2>
-            <p class="muted small">Uses SQLite's online backup API — safe to run while the monitor is active.</p>
+            <h2>Emulators &amp; GOG Galaxy</h2>
+            <p class="muted small">Import and live-track PS4 (shadPS4), PS3 (RPCS3), and GOG Galaxy achievements offline.</p>
             <div class="stack">
-              <button type="button" id="btn-backup" class="btn primary">Create Live Backup</button>
-              <button type="button" id="btn-classify-apps" class="btn">Auto-Classify Apps &amp; Launchers</button>
+              <form id="form-shadps4" class="stack">
+                <label>shadPS4 folder (optional — blank auto-detects)
+                  <input name="directory" id="shadps4-dir" class="input" placeholder="e.g. C:\shadPS4\user\game_data">
+                </label>
+                <button type="submit" class="btn primary">Import PS4 (shadPS4)</button>
+              </form>
+              <form id="form-rpcs3" class="stack">
+                <label>RPCS3 folder
+                  <input name="directory" id="rpcs3-dir" class="input" required placeholder="e.g. D:\Emulators\RPCS3">
+                </label>
+                <button type="submit" class="btn">Import PS3 (RPCS3)</button>
+              </form>
+              <button type="button" id="btn-gog-local" class="btn">Import GOG Galaxy Achievements</button>
+              <p id="emu-info" class="muted small"></p>
+              <div id="emu-watch-dirs" class="stack"></div>
+            </div>
+          </section>
+
+          <section class="panel">
+            <h2>Backup &amp; Startup</h2>
+            <p class="muted small">Save a backup of your profile, separate non-game apps, or run silently in the Windows system tray at startup.</p>
+            <div class="stack">
+              <button type="button" id="btn-backup" class="btn primary">Back Up My Data</button>
+              <button type="button" id="btn-classify-apps" class="btn">Separate Launchers &amp; Apps</button>
               <button type="button" id="btn-toggle-startup" class="btn">Start with Windows (System Tray)</button>
               <p id="startup-status-info" class="muted small"></p>
-              <div class="preview-tier-row">
-                <span class="small muted">Preview trophy fanfare:</span>
-                <button type="button" id="btn-test-bronze" class="btn btn-tiny">Bronze</button>
-                <button type="button" id="btn-test-silver" class="btn btn-tiny">Silver</button>
-                <button type="button" id="btn-test-gold" class="btn btn-tiny">Gold</button>
-                <button type="button" id="btn-test-platinum" class="btn btn-tiny primary">Platinum ★</button>
-              </div>
               <p id="backup-info" class="muted small"></p>
             </div>
           </section>
         </div>
+
+        <details class="advanced-tools">
+          <summary class="advanced-tools-summary">More Tools (Rename, Merge Duplicates, Manual Entries, Single Save File, Hint Packs)</summary>
+          <div class="manage-grid advanced-tools-grid">
+            <section class="panel">
+              <h2>Merge Duplicate Games</h2>
+              <p class="muted small">Combine two entries for the same game (for example PC + PlayStation) without losing sessions or achievements.</p>
+              <form id="form-merge-games" class="stack">
+                <label>Duplicate game to merge FROM (will be removed)
+                  <select name="source_id" id="merge-source-select" class="input" required></select>
+                </label>
+                <label>Target game to KEEP
+                  <select name="target_id" id="merge-target-select" class="input" required></select>
+                </label>
+                <button type="submit" class="btn">Merge Games</button>
+              </form>
+            </section>
+
+            <section class="panel">
+              <h2>Rename Game &amp; External Playtime</h2>
+              <p class="muted small">Rename a game title or add hours played on another launcher (such as Epic Games or Xbox).</p>
+              <form id="form-rename-game" class="stack">
+                <label>Game
+                  <select name="game_id" id="rename-game-select" class="input" required></select>
+                </label>
+                <label>New title
+                  <input name="new_name" class="input" required placeholder="New display name">
+                </label>
+                <button type="submit" class="btn">Rename Game</button>
+              </form>
+              <form id="form-platform-playtime" class="stack sub-form">
+                <div class="small"><strong>Add Playtime from Another Platform</strong></div>
+                <label>Game
+                  <select name="game_id" id="playtime-game-select" class="input" required></select>
+                </label>
+                <div class="filters">
+                  <select name="platform" id="playtime-platform-select" class="input compact-select" aria-label="External platform">
+                    <option value="epic">Epic Games</option>
+                    <option value="xbox">Xbox</option>
+                    <option value="switch">Nintendo Switch</option>
+                    <option value="gog">GOG</option>
+                    <option value="psn">PlayStation (PSN)</option>
+                    <option value="steam">Steam</option>
+                  </select>
+                  <input name="hours" id="playtime-hours-input" type="number" min="0" step="0.5" class="input" required placeholder="Hours (e.g. 120.5)">
+                </div>
+                <button type="submit" class="btn">Save Playtime</button>
+              </form>
+            </section>
+
+            <section class="panel">
+              <h2>Track a Single Save File</h2>
+              <p class="muted small">Link a specific game to an individual local achievement file (.json, .ini, or .txt).</p>
+              <form id="form-watch-file" class="stack">
+                <label>Game
+                  <select name="game_id" id="watch-file-game" class="input" required></select>
+                </label>
+                <label>File path
+                  <input name="file_path" id="watch-file-path" class="input" required placeholder="e.g. C:\path\to\achievements.json">
+                </label>
+                <label>File type
+                  <select name="format" id="watch-file-format" class="input">
+                    <option value="auto">Auto-detect (Recommended)</option>
+                    <option value="json_map">JSON file (.json)</option>
+                    <option value="ini_map">INI file (.ini)</option>
+                    <option value="txt_lines">Text list (.txt)</option>
+                  </select>
+                </label>
+                <button type="submit" class="btn primary">Track &amp; Sync File</button>
+                <p id="watch-file-info" class="muted small"></p>
+              </form>
+              <div id="watcher-list" class="stack watcher-list"></div>
+            </section>
+
+            <section class="panel">
+              <h2>Add Game Manually</h2>
+              <p class="muted small">Register a standalone game by its folder or executable name.</p>
+              <form id="form-add-game" class="stack">
+                <label>Game title
+                  <input name="name" class="input" required placeholder="e.g. Lethal Company">
+                </label>
+                <label>Executable name (optional)
+                  <input name="process_name" class="input" placeholder="e.g. Lethal Company.exe">
+                </label>
+                <label>Install folder (optional)
+                  <input name="install_dir" class="input" placeholder="e.g. D:\Games\Lethal Company">
+                </label>
+                <label>Executable path (optional)
+                  <input name="exe_path" class="input" placeholder="e.g. D:\Games\Lethal Company\Lethal Company.exe">
+                </label>
+                <label>Short nickname (optional)
+                  <input name="alias" class="input" placeholder="e.g. LC">
+                </label>
+                <button type="submit" class="btn primary">Add Game</button>
+              </form>
+            </section>
+
+            <section class="panel">
+              <h2>Add Custom Achievement</h2>
+              <p class="muted small">Log a personal milestone or self-imposed challenge (marked as manual, 0 XP).</p>
+              <form id="form-manual-ach" class="stack">
+                <label>Game (or Global)
+                  <select name="game_id" id="manual-ach-game" class="input"></select>
+                </label>
+                <label>Achievement title
+                  <input name="title" class="input" required placeholder="e.g. Beat Boss Without Taking Damage">
+                </label>
+                <label>Description (optional)
+                  <input name="description" class="input" placeholder="Short note about what you achieved">
+                </label>
+                <button type="submit" class="btn primary">Add Achievement</button>
+              </form>
+            </section>
+
+            <section class="panel">
+              <h2>Spoiler-Free Hint Packs</h2>
+              <p class="muted small">Share or import offline Tier 1–3 spoiler-free hint files for any game.</p>
+              <div class="stack">
+                <label>Export hints for game
+                  <select id="hint-export-game" class="input"></select>
+                </label>
+                <button type="button" id="btn-export-hints" class="btn">Download Hint Pack</button>
+                <label>Import hint pack (.json)
+                  <input type="file" id="hint-import-file" class="input" accept=".json,application/json">
+                </label>
+                <button type="button" id="btn-import-hints" class="btn primary">Import Hint Pack</button>
+                <p id="hint-pack-info" class="muted small"></p>
+              </div>
+            </section>
+          </div>
+        </details>
       </div>
 
       <!-- SETTINGS TAB (PER-USER PREFERENCES) -->
@@ -666,16 +655,16 @@
         <section class="panel-glass">
           <div class="section-head">
             <div>
-              <h2 class="compact-title">User Settings</h2>
-              <p class="muted small">Saved locally in <code>settings.json</code> (travels with your portable USB folder).</p>
+              <h2 class="compact-title">Settings</h2>
+              <p class="muted small">Your preferences are saved locally and travel with your portable folder.</p>
             </div>
           </div>
           <form id="form-user-settings" class="settings-grid">
             <div class="settings-card">
               <h3>Profile &amp; Display</h3>
               <div class="stack">
-                <label>Profile display name (optional — shown on Trophy Card PNG)
-                  <input id="set-profile-name" name="profile_name" class="input" maxlength="40" placeholder="e.g. Dolph">
+                <label>Profile display name (shown on Trophy &amp; Recap cards)
+                  <input id="set-profile-name" name="profile_name" class="input" maxlength="40" placeholder="e.g. PlayerOne">
                 </label>
                 <label>Dashboard theme
                   <select id="set-theme" name="theme" class="input">
@@ -773,7 +762,7 @@
         <div class="ach-modal-rarity-head">
           <span class="ach-modal-label">How to Earn / Unlock Details</span>
           <div class="modal-how-actions">
-            <button type="button" id="btn-modal-fetch-guide" class="btn btn-tiny">Fetch Guide</button>
+            <button type="button" id="btn-modal-fetch-guide" class="btn btn-tiny">Load Guide</button>
             <button type="button" id="btn-toggle-how-form" class="btn btn-tiny">Edit Note</button>
           </div>
         </div>

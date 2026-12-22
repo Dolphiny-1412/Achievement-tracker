@@ -817,7 +817,8 @@ function renderOverview() {
   const activeCount = summary.playing_now.length;
   const activeGameIds = new Set(summary.playing_now.map((p) => p.game_id));
 
-  document.getElementById("mode-pill").textContent = `Mode: ${summary.mode || "installed"}`;
+  const modePill = document.getElementById("mode-pill");
+  if (modePill) modePill.textContent = `Mode: ${summary.mode || "installed"}`;
   const livePill = document.getElementById("live-pill");
   if (activeCount > 0) {
     livePill.textContent = `Playing (${activeCount})`;
@@ -1010,13 +1011,12 @@ function renderOverview() {
       return row([
         s.name,
         fmtTime(s.started_at),
-        s.ended_at ? fmtTime(s.ended_at) : "(open)",
+        s.ended_at ? fmtTime(s.ended_at) : isLive ? "Playing now" : "—",
         fmtDuration(dur),
-        s.end_reason || (isLive ? "live" : ""),
       ]);
     });
     if (sessRows.length === 0) {
-      sessRows.push(row(["No sessions recorded yet", "", "", "", ""]));
+      sessRows.push(row(["No sessions recorded yet", "", "", ""]));
     }
     document.getElementById("sessions").replaceChildren(...sessRows);
     renderStrip(state.sessions.sessions);
@@ -1885,7 +1885,7 @@ function renderAchievementModal() {
               : `Credit: ${u.how_to_earn_source} (cached locally for offline viewing)`;
         } else {
           howSrcEl.textContent =
-            "Click Fetch Guide to check PowerPyx & Steam Community guides (with uploader credit + missable flags), or Edit Note to write your own.";
+            "Click Load Guide to look up walkthroughs (with uploader credit + missable flags), or Edit Note to write your own.";
         }
       }
       if (howInputEl) {
@@ -1921,7 +1921,7 @@ function renderAchievementModal() {
   const localEl = document.getElementById("ach-modal-local-rate");
 
   const localPct = isUnlocked ? 100 : 0;
-  localEl.textContent = `On this tracker: ${localPct}% (${isUnlocked ? "1 / 1" : "0 / 1"} local profile — local-only, no telemetry)`;
+  localEl.textContent = isUnlocked ? "Your profile: Unlocked" : "Your profile: Not unlocked yet";
 
   if (typeof u.rarity_percent === "number") {
     const pct = Math.max(0, Math.min(100, u.rarity_percent));
@@ -1930,13 +1930,13 @@ function renderAchievementModal() {
     pctEl.textContent = `${pct.toFixed(1)}% · ${tierLabel}`;
     fillEl.style.width = `${Math.max(2, Math.round(pct))}%`;
     fillEl.className = `progress-fill${pct < 15 ? " done" : ""}`;
-    noteEl.textContent = `${pct.toFixed(1)}% of players unlocked this achievement (cached global rate).`;
+    noteEl.textContent = `${pct.toFixed(1)}% of players unlocked this achievement.`;
   } else {
-    pctEl.textContent = `${localPct}% (Local)`;
+    pctEl.textContent = isUnlocked ? "Unlocked" : "Locked";
     fillEl.style.width = `${localPct}%`;
     fillEl.className = `progress-fill${isUnlocked ? " done" : ""}`;
     noteEl.textContent =
-      "No global unlock percentage synced for this achievement yet. Run \"Sync Global Rarity (%)\" in Manage & Sync if available.";
+      "No global unlock percentage synced yet. Use \"Update Global Unlock Rates (%)\" in Manage & Sync.";
   }
 
   // Metadata details grid
@@ -1947,11 +1947,19 @@ function renderAchievementModal() {
     cell.appendChild(el("span", val, "ach-modal-meta-val"));
     metaGrid.appendChild(cell);
   };
+  const VERIFICATION_LABELS = {
+    platform_verified: "Verified (Platform)",
+    connector_reported: "Verified (Local Save)",
+    rule_derived: "Auto-Earned",
+    self_reported: "Manual (0 XP)",
+  };
   metaGrid.replaceChildren();
   addCell("Status", isUnlocked ? "Unlocked" : "Locked");
   addCell("Unlocked At", isUnlocked && u.unlocked_at ? fmtTime(u.unlocked_at) : "—");
-  addCell("Verification", isUnlocked ? (u.verification_level || "—") : "Not yet unlocked");
-  if (u.key && !maskHidden) addCell("Achievement ID", u.key);
+  addCell(
+    "Verification",
+    isUnlocked ? (VERIFICATION_LABELS[u.verification_level] || "Verified") : "Not yet unlocked"
+  );
 
   // Footer action buttons
   const footer = document.getElementById("ach-modal-actions");
@@ -2233,7 +2241,7 @@ async function loadPluginsStatus() {
       );
       if (p.secret_name) {
         meta.appendChild(
-          el("span", p.secret_configured ? "Secret configured" : "Secret not set", "badge muted")
+          el("span", p.secret_configured ? "Key saved" : "Key not set", "badge muted")
         );
       }
       left.appendChild(meta);
@@ -2825,7 +2833,7 @@ async function refresh({ forceAchievements = false } = {}) {
     if (state.activeTab === "achievements" && (forceAchievements || unlocksChanged || !state.achievements)) {
       await fetchAchievements();
     }
-    status.textContent = `Synced ${new Date().toLocaleTimeString()} · local-only`;
+    status.textContent = `Updated ${new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`;
   } catch (err) {
     status.textContent = `Could not load data: ${err.message}`;
   }
@@ -3014,7 +3022,7 @@ function wireEvents() {
       showToast(err.message, false);
     } finally {
       btn.disabled = false;
-      btn.textContent = "Fetch PSN Trophies";
+      btn.textContent = "Sync PSN Trophies";
     }
   });
   document.getElementById("btn-hero-sync-steam").addEventListener("click", async (e) => {
@@ -3052,7 +3060,7 @@ function wireEvents() {
       showToast(err.message, false);
     } finally {
       btn.disabled = false;
-      btn.textContent = "Fetch Steam Achievements";
+      btn.textContent = "Sync Steam List";
     }
   });
   document.getElementById("btn-hero-fetch-guide").addEventListener("click", async (e) => {
@@ -3080,7 +3088,7 @@ function wireEvents() {
       showToast(err.message, false);
     } finally {
       btn.disabled = false;
-      btn.textContent = "Fetch Unlock Guide";
+      btn.textContent = "Load Unlock Guide";
     }
   });
   document.getElementById("btn-hero-link-file").addEventListener("click", async (e) => {
@@ -3305,7 +3313,7 @@ function wireEvents() {
         showToast(err.message, false);
       } finally {
         btnAutoFindAppid.disabled = false;
-        btnAutoFindAppid.textContent = "Auto-Find Achievement Folders";
+        btnAutoFindAppid.textContent = "Auto-Find Folders";
       }
     });
   }
@@ -3520,7 +3528,6 @@ function wireEvents() {
       showToast(err.message, false);
     }
   };
-  document.getElementById("btn-scan-preview").addEventListener("click", () => runLibraryScan(false));
   document.getElementById("form-scan-library").addEventListener("submit", (e) => {
     e.preventDefault();
     runLibraryScan(true);
@@ -3859,7 +3866,7 @@ function wireEvents() {
       e.target.reset();
       showToast(
         res.created
-          ? `Recorded manual achievement "${res.title}" (self_reported)`
+          ? `Added custom achievement "${res.title}".`
           : `Achievement "${res.title}" was already unlocked.`,
         true
       );
@@ -3867,59 +3874,6 @@ function wireEvents() {
     } catch (err) {
       showToast(err.message, false);
     }
-  });
-
-  document.getElementById("btn-test-bronze").addEventListener("click", () => {
-    enqueueUnlockPopup({
-      title: "First Steps in the Frontier",
-      game_name: "Starfall Outpost",
-      description: "Bronze trophy unlocked — warm bell chime.",
-      source: "platform_import",
-      platforms: ["psn", "steam"],
-      platform: "psn",
-      grade: "bronze",
-      xp: 15,
-      icon: null,
-    });
-  });
-  document.getElementById("btn-test-silver").addEventListener("click", () => {
-    enqueueUnlockPopup({
-      title: "Relic Cartographer",
-      game_name: "Starfall Outpost",
-      description: "Silver trophy unlocked — crisp 3-note arpeggio.",
-      source: "platform_import",
-      platforms: ["psn", "steam"],
-      platform: "psn",
-      grade: "silver",
-      xp: 60,
-      icon: null,
-    });
-  });
-  document.getElementById("btn-test-gold").addEventListener("click", () => {
-    enqueueUnlockPopup({
-      title: "Orbital Relay Restored",
-      game_name: "Starfall Outpost",
-      description: "Gold trophy unlocked — triumphant 4-note fanfare with metallic sheen.",
-      source: "platform_import",
-      platforms: ["psn", "steam"],
-      platform: "psn",
-      grade: "gold",
-      xp: 270,
-      icon: null,
-    });
-  });
-  document.getElementById("btn-test-platinum").addEventListener("click", () => {
-    enqueueUnlockPopup({
-      title: "Master of the Starfall",
-      game_name: "Starfall Outpost",
-      description: "Every single achievement conquered — 100% Game Mastery achieved!",
-      source: "platform_import",
-      platforms: ["psn", "steam"],
-      platform: "psn",
-      grade: "platinum",
-      xp: 900,
-      icon: null,
-    });
   });
 
   document.getElementById("ach-modal-close").addEventListener("click", closeAchievementModal);
@@ -3939,7 +3893,7 @@ function wireEvents() {
     const btn = e.currentTarget;
     btn.classList.toggle("active", state.showAllHidden);
     btn.setAttribute("aria-pressed", String(state.showAllHidden));
-    btn.textContent = state.showAllHidden ? "Hide Hidden Spoilers" : "Show Hidden Spoilers";
+    btn.textContent = state.showAllHidden ? "Hide Spoilers" : "Reveal Hidden";
     renderAchievements();
     if (state.modalAch) renderAchievementModal();
   });
@@ -4001,7 +3955,7 @@ function wireEvents() {
       showToast(err.message, false);
     } finally {
       btn.disabled = false;
-      btn.textContent = "Fetch Guide";
+      btn.textContent = "Load Guide";
     }
   });
   document.getElementById("form-modal-how").addEventListener("submit", async (e) => {
@@ -4167,7 +4121,7 @@ function wireEvents() {
         showToast(err.message, false);
       } finally {
         btnSyncHoyo.disabled = false;
-        btnSyncHoyo.textContent = "Sync ZZZ Battle Chronicle";
+        btnSyncHoyo.textContent = "Sync ZZZ Summary";
       }
     });
   }

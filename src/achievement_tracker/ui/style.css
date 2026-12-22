@@ -1364,6 +1364,42 @@ tr:last-child td { border-bottom: none; }
   grid-template-columns: repeat(auto-fit, minmax(310px, 1fr));
   gap: 14px;
 }
+.advanced-tools {
+  margin-top: 16px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--panel);
+  padding: 12px 14px;
+}
+.advanced-tools-summary {
+  cursor: pointer;
+  font-weight: 600;
+  font-size: 0.92rem;
+  color: var(--muted);
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.advanced-tools-summary::-webkit-details-marker {
+  display: none;
+}
+.advanced-tools-summary::after {
+  content: "+";
+  font-size: 1.1rem;
+  font-weight: 700;
+  color: var(--accent);
+}
+.advanced-tools[open] .advanced-tools-summary {
+  color: var(--text);
+  margin-bottom: 14px;
+}
+.advanced-tools[open] .advanced-tools-summary::after {
+  content: "−";
+}
+.advanced-tools-grid {
+  margin-top: 4px;
+}
 .panel {
   background: var(--panel);
   border: 1px solid var(--line);
