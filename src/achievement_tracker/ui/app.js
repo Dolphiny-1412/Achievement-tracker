@@ -3874,6 +3874,7 @@ function wireEvents() {
       try {
         const res = await postAction("/api/actions/sync-all", {});
         const parts = [];
+        if (res.local_saves_new > 0) parts.push(`${res.local_saves_new} new local save unlock(s)`);
         if (res.steam_local_new > 0) parts.push(`${res.steam_local_new} new Steam unlock(s)`);
         if (res.playtime_steam_hours > 0 || res.playtime_psn_hours > 0) {
           parts.push(`playtime synced`);

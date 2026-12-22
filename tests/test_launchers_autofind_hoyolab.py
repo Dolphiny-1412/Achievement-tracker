@@ -745,3 +745,56 @@ def test_unlink_wrong_store_match_clears_data_and_prevents_rematch(tmp_path: Pat
         conn.close()
 
 
+def test_nested_local_appid_detection_and_offline_save_sync(tmp_path: Path) -> None:
+    from achievement_tracker.discovery import _read_local_steam_appid
+    from achievement_tracker.watchers import sync_appid_directory
+
+    # 1. Nested steam_appid.txt (e.g. Game/steam_appid.txt) detected offline
+    g1_dir = tmp_path / "Elden Ring"
+    (g1_dir / "Game").mkdir(parents=True)
+    (g1_dir / "Game" / "steam_appid.txt").write_text("1245620\n", encoding="utf-8")
+    assert _read_local_steam_appid(g1_dir) == "1245620"
+
+    # 2. Small .ini AppId= and RealAppId= (preferring RealAppId over Spacewar 480) + Unity *_Data/Plugins
+    g2_dir = tmp_path / "Split Fiction"
+    (g2_dir / "Binaries" / "Win64").mkdir(parents=True)
+    (g2_dir / "Binaries" / "Win64" / "config.ini").write_text(
+        "[Settings]\nAppId=480\nRealAppId=2001120\n", encoding="utf-8"
+    )
+    assert _read_local_steam_appid(g2_dir) == "2001120"
+
+    g3_dir = tmp_path / "Cuphead"
+    (g3_dir / "Cuphead" / "Cuphead_Data" / "Plugins").mkdir(parents=True)
+    (g3_dir / "Cuphead" / "Cuphead_Data" / "Plugins" / "settings.ini").write_text(
+        "[Game]\nAppId=268910\n", encoding="utf-8"
+    )
+    assert _read_local_steam_appid(g3_dir) == "268910"
+
+    g_spacewar = tmp_path / "SpacewarMod"
+    g_spacewar.mkdir()
+    (g_spacewar / "steam_appid.txt").write_text("480\n", encoding="utf-8")
+    assert _read_local_steam_appid(g_spacewar) is None
+
+    # 3. sync_appid_directory links unlinked game offline and imports wrapped JSON saves!
+    saves_root = tmp_path / "LocalSaves"
+    (saves_root / "1245620").mkdir(parents=True)
+    (saves_root / "1245620" / "achievements.json").write_text(
+        json.dumps({"achievements": {"ACH_MARGIT": {"earned": True, "earned_time": 1700000000}}}),
+        encoding="utf-8",
+    )
+
+    db_path = tmp_path / "nested_appid.db"
+    conn = open_database(db_path)
+    try:
+        gid = add_game(conn, "Elden Ring")
+        add_executable(conn, gid, install_dir=str(g1_dir))
+        synced = sync_appid_directory(conn, saves_root)
+        assert len(synced) == 1
+        assert synced[0][0] == gid
+        assert synced[0][2] == "1245620"
+        assert synced[0][3].newly_unlocked == 1
+    finally:
+        conn.close()
+
+
+

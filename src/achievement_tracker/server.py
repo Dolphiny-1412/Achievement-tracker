@@ -24,6 +24,7 @@ import base64
 import binascii
 import hmac
 import json
+import os
 import re
 import secrets
 import sqlite3
@@ -171,6 +172,7 @@ from .watchers import (
     browse_folder_dialog,
     discover_appid_achievement_files,
     find_achievement_files_for_game,
+    link_local_steam_appids,
     load_watcher_config,
     save_watcher_config,
     sync_appid_directory,
@@ -2879,6 +2881,57 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     steam_key = resolve_secret("steam_api_key", store=store)
                     npsso = resolve_secret("psn_npsso", store=store) or ""
 
+                    # 0. Offline local AppID linking + all local achievement save folders/files
+                    try:
+                        link_local_steam_appids(conn, clock=self.server.clock)
+                    except OSError:
+                        pass
+                    local_saves_new = 0
+                    try:
+                        wcfg = load_watcher_config(data_dir)
+                        appid_dirs = list(wcfg.appid_dirs)
+                        if not appid_dirs and "PYTEST_CURRENT_TEST" not in os.environ:
+                            discovered_dirs = auto_discover_appid_directories(
+                                conn, include_unlinked=True
+                            )
+                            if discovered_dirs:
+                                appid_dirs = [p for p, _cnt in discovered_dirs]
+                                save_watcher_config(
+                                    data_dir,
+                                    WatcherConfig(
+                                        shadps4_dirs=wcfg.shadps4_dirs,
+                                        rpcs3_dirs=wcfg.rpcs3_dirs,
+                                        appid_dirs=tuple(appid_dirs),
+                                        file_watchers=wcfg.file_watchers,
+                                        scan_install_dirs=wcfg.scan_install_dirs,
+                                    ),
+                                )
+                        for fw in wcfg.file_watchers:
+                            try:
+                                synced = sync_file_watch_spec(conn, fw, clock=self.server.clock)
+                                if synced is not None:
+                                    local_saves_new += synced[2].newly_unlocked
+                            except (OSError, WatcherConfigError, UnknownGameError):
+                                continue
+                        for adir in appid_dirs:
+                            try:
+                                for _gid, _gn, _aid, ssum in sync_appid_directory(
+                                    conn, adir, clock=self.server.clock, link_local=False
+                                ):
+                                    local_saves_new += ssum.newly_unlocked
+                            except (OSError, WatcherConfigError):
+                                continue
+                        if wcfg.scan_install_dirs:
+                            try:
+                                for _gid, _gn, ssum in sync_install_dir_achievements(
+                                    conn, clock=self.server.clock
+                                ):
+                                    local_saves_new += ssum.newly_unlocked
+                            except OSError:
+                                pass
+                    except (OSError, WatcherConfigError):
+                        pass
+
                     # 1. Offline local Steam achievements (keyless)
                     steam_local_new = 0
                     steam_local_games = 0
@@ -2972,6 +3025,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                         HTTPStatus.OK,
                         {
                             "ok": True,
+                            "local_saves_new": local_saves_new,
                             "steam_local_games": steam_local_games,
                             "steam_local_new": steam_local_new,
                             "playtime_steam_hours": round(pt_steam.total_hours_synced, 1),
@@ -3844,6 +3898,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     do_add = bool(body.get("add", True))
                     do_sync = bool(body.get("sync", True))
                     data_dir = self.server.db_path.parent
+                    try:
+                        link_local_steam_appids(conn, clock=self.server.clock)
+                    except OSError:
+                        pass
                     found_pairs = auto_discover_appid_directories(conn, include_unlinked=True)
                     added_dirs: list[str] = []
                     synced_games = 0
@@ -3872,7 +3930,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     if do_sync:
                         for p, _cnt in found_pairs:
                             for _gid, _gn, _aid, ssum in sync_appid_directory(
-                                conn, p, clock=self.server.clock
+                                conn, p, clock=self.server.clock, link_local=False
                             ):
                                 synced_games += 1
                                 total_new += ssum.newly_unlocked

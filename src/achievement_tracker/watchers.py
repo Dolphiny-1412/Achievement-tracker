@@ -510,6 +510,14 @@ def _eval_json_map(spec: FileWatchSpec, text: str) -> list[ImportedAchievement]:
         )
 
     if isinstance(parsed, Mapping):
+        # Unwrap common {"achievements": {...} | [...]} container format
+        if (
+            len(parsed) <= 3
+            and "achievements" in parsed
+            and isinstance(parsed["achievements"], (Mapping, list))
+        ):
+            parsed = parsed["achievements"]
+    if isinstance(parsed, Mapping):
         for k, v in parsed.items():
             _add_entry(str(k), v)
     elif isinstance(parsed, list):
@@ -1213,13 +1221,75 @@ def sync_install_dir_achievements(
     return results
 
 
+def link_local_steam_appids(
+    conn: sqlite3.Connection,
+    *,
+    clock: Clock = utc_now,
+) -> int:
+    """Offline-link Steam AppIDs from local ``steam_appid.txt`` / ``.ini`` files inside game folders."""
+    from .discovery import _read_local_steam_appid
+    from .registry import RegistryError, set_external_id
+
+    linked_gids = {
+        int(r[0])
+        for r in conn.execute(
+            "SELECT DISTINCT game_id FROM game_external_ids WHERE lower(platform) = 'steam'"
+        )
+    }
+    rows = conn.execute(
+        """
+        SELECT g.id, ge.install_dir, ge.exe_path
+        FROM games g
+        JOIN game_executables ge ON ge.game_id = g.id
+        WHERE g.category = 'game'
+          AND g.hidden = 0
+          AND g.disable_auto_match = 0
+          AND ge.excluded = 0
+        ORDER BY g.id, ge.id
+        """
+    ).fetchall()
+    added = 0
+    seen_gids: set[int] = set(linked_gids)
+    for row in rows:
+        gid = int(row["id"])
+        if gid in seen_gids:
+            continue
+        raw_dir = str(row["install_dir"] or "").strip()
+        raw_exe = str(row["exe_path"] or "").strip()
+        if raw_dir.startswith("{DRIVE}:") or raw_exe.startswith("{DRIVE}:"):
+            continue
+        idir = Path(raw_dir) if raw_dir else None
+        epath = Path(raw_exe) if raw_exe else None
+        base_dir = idir or (epath.parent if epath else None)
+        if base_dir is None:
+            continue
+        try:
+            if not base_dir.is_dir():
+                continue
+        except OSError:
+            continue
+        aid = _read_local_steam_appid(base_dir, epath)
+        if not aid:
+            continue
+        try:
+            set_external_id(conn, gid, "steam", aid, clock=clock)
+            seen_gids.add(gid)
+            added += 1
+        except RegistryError:
+            continue
+    return added
+
+
 def sync_appid_directory(
     conn: sqlite3.Connection,
     root: Path,
     *,
     clock: Clock = utc_now,
+    link_local: bool = True,
 ) -> list[tuple[int, str, str, ImportRecordSummary]]:
     """Match numeric AppID subfolders under ``root`` to registered Steam-linked games and sync."""
+    if link_local:
+        link_local_steam_appids(conn, clock=clock)
     appid_to_game: dict[str, tuple[int, str]] = {}
     for row in conn.execute(
         """

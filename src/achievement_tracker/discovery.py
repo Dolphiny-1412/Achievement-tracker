@@ -1371,20 +1371,158 @@ def _read_gog_title(game_dir: Path) -> str | None:
     return None
 
 
+_INI_REAL_APPID_RE = re.compile(r"^\s*realappid\s*=\s*(\d{2,10})\s*$", re.IGNORECASE | re.MULTILINE)
+_INI_APPID_RE = re.compile(r"^\s*appid\s*=\s*(\d{2,10})\s*$", re.IGNORECASE | re.MULTILINE)
+_SPACEWAR_APPID = "480"
+_APPID_SKIP_DIRS: frozenset[str] = frozenset(
+    {
+        "content",
+        "movies",
+        "movie",
+        "video",
+        "videos",
+        "audio",
+        "sound",
+        "sounds",
+        "music",
+        "textures",
+        "meshes",
+        "models",
+        "shaders",
+        "paks",
+        "pak",
+        "assets",
+        "resources",
+        "localization",
+        "locales",
+        "logs",
+        "crashdumps",
+        "__pycache__",
+        ".git",
+    }
+)
+
+
+def _valid_local_appid(raw: str) -> str | None:
+    clean = raw.strip()
+    if clean.isdigit() and 2 <= len(clean) <= 10 and clean != _SPACEWAR_APPID:
+        return clean
+    return None
+
+
+def _read_appid_from_txt(path: Path) -> str | None:
+    try:
+        if not path.is_file() or path.stat().st_size > 64:
+            return None
+        raw = path.read_text(encoding="utf-8", errors="ignore").strip()
+    except OSError:
+        return None
+    return _valid_local_appid(raw)
+
+
+def _read_appid_from_ini(path: Path) -> str | None:
+    try:
+        if not path.is_file() or path.stat().st_size > 32 * 1024:
+            return None
+        text = path.read_text(encoding="utf-8-sig", errors="ignore")
+    except OSError:
+        return None
+    # Prefer RealAppId= when present (co-op wrappers often set AppId=480 alongside RealAppId=<actual>)
+    for rx in (_INI_REAL_APPID_RE, _INI_APPID_RE):
+        m = rx.search(text)
+        if m:
+            aid = _valid_local_appid(m.group(1))
+            if aid:
+                return aid
+    return None
+
+
 def _read_local_steam_appid(game_dir: Path, primary_exe: Path | None = None) -> str | None:
-    """Read a numeric Steam AppID from a local ``steam_appid.txt`` if shipped in the folder."""
-    candidates = [game_dir / "steam_appid.txt"]
-    if primary_exe is not None and primary_exe.parent != game_dir:
-        candidates.append(primary_exe.parent / "steam_appid.txt")
-    for path in candidates:
+    """Read a numeric Steam AppID from local ``steam_appid.txt`` or ``(Real)AppId=`` in small ``.ini`` files.
+
+    Strictly read-only, 100% offline, and O(1)-fast per game (no deep tree walks).
+    Checks the root folder, immediate child folders (for nested archive layouts),
+    the game's executable folder, Unity ``*_Data/Plugins(/x86_64)``, Unreal
+    ``<Project>/Binaries/Win64/``, and ``steam_settings/``. Ignores Spacewar (``480``).
+    """
+    probe_dirs: list[Path] = []
+    seen: set[str] = set()
+
+    def _add_dir(p: Path) -> None:
         try:
-            if not path.is_file() or path.stat().st_size > 64:
-                continue
-            raw = path.read_text(encoding="utf-8", errors="ignore").strip()
+            if not p.is_dir():
+                return
+            k = str(p.resolve()).casefold()
+        except OSError:
+            return
+        if k not in seen:
+            seen.add(k)
+            probe_dirs.append(p)
+
+    _add_dir(game_dir)
+    if primary_exe is not None:
+        _add_dir(primary_exe.parent)
+        if primary_exe.parent.parent != game_dir and str(primary_exe.parent.parent).casefold().startswith(
+            str(game_dir).casefold()
+        ):
+            _add_dir(primary_exe.parent.parent)
+
+    for sub in ("Game", "bin", "Bin", "x64", "Win64", "Retail", "Binaries/Win64", "Engine/Binaries/Win64"):
+        _add_dir(game_dir / sub)
+
+    # Depth-1 child folders (catches Games/<Title>/<Title>/, Unity *_Data/Plugins, Unreal <Project>/Binaries/Win64)
+    child_dirs: list[Path] = []
+    try:
+        for child in sorted(game_dir.iterdir(), key=lambda p: p.name.lower())[:25]:
+            if child.is_dir() and not child.name.startswith(".") and child.name.lower() not in _APPID_SKIP_DIRS:
+                child_dirs.append(child)
+    except OSError:
+        pass
+    for child in child_dirs:
+        _add_dir(child)
+        _add_dir(child / "Binaries" / "Win64")
+        if child.name.lower().endswith("_data"):
+            _add_dir(child / "Plugins")
+            _add_dir(child / "Plugins" / "x86_64")
+        else:
+            # Check Unity *_Data/Plugins inside nested archive folder (e.g. Cuphead/Cuphead/Cuphead_Data/Plugins)
+            try:
+                for gc in sorted(child.iterdir(), key=lambda p: p.name.lower())[:12]:
+                    if gc.is_dir():
+                        low_gc = gc.name.lower()
+                        if low_gc.endswith("_data"):
+                            _add_dir(gc / "Plugins")
+                            _add_dir(gc / "Plugins" / "x86_64")
+                        elif low_gc in ("game", "binaries", "bin", "x64"):
+                            _add_dir(gc)
+                            _add_dir(gc / "Win64")
+            except OSError:
+                pass
+
+    # Also check steam_settings/ next to each candidate dir
+    for d in list(probe_dirs):
+        _add_dir(d / "steam_settings")
+
+    # 1. Prefer exact steam_appid.txt anywhere in probe_dirs
+    for d in probe_dirs:
+        aid = _read_appid_from_txt(d / "steam_appid.txt")
+        if aid:
+            return aid
+
+    # 2. Fallback: small .ini / .cfg files (<= 32 KiB) containing RealAppId= or AppId=
+    for d in probe_dirs:
+        try:
+            ini_files = [
+                ent
+                for ent in sorted(d.iterdir(), key=lambda p: p.name.lower())
+                if ent.name.lower().endswith((".ini", ".cfg")) and ent.is_file()
+            ][:16]
         except OSError:
             continue
-        if raw.isdigit() and 1 <= len(raw) <= 10:
-            return raw
+        for ent in ini_files:
+            aid = _read_appid_from_ini(ent)
+            if aid:
+                return aid
     return None
 
 
