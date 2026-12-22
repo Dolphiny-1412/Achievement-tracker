@@ -121,6 +121,7 @@ const state = {
   achSearch: "",
   collapsedGroups: new Set(),
   recapPeriod: "month",
+  hoyolabZzz: null,
   startupEnabled: false,
   startupSupported: false,
   settings: {
@@ -1169,6 +1170,44 @@ function renderGameHero() {
       })
     );
   }
+
+  const hoyoBox = document.getElementById("game-hero-hoyolab");
+  if (hoyoBox) {
+    const isZzz = String(game.name || "").toLowerCase().includes("zenless zone zero");
+    const hz = state.hoyolabZzz;
+    const showHoyo = Boolean(isZzz && hz && (hz.synced_at || hz.enabled));
+    hoyoBox.classList.toggle("hidden", !showHoyo);
+    if (showHoyo) {
+      const titleEl = document.getElementById("game-hero-hoyolab-title");
+      const statsEl = document.getElementById("game-hero-hoyolab-stats");
+      if (titleEl) {
+        titleEl.replaceChildren();
+        titleEl.appendChild(el("strong", "HoYoLAB Battle Chronicle"));
+        if (hz.nickname) {
+          const syncedTxt = hz.synced_at ? ` · Updated ${fmtDate(hz.synced_at)}` : "";
+          titleEl.appendChild(
+            el("span", ` · ${hz.nickname}${syncedTxt}`, "muted")
+          );
+        }
+      }
+      if (statsEl) {
+        if (hz.synced_at) {
+          const pills = [
+            `Inter-Knot Lv. ${hz.inter_knot_level || 0}`,
+            `${(hz.achievement_count || 0).toLocaleString()} In-Game Achievements`,
+            `${hz.agents_count || 0} Agents`,
+            `${hz.bangboos_count || 0} Bangboos`,
+            `${hz.active_days || 0} Active Days`,
+          ];
+          statsEl.replaceChildren(...pills.map((txt) => el("span", txt, "hero-hoyolab-stat")));
+        } else {
+          statsEl.replaceChildren(
+            el("span", "Click Refresh Chronicle to load your ZZZ Battle Chronicle stats.", "small muted")
+          );
+        }
+      }
+    }
+  }
 }
 
 function syncGameSelects() {
@@ -2089,6 +2128,7 @@ function switchTab(target) {
     loadWatchers().catch(() => {});
     loadPsnLookupConfig().catch(() => {});
     loadValorantStatus().catch(() => {});
+    loadHoyolabZzzStatus().catch(() => {});
     loadStartupStatus().catch(() => {});
   }
   if (target === "settings") {
@@ -2218,6 +2258,63 @@ async function loadStartupStatus() {
     }
   } catch {
     // Ignore if unavailable
+  }
+}
+
+async function loadHoyolabZzzStatus() {
+  try {
+    const data = await getJson("/api/hoyolab-zzz-status");
+    state.hoyolabZzz = data;
+    const info = document.getElementById("hoyolab-zzz-info");
+    if (info && data && data.synced_at) {
+      info.textContent =
+        `ZZZ (${data.nickname} · Inter-Knot Lv.${data.inter_knot_level}): ` +
+        `${data.achievement_count} in-game achievements · ${data.agents_count} Agents · ` +
+        `${data.bangboos_count} Bangboos · ${data.active_days} active days (updated ${fmtDate(data.synced_at)}).`;
+    }
+    renderGameHero();
+  } catch (_e) {
+    // Non-fatal if endpoint unavailable
+  }
+}
+
+async function syncHoyolabZzzNow(triggerBtn, idleLabel) {
+  const info = document.getElementById("hoyolab-zzz-info");
+  if (triggerBtn) {
+    triggerBtn.disabled = true;
+    triggerBtn.textContent = "Syncing ZZZ...";
+  }
+  if (info) info.textContent = "Fetching Zenless Zone Zero Battle Chronicle from HoYoLAB...";
+  try {
+    const res = await postAction("/api/actions/sync-hoyolab-zzz", {});
+    state.hoyolabZzz = {
+      enabled: true,
+      uid: res.uid,
+      server: res.server,
+      nickname: res.nickname,
+      inter_knot_level: res.inter_knot_level,
+      achievement_count: res.achievement_count,
+      active_days: res.active_days,
+      agents_count: res.agents_count,
+      bangboos_count: res.bangboos_count,
+      world_level_name: res.world_level_name || "",
+      synced_at: new Date().toISOString(),
+    };
+    const msg =
+      `ZZZ (${res.nickname} · Inter-Knot Lv.${res.inter_knot_level}): ` +
+      `${res.achievement_count} in-game achievements · ${res.agents_count} Agents · ` +
+      `${res.bangboos_count} Bangboos · ${res.active_days} active days.`;
+    if (info) info.textContent = msg;
+    renderGameHero();
+    showToast(msg, true);
+  } catch (err) {
+    if (info) info.textContent = err.message;
+    showToast(err.message, false);
+  } finally {
+    if (triggerBtn) {
+      triggerBtn.disabled = false;
+      triggerBtn.textContent = idleLabel;
+    }
   }
 }
 
@@ -4148,27 +4245,13 @@ function wireEvents() {
 
   const btnSyncHoyo = document.getElementById("btn-sync-hoyolab-zzz");
   if (btnSyncHoyo) {
-    btnSyncHoyo.addEventListener("click", async () => {
-      const info = document.getElementById("hoyolab-zzz-info");
-      btnSyncHoyo.disabled = true;
-      btnSyncHoyo.textContent = "Syncing ZZZ...";
-      if (info) info.textContent = "Fetching Zenless Zone Zero Battle Chronicle from HoYoLAB...";
-      try {
-        const res = await postAction("/api/actions/sync-hoyolab-zzz", {});
-        const msg =
-          `ZZZ (${res.nickname} · Inter-Knot Lv.${res.inter_knot_level}): ` +
-          `${res.achievement_count} in-game achievements · ${res.agents_count} Agents · ` +
-          `${res.bangboos_count} Bangboos · ${res.active_days} active days.`;
-        if (info) info.textContent = msg;
-        showToast(msg, true);
-      } catch (err) {
-        if (info) info.textContent = err.message;
-        showToast(err.message, false);
-      } finally {
-        btnSyncHoyo.disabled = false;
-        btnSyncHoyo.textContent = "Sync ZZZ Summary";
-      }
-    });
+    btnSyncHoyo.addEventListener("click", () => syncHoyolabZzzNow(btnSyncHoyo, "Sync ZZZ Summary"));
+  }
+  const btnHeroSyncHoyo = document.getElementById("btn-hero-sync-hoyolab");
+  if (btnHeroSyncHoyo) {
+    btnHeroSyncHoyo.addEventListener("click", () =>
+      syncHoyolabZzzNow(btnHeroSyncHoyo, "Refresh Chronicle")
+    );
   }
 
   document.getElementById("form-rename-game").addEventListener("submit", async (e) => {
@@ -4199,6 +4282,7 @@ loadUserSettings({ applySort: true }).then(() => {
   renderOverview();
   if (state.activeTab === "achievements") renderAchievements();
 });
+loadHoyolabZzzStatus();
 const initialGame = new URLSearchParams(window.location.search).get("game");
 if (initialGame && /^\d+$/.test(initialGame)) {
   state.achGameFilter = initialGame;
