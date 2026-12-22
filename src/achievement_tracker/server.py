@@ -208,6 +208,7 @@ ACTION_ROUTES = frozenset(
         "/api/actions/scan-library",
         "/api/actions/import-steam-local",
         "/api/actions/sync-all",
+        "/api/actions/sync-game",
         "/api/actions/import-steam",
         "/api/actions/import-psn",
         "/api/actions/save-account-secret",
@@ -2971,6 +2972,125 @@ class DashboardHandler(BaseHTTPRequestHandler):
                             "metadata_updated": meta_upd,
                             "game_icons_new": gi_new,
                             "icons_downloaded": ic_dl,
+                        },
+                    )
+                    return
+                if route == "/api/actions/sync-game":
+                    gid = _body_int(body, "game_id")
+                    grow = conn.execute("SELECT id, name FROM games WHERE id = ?", (gid,)).fetchone()
+                    if grow is None:
+                        raise UnknownGameError(f"no game with id {gid}")
+                    gname = str(grow["name"])
+                    data_dir = self.server.db_path.parent
+                    icons_dir = data_dir / "cache" / "icons"
+                    steam_key = resolve_secret("steam_api_key")
+                    npsso = resolve_secret("psn_npsso") or ""
+                    enabled_plugins = load_enabled_plugins(data_dir)
+
+                    newly_unlocked = 0
+                    steam_defs = 0
+                    psn_defs = 0
+                    guides_matched = 0
+                    icons_dl = 0
+
+                    # 1. Offline Steam local .bin (if Steam AppID is linked)
+                    steam_links = [
+                        link.external_id
+                        for link in list_external_ids(conn)
+                        if link.game_id == gid and link.platform == "steam"
+                    ]
+                    for aid in steam_links:
+                        try:
+                            items = read_local_steam_achievements(aid)
+                            if items:
+                                res = record_imported_achievements(
+                                    conn,
+                                    game_id=gid,
+                                    items=items,
+                                    source="platform_import",
+                                    origin="platform_import",
+                                    verification_level="platform_verified",
+                                    adapter_id="steam",
+                                    clock=self.server.clock,
+                                )
+                                newly_unlocked += res.newly_unlocked
+                        except (OSError, LocalSteamError):
+                            pass
+
+                    # 2. Any watched local save files linked to this game
+                    try:
+                        wcfg = load_watcher_config(data_dir)
+                        for fw in wcfg.file_watchers:
+                            if fw.game.casefold() == gname.casefold():
+                                wres = sync_file_watch_spec(conn, fw, clock=self.server.clock)
+                                newly_unlocked += wres.newly_unlocked
+                    except (OSError, WatcherConfigError, UnknownGameError):
+                        pass
+
+                    # 3. Steam catalog / schema sync (offline cache first; web if Steam enabled)
+                    try:
+                        enrich = auto_enrich_game_catalogs(
+                            conn,
+                            [gid],
+                            data_dir=data_dir,
+                            api_key=steam_key,
+                            clock=self.server.clock,
+                        )
+                        steam_defs = enrich.definitions_imported
+                    except (OSError, AdapterError, PluginDisabledError):
+                        pass
+
+                    # 4. PSN trophy list sync (only if PlayStation is connected & enabled)
+                    if npsso and "psn" in enabled_plugins:
+                        try:
+                            _np, _svc, defs_seen = auto_sync_psn_catalog_for_game(
+                                conn,
+                                game_id=gid,
+                                game_name=gname,
+                                npsso=npsso,
+                                data_dir=data_dir,
+                                clock=self.server.clock,
+                            )
+                            psn_defs = defs_seen
+                        except (OSError, AdapterError, PluginDisabledError):
+                            pass
+
+                    # 5. Unlock guides & missable flags if this game has achievements missing guides
+                    missing_guides = conn.execute(
+                        "SELECT 1 FROM achievements WHERE game_id = ? AND coalesce(trim(how_to_earn), '') = '' LIMIT 1",
+                        (gid,),
+                    ).fetchone()
+                    if missing_guides is not None:
+                        try:
+                            gs = sync_how_to_earn_for_game(conn, gid)
+                            guides_matched = gs.matched
+                        except (OSError, AdapterError, ValueError):
+                            pass
+
+                    # 6. Cache missing achievement icons for this game
+                    try:
+                        ic = cache_icons_for_database(
+                            conn,
+                            cache_dir=icons_dir,
+                            game_id=gid,
+                            limit=None,
+                        )
+                        icons_dl = ic.downloaded
+                    except (OSError, AdapterError):
+                        pass
+
+                    sync_derived_platinums(conn, game_id=gid, clock=self.server.clock)
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "game_id": gid,
+                            "game_name": gname,
+                            "newly_unlocked": newly_unlocked,
+                            "steam_definitions": steam_defs,
+                            "psn_definitions": psn_defs,
+                            "guides_matched": guides_matched,
+                            "icons_downloaded": icons_dl,
                         },
                     )
                     return

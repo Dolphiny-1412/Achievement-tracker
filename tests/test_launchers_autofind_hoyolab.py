@@ -605,3 +605,46 @@ def test_auto_find_works_on_blank_db_and_common_game_folders(tmp_path: Path) -> 
     (single / "Data").mkdir()
     res_single = scan_folder(single, pe_reader=lambda _p: {})
     assert [g.title for g in res_single.games] == ["ELDEN RING"]
+
+
+def test_sync_game_endpoint_returns_clean_summary(tmp_path: Path) -> None:
+    db_path = tmp_path / "sync_game.db"
+    conn = open_database(db_path)
+    try:
+        gid = add_game(conn, "Cuphead")
+    finally:
+        conn.close()
+
+    srv = make_server(db_path, port=0)
+    t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    t.start()
+    try:
+        host = f"127.0.0.1:{srv.server_address[1]}"
+        c = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=10)
+        c.request("GET", "/api/csrf", headers={"Host": host})
+        tok = json.loads(c.getresponse().read())["csrf_token"]
+
+        body = json.dumps({"game_id": gid}).encode()
+        c.request(
+            "POST",
+            "/api/actions/sync-game",
+            body=body,
+            headers={
+                "Host": host,
+                "Content-Type": "application/json",
+                "Content-Length": str(len(body)),
+                "X-CSRF-Token": tok,
+            },
+        )
+        r = c.getresponse()
+        doc = json.loads(r.read())
+        assert r.status == 200
+        assert doc["ok"] is True
+        assert doc["game_id"] == gid
+        assert doc["game_name"] == "Cuphead"
+        assert doc["newly_unlocked"] == 0
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        t.join(timeout=3)
+

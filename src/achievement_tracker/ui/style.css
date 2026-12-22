@@ -229,6 +229,40 @@ html, body {
 .sidebar-status-row { margin-top: 6px; }
 .sidebar-filter-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
 .sidebar-filter-grid .compact-select { max-width: none !important; width: 100%; }
+.sidebar-filter-details {
+  margin-bottom: 8px;
+}
+.sidebar-filter-summary {
+  cursor: pointer;
+  list-style: none;
+  font-size: 0.76rem;
+  font-weight: 600;
+  color: var(--muted);
+  padding: 4px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.sidebar-filter-summary::-webkit-details-marker { display: none; }
+.sidebar-filter-summary::after { content: "▾"; font-size: 0.72rem; }
+.sidebar-filter-details[open] .sidebar-filter-summary::after { content: "▴"; }
+.sidebar-filter-summary.has-active {
+  color: var(--accent);
+  border-color: rgba(79, 163, 255, 0.5);
+}
+.sidebar-filter-body {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 5px;
+  margin-top: 6px;
+}
+.sidebar-filter-body .compact-select {
+  max-width: none !important;
+  width: 100%;
+}
 .hero-devices-row {
   display: flex;
   align-items: center;
@@ -634,7 +668,7 @@ p { margin: 4px 0; }
 
 .game-hero {
   position: relative;
-  overflow: hidden;
+  overflow: visible;
   background:
     radial-gradient(500px 220px at 0% 0%, rgba(79, 163, 255, 0.18), transparent 70%),
     radial-gradient(460px 220px at 100% 100%, rgba(124, 138, 255, 0.14), transparent 70%),
@@ -649,6 +683,14 @@ p { margin: 4px 0; }
   flex-wrap: wrap;
   margin-bottom: 16px;
   box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
+}
+.game-hero-bg-clip {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  overflow: hidden;
+  pointer-events: none;
+  z-index: 0;
 }
 .game-hero-backdrop {
   position: absolute;
@@ -764,10 +806,115 @@ p { margin: 4px 0; }
 }
 .game-hero-actions {
   position: relative;
-  z-index: 1;
+  z-index: 5;
   display: flex;
+  align-items: center;
   gap: 8px;
   flex-wrap: wrap;
+}
+.hero-more-menu {
+  position: relative;
+}
+.hero-more-btn {
+  list-style: none;
+  user-select: none;
+}
+.hero-more-btn::-webkit-details-marker { display: none; }
+.hero-more-dropdown {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 6px);
+  min-width: 210px;
+  background: var(--panel);
+  border: 1px solid var(--line-bright);
+  border-radius: 10px;
+  padding: 6px;
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.55);
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.menu-item {
+  width: 100%;
+  text-align: left;
+  background: transparent;
+  border: none;
+  border-radius: 7px;
+  color: var(--text);
+  font: inherit;
+  font-size: 0.85rem;
+  font-weight: 550;
+  padding: 8px 10px;
+  cursor: pointer;
+}
+.menu-item:hover {
+  background: var(--panel-hover);
+  color: var(--accent);
+}
+.menu-item:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.menu-item-danger:hover {
+  color: var(--danger);
+}
+.menu-divider {
+  height: 1px;
+  background: var(--line);
+  margin: 4px 6px;
+}
+.toolbar-row {
+  width: 100%;
+  gap: 8px;
+}
+.toolbar-search {
+  flex: 1 1 200px;
+  min-width: 160px;
+}
+.filter-popover {
+  position: relative;
+}
+.filter-popover > summary {
+  list-style: none;
+  user-select: none;
+}
+.filter-popover > summary::-webkit-details-marker { display: none; }
+.filter-popover > summary.has-active {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.filter-popover-panel {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 8px);
+  width: 340px;
+  max-width: calc(100vw - 40px);
+  background: var(--panel);
+  border: 1px solid var(--line-bright);
+  border-radius: 12px;
+  padding: 14px;
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.55);
+  z-index: 50;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+.filter-popover-panel label {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 4px;
+}
+.filter-popover-panel .input {
+  width: 100%;
+}
+.filter-popover-footer {
+  grid-column: 1 / -1;
+  display: flex;
+  justify-content: flex-end;
+  padding-top: 4px;
+  border-top: 1px solid var(--line);
 }
 
 /* --- Recent Unlocks Shelf --- */

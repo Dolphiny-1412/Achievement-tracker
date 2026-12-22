@@ -671,9 +671,33 @@ function renderStrip(sessions) {
   strip.replaceChildren(...nodes);
 }
 
+function updateSidebarFilterSummary() {
+  const sum = document.getElementById("sidebar-filter-summary");
+  if (!sum) return;
+  let active = 0;
+  if (state.gameSort !== "recent") active += 1;
+  if (state.libDeviceFilter !== "all") active += 1;
+  if (state.libStatusFilter !== "all") active += 1;
+  sum.textContent = active > 0 ? `Sort & Filter (${active})` : "Sort & Filter";
+  sum.classList.toggle("has-active", active > 0);
+}
+
+function updateAchMoreFiltersSummary() {
+  const sum = document.getElementById("ach-more-filters-summary");
+  if (!sum) return;
+  let active = 0;
+  if (state.achPlatformFilter !== "all") active += 1;
+  if (state.achSourceFilter !== "all") active += 1;
+  if (state.achGradeFilter !== "all") active += 1;
+  if (state.achHiddenFilter !== "all") active += 1;
+  sum.textContent = active > 0 ? `Filters (${active})` : "Filters";
+  sum.classList.toggle("has-active", active > 0);
+}
+
 function renderSidebarLibrary() {
   const summary = state.summary;
   if (!summary) return;
+  updateSidebarFilterSummary();
 
   const hiddenChip = document.getElementById("chip-lib-hidden");
   if (hiddenChip) {
@@ -1036,7 +1060,12 @@ function renderOverview() {
 
 function renderGameHero() {
   const hero = document.getElementById("game-hero");
-  if (!state.summary || !/^\d+$/.test(state.achGameFilter)) {
+  const gameWrap = document.getElementById("ach-game-filter-wrap");
+  const isSingleGame = Boolean(state.summary && /^\d+$/.test(state.achGameFilter));
+  if (gameWrap) {
+    gameWrap.classList.toggle("hidden", isSingleGame);
+  }
+  if (!isSingleGame) {
     hero.classList.add("hidden");
     return;
   }
@@ -1044,6 +1073,7 @@ function renderGameHero() {
   const game = state.summary.games.find((g) => g.id === gid);
   if (!game) {
     hero.classList.add("hidden");
+    if (gameWrap) gameWrap.classList.remove("hidden");
     return;
   }
   hero.classList.remove("hidden");
@@ -1071,6 +1101,12 @@ function renderGameHero() {
   const platNodes = (game.platforms || []).map((p) =>
     el("span", PLATFORM_LABELS[p] || p.toUpperCase(), `badge plat-${p}`)
   );
+  const activeDevLabels = (game.devices || [])
+    .map((d) => DEVICE_LABELS[d] || d)
+    .filter(Boolean);
+  if (activeDevLabels.length > 0) {
+    platNodes.push(el("span", activeDevLabels.join(" · "), "badge muted"));
+  }
   if (game.status && GAME_STATUS_LABELS[game.status]) {
     platNodes.unshift(el("span", GAME_STATUS_LABELS[game.status], `badge status-${game.status}`));
   }
@@ -1093,7 +1129,7 @@ function renderGameHero() {
   if (hideBtn) {
     const isHid = Boolean(game.hidden);
     hideBtn.textContent = isHid ? "Unhide Game" : "Hide Game";
-    hideBtn.classList.toggle("primary", isHid);
+    hideBtn.classList.toggle("menu-item-danger", !isHid);
     hideBtn.dataset.nextHidden = isHid ? "false" : "true";
   }
 
@@ -2148,6 +2184,10 @@ function openGameAchievements(gameId) {
   if (state.settings && state.settings.keep_revealed_spoilers === false) {
     state.revealedHiddenIds.clear();
   }
+  const devEditor = document.getElementById("hero-devices-editor");
+  if (devEditor) devEditor.classList.add("hidden");
+  const moreMenu = document.getElementById("hero-more-menu");
+  if (moreMenu) moreMenu.open = false;
   state.achGameFilter = String(gameId);
   state.achGroupFilter = "all";
   const sel = document.getElementById("ach-game-filter");
@@ -3059,11 +3099,77 @@ function wireEvents() {
     fetchAchievements().catch((err) => showToast(err.message, false));
   });
 
-  document.getElementById("btn-hero-all").addEventListener("click", () => {
-    state.achGameFilter = "all";
-    document.getElementById("ach-game-filter").value = "all";
-    fetchAchievements().catch((err) => showToast(err.message, false));
+  const btnHeroAll = document.getElementById("btn-hero-all");
+  if (btnHeroAll) {
+    btnHeroAll.addEventListener("click", () => {
+      state.achGameFilter = "all";
+      document.getElementById("ach-game-filter").value = "all";
+      fetchAchievements().catch((err) => showToast(err.message, false));
+    });
+  }
+
+  // Close popovers ("More" menu & "Filters" popover) on outside click or Escape
+  const heroMoreMenu = document.getElementById("hero-more-menu");
+  const achMoreFilters = document.getElementById("ach-more-filters");
+  document.addEventListener("click", (e) => {
+    if (heroMoreMenu && heroMoreMenu.open && !heroMoreMenu.contains(e.target)) {
+      heroMoreMenu.open = false;
+    }
+    if (achMoreFilters && achMoreFilters.open && !achMoreFilters.contains(e.target)) {
+      achMoreFilters.open = false;
+    }
   });
+  if (heroMoreMenu) {
+    heroMoreMenu.addEventListener("click", (e) => {
+      if (e.target.closest(".menu-item")) {
+        heroMoreMenu.open = false;
+      }
+    });
+  }
+
+  const btnHeroEditDevs = document.getElementById("btn-hero-edit-devices");
+  const devEditor = document.getElementById("hero-devices-editor");
+  if (btnHeroEditDevs && devEditor) {
+    btnHeroEditDevs.addEventListener("click", () => {
+      devEditor.classList.toggle("hidden");
+    });
+  }
+  const btnHeroDevsDone = document.getElementById("btn-hero-devices-done");
+  if (btnHeroDevsDone && devEditor) {
+    btnHeroDevsDone.addEventListener("click", () => {
+      devEditor.classList.add("hidden");
+    });
+  }
+
+  const btnHeroSyncGame = document.getElementById("btn-hero-sync-game");
+  if (btnHeroSyncGame) {
+    btnHeroSyncGame.addEventListener("click", async () => {
+      if (!/^\d+$/.test(state.achGameFilter)) return;
+      const gid = Number(state.achGameFilter);
+      btnHeroSyncGame.disabled = true;
+      btnHeroSyncGame.textContent = "Syncing...";
+      try {
+        const res = await postAction("/api/actions/sync-game", { game_id: gid });
+        const parts = [];
+        if (res.newly_unlocked > 0) parts.push(`${res.newly_unlocked} newly unlocked`);
+        if (res.steam_definitions > 0) parts.push(`${res.steam_definitions} Steam achievements`);
+        if (res.psn_definitions > 0) parts.push(`${res.psn_definitions} PSN trophies`);
+        if (res.guides_matched > 0) parts.push(`${res.guides_matched} guides`);
+        if (res.icons_downloaded > 0) parts.push(`${res.icons_downloaded} icons`);
+        const msg =
+          parts.length > 0
+            ? `Synced "${res.game_name}": ${parts.join(", ")}.`
+            : `"${res.game_name}" is already up to date.`;
+        showToast(msg, true);
+        await refresh({ forceAchievements: true });
+      } catch (err) {
+        showToast(err.message, false);
+      } finally {
+        btnHeroSyncGame.disabled = false;
+        btnHeroSyncGame.textContent = "Sync Game";
+      }
+    });
+  }
 
   // Sidebar library search, platform chips, sort, and "/" shortcut
   const searchInput = document.getElementById("game-search");
@@ -3286,7 +3392,7 @@ function wireEvents() {
       showToast(err.message, false);
     } finally {
       btn.disabled = false;
-      btn.textContent = "Link Achievement File";
+      btn.textContent = "Link Save File";
     }
   });
   document.getElementById("btn-hero-set-icon").addEventListener("click", () => {
@@ -3592,10 +3698,12 @@ function wireEvents() {
   });
   document.getElementById("ach-platform-filter").addEventListener("change", (e) => {
     state.achPlatformFilter = e.target.value;
+    updateAchMoreFiltersSummary();
     reloadAchievements();
   });
   document.getElementById("ach-source-filter").addEventListener("change", (e) => {
     state.achSourceFilter = e.target.value;
+    updateAchMoreFiltersSummary();
     reloadAchievements();
   });
   document.getElementById("ach-status-filter").addEventListener("change", (e) => {
@@ -3604,12 +3712,30 @@ function wireEvents() {
   });
   document.getElementById("ach-grade-filter").addEventListener("change", (e) => {
     state.achGradeFilter = e.target.value;
+    updateAchMoreFiltersSummary();
     reloadAchievements();
   });
   document.getElementById("ach-hidden-filter").addEventListener("change", (e) => {
     state.achHiddenFilter = e.target.value;
+    updateAchMoreFiltersSummary();
     reloadAchievements();
   });
+  const btnResetAchFilters = document.getElementById("btn-ach-reset-filters");
+  if (btnResetAchFilters) {
+    btnResetAchFilters.addEventListener("click", () => {
+      state.achPlatformFilter = "all";
+      state.achSourceFilter = "all";
+      state.achGradeFilter = "all";
+      state.achHiddenFilter = "all";
+      document.getElementById("ach-platform-filter").value = "all";
+      document.getElementById("ach-source-filter").value = "all";
+      document.getElementById("ach-grade-filter").value = "all";
+      document.getElementById("ach-hidden-filter").value = "all";
+      updateAchMoreFiltersSummary();
+      if (achMoreFilters) achMoreFilters.open = false;
+      reloadAchievements();
+    });
+  }
   document.getElementById("ach-sort-filter").addEventListener("change", (e) => {
     state.achSortFilter = e.target.value;
     reloadAchievements();
@@ -3987,6 +4113,10 @@ function wireEvents() {
     if (e.key === "Escape") {
       if (state.modalAch) closeAchievementModal();
       else if (state.popupActive) dismissUnlockPopup();
+      else {
+        if (heroMoreMenu && heroMoreMenu.open) heroMoreMenu.open = false;
+        if (achMoreFilters && achMoreFilters.open) achMoreFilters.open = false;
+      }
     }
   });
   document.getElementById("btn-toggle-hidden-spoilers").addEventListener("click", (e) => {
