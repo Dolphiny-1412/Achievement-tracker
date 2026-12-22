@@ -268,7 +268,7 @@ def interactive_browser_sign_in(
         )
 
     start_urls = {
-        "psn": "https://my.playstation.com/",
+        "psn": "https://www.playstation.com/en-us/",
         "hoyolab": "https://www.hoyolab.com/home",
         "steam": "https://steamcommunity.com/dev/apikey",
     }
@@ -297,6 +297,7 @@ def interactive_browser_sign_in(
             pass
 
         deadline = time.monotonic() + max(15.0, float(timeout))
+        saw_sony_signin = False
         psn_navigated_sso = False
         while time.monotonic() < deadline:
             if proc.poll() is not None:
@@ -308,17 +309,27 @@ def interactive_browser_sign_in(
                 if len(npsso) >= 32:
                     return BrowserSignInResult(provider="psn", secrets={"psn_npsso": npsso})
                 cur_url = _eval_js_str(cdp, "window.location.href").lower()
+                if "id.sonyentertainmentnetwork.com" in cur_url or "ca.account.sony.com" in cur_url:
+                    saw_sony_signin = True
                 if "ca.account.sony.com/api/v1/ssocookie" in cur_url:
                     body_txt = _eval_js_str(cdp, "document.body ? document.body.innerText : ''")
                     m = _NPSSO_JSON_RE.search(body_txt)
                     if m:
                         return BrowserSignInResult(provider="psn", secrets={"psn_npsso": m.group(1)})
-                # Once Sony finishes login and redirects back to playstation.com, fetch the ssocookie endpoint
-                if (
-                    not psn_navigated_sso
+                    if '"error"' in body_txt:
+                        # Not logged in yet — send back to Sony's working en-us homepage cleanly
+                        psn_navigated_sso = False
+                        saw_sony_signin = False
+                        try:
+                            cdp.call("Page.navigate", {"url": "https://www.playstation.com/en-us/"})
+                        except (OSError, BrowserAuthError):
+                            pass
+                # Once Sony finishes login and returns to playstation.com, fetch the ssocookie endpoint
+                elif (
+                    saw_sony_signin
+                    and not psn_navigated_sso
                     and ("playstation.com" in cur_url)
-                    and ("signin" not in cur_url and "login" not in cur_url)
-                    and (cookies.get("pdccws_p") or cookies.get("userinfo") or cookies.get("s_vi"))
+                    and ("signin" not in cur_url and "login" not in cur_url and "auth" not in cur_url)
                 ):
                     psn_navigated_sso = True
                     try:

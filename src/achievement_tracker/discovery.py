@@ -1395,7 +1395,18 @@ def scan_common_game_folders(
     targets = (
         list(roots)
         if roots is not None
-        else _mounted_drive_subfolders("Games", "PC Games", "My Games", "Installed Games")
+        else _mounted_drive_subfolders(
+            "Games",
+            "PC Games",
+            "My Games",
+            "Installed Games",
+            r"HoYoPlay\games",
+            r"Program Files\HoYoPlay\games",
+            "EA Games",
+            r"Program Files\EA Games",
+            "Epic Games",
+            "GOG Games",
+        )
     )
     combined = ScanResult()
     seen_dirs: set[str] = set()
@@ -1415,10 +1426,46 @@ def scan_common_game_folders(
     return combined
 
 
+def _looks_like_single_game_dir(root: Path) -> bool:
+    """Return True if ``root`` itself is a single game install folder (rather than a parent folder of games)."""
+    try:
+        entries = list(root.iterdir())
+    except OSError:
+        return False
+    direct_files = {p.name.lower() for p in entries if p.is_file()}
+    direct_dirs = {p.name.lower() for p in entries if p.is_dir()}
+    # Strong single-game indicators
+    if "steam_appid.txt" in direct_files or "unityplayer.dll" in direct_files:
+        return True
+    if any(d.endswith("_data") for d in direct_dirs) and any(f.endswith(".exe") for f in direct_files):
+        return True
+    if ("engine" in direct_dirs and any(f.endswith(".exe") for f in direct_files)):
+        return True
+    # Direct non-ignored game executable right inside the picked folder
+    for p in entries:
+        if p.is_file() and p.suffix.lower() == ".exe":
+            if not is_ignored_exe(p):
+                return True
+    return False
+
+
+_SKIP_PARENT_SCAN_DIRS = frozenset(
+    {
+        "_commonredist",
+        "redist",
+        "_redist",
+        "directx",
+        "steamworks shared",
+        "system volume information",
+        "$recycle.bin",
+    }
+)
+
+
 def scan_folder(
     folder: str | Path, *, label: str = "Folder", pe_reader=read_pe_version_strings
 ) -> ScanResult:
-    """Scan a user games directory where each immediate subfolder is a game."""
+    """Scan either a parent games directory (one game per subfolder) or a single game folder."""
     root = Path(folder)
     result = ScanResult()
     try:
@@ -1427,12 +1474,38 @@ def scan_folder(
         children = sorted(root.iterdir())
     except OSError:
         return result
+
+    # If the user picked an individual game folder directly (e.g. D:\Games\Elden Ring), register it as 1 game!
+    if _looks_like_single_game_dir(root):
+        exes, ignored = find_exes(root)
+        if exes:
+            primary = exes[0]
+            title, src = resolve_title(primary, top_folder_name=root.name, pe_reader=pe_reader)
+            local_appid = _read_local_steam_appid(root, primary)
+            if is_non_game_app(title, exe_name=primary.name, steam_appid=local_appid):
+                result.skipped.append(SkippedEntry(title, root, "non-game app / launcher"))
+                return result
+            result.games.append(
+                DiscoveredGame(
+                    title=title,
+                    title_source=src,
+                    launcher=label,
+                    install_dir=root,
+                    primary_exe=primary,
+                    candidate_exes=tuple(exes[:6]),
+                    steam_appid=local_appid,
+                )
+            )
+            return result
+
     for sub in children:
         try:
             if not sub.is_dir():
                 result.skipped.append(SkippedEntry(sub.name, sub, "not a directory"))
                 continue
         except OSError:
+            continue
+        if sub.name.lower() in _SKIP_PARENT_SCAN_DIRS or sub.name.startswith("."):
             continue
         exes, ignored = find_exes(sub)
         if not exes:

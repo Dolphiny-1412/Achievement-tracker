@@ -595,3 +595,13 @@ def test_auto_find_works_on_blank_db_and_common_game_folders(tmp_path: Path) -> 
     (groot / "Hollow Knight" / "hollow_knight.exe").write_bytes(b"MZ")
     res = scan_common_game_folders(roots=[groot], pe_reader=lambda _p: {})
     assert [g.title for g in res.games] == ["Hollow Knight"]
+
+    # scan_folder also handles picking a single game folder directly (e.g. D:\Games\Elden Ring)
+    from achievement_tracker.discovery import scan_folder
+
+    single = tmp_path / "Elden Ring"
+    single.mkdir()
+    (single / "eldenring.exe").write_bytes(b"MZ")
+    (single / "Data").mkdir()
+    res_single = scan_folder(single, pe_reader=lambda _p: {})
+    assert [g.title for g in res_single.games] == ["ELDEN RING"]
