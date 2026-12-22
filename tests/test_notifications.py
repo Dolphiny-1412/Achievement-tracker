@@ -139,3 +139,28 @@ def test_tiered_trophy_chime_wav_synthesis_and_silent_toast_xml() -> None:
     root = ET.fromstring(xml_silent)
     audio = root.find(".//audio")
     assert audio is not None and audio.attrib.get("silent") == "true"
+
+
+def test_overlay_screen_positions_and_notification_mode_settings(tmp_path: Path) -> None:
+    from achievement_tracker.notifications import WindowsOverlayNotifier, _compute_overlay_origin
+    from achievement_tracker.settings import load_user_settings, save_user_settings
+
+    # Verify all 4 screen corners inside a 1920x1040 work area (40px taskbar at bottom)
+    assert _compute_overlay_origin(0, 0, 1920, 1040, 400, 100, "bottom-right") == (1500, 920)
+    assert _compute_overlay_origin(0, 0, 1920, 1040, 400, 100, "bottom-left") == (20, 920)
+    assert _compute_overlay_origin(0, 0, 1920, 1040, 400, 100, "top-right") == (1500, 20)
+    assert _compute_overlay_origin(0, 0, 1920, 1040, 400, 100, "top-left") == (20, 20)
+
+    # Defaults to desktop overlay in bottom-right
+    s0 = load_user_settings(tmp_path)
+    assert s0.notification_mode == "desktop"
+    assert s0.notification_position == "bottom-right"
+
+    # Switching to web mode suppresses async desktop notifications cleanly
+    s1 = save_user_settings(
+        tmp_path, {"notification_mode": "web", "notification_position": "top-left"}
+    )
+    assert s1.notification_mode == "web"
+    assert s1.notification_position == "top-left"
+    notifier = WindowsOverlayNotifier(async_dispatch=True, data_dir=tmp_path)
+    assert notifier.notify(UnlockNotification(title="Test", game_name="Game", grade="gold")) is False

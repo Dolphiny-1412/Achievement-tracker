@@ -829,8 +829,23 @@
             </div>
 
             <div class="settings-card">
-              <h3>Behavior &amp; Startup</h3>
+              <h3>Notifications &amp; Behavior</h3>
               <div class="stack">
+                <label>Unlock popup style
+                  <select id="set-notification-mode" name="notification_mode" class="input">
+                    <option value="desktop">Desktop overlay (Recommended)</option>
+                    <option value="web">Website popup only</option>
+                    <option value="off">Off</option>
+                  </select>
+                </label>
+                <label>Popup screen position
+                  <select id="set-notification-position" name="notification_position" class="input">
+                    <option value="bottom-right">Bottom Right</option>
+                    <option value="bottom-left">Bottom Left</option>
+                    <option value="top-right">Top Right</option>
+                    <option value="top-left">Top Left</option>
+                  </select>
+                </label>
                 <label class="setting-toggle">
                   <input type="checkbox" id="set-keep-spoilers" name="keep_revealed_spoilers" checked>
                   <span>

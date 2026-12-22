@@ -381,11 +381,36 @@ def _draw_gdiplus_image(hdc: int, icon_path: Path, x: int, y: int, w: int, h: in
         gdip.GdiplusShutdown(token)
 
 
+def _compute_overlay_origin(
+    work_left: int,
+    work_top: int,
+    work_right: int,
+    work_bottom: int,
+    width: int,
+    height: int,
+    position: str = "bottom-right",
+    *,
+    margin: int = 20,
+) -> tuple[int, int]:
+    """Compute top-left ``(x, y)`` for the desktop overlay inside the monitor work area."""
+    pos = (position or "bottom-right").strip().lower()
+    if pos in ("bottom-left", "top-left"):
+        x = work_left + margin
+    else:
+        x = max(work_left + 12, work_right - width - margin)
+    if pos in ("top-left", "top-right"):
+        y = work_top + margin
+    else:
+        y = max(work_top + 12, work_bottom - height - margin)
+    return int(x), int(y)
+
+
 def _show_win32_overlay_popup(
     item: UnlockNotification,
     *,
     play_chime: bool = True,
     hold_ms: int | None = None,
+    position: str = "bottom-right",
 ) -> bool:
     """Render a borderless, always-on-top, non-focus-stealing Win32 achievement banner."""
     if sys.platform != "win32":
@@ -504,11 +529,12 @@ def _show_win32_overlay_popup(
     kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
     kernel32.GetModuleHandleW.restype = wintypes.HINSTANCE
 
-    # Bottom-right of primary desktop work area (above taskbar)
+    # Place overlay in the user's chosen screen corner (respecting taskbar work area)
     work = wintypes.RECT()
     if user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(work), 0):  # SPI_GETWORKAREA
-        pos_x = max(work.left + 12, work.right - width - 20)
-        pos_y = max(work.top + 12, work.bottom - height - 20)
+        pos_x, pos_y = _compute_overlay_origin(
+            work.left, work.top, work.right, work.bottom, width, height, position
+        )
     else:
         pos_x, pos_y = 60, 60
 
@@ -717,21 +743,29 @@ class WindowsOverlayNotifier:
         self._worker_lock = threading.Lock()
         self._worker_started = False
 
-    def _sound_is_enabled(self) -> bool:
-        if not self._play_chime:
-            return False
+    def _read_prefs(self) -> tuple[str, bool, str]:
         if self._data_dir is None:
-            return True
+            return "desktop", self._play_chime, "bottom-right"
         try:
-            return bool(load_user_settings(self._data_dir).sound_enabled)
+            s = load_user_settings(self._data_dir)
+            return (
+                s.notification_mode,
+                bool(self._play_chime and s.sound_enabled),
+                s.notification_position,
+            )
         except OSError:
-            return True
+            return "desktop", self._play_chime, "bottom-right"
+
+    def _sound_is_enabled(self) -> bool:
+        return self._read_prefs()[1]
 
     def _worker_loop(self) -> None:
         while True:
             item = self._queue.get()
             try:
-                _show_win32_overlay_popup(item, play_chime=self._sound_is_enabled())
+                mode, sound_on, pos = self._read_prefs()
+                if mode == "desktop":
+                    _show_win32_overlay_popup(item, play_chime=sound_on, position=pos)
             except Exception:
                 pass
             finally:
@@ -747,8 +781,11 @@ class WindowsOverlayNotifier:
     def notify(self, item: UnlockNotification) -> bool:
         if sys.platform != "win32":
             return False
+        mode, sound_on, pos = self._read_prefs()
         if not self._async:
-            return _show_win32_overlay_popup(item, play_chime=self._sound_is_enabled())
+            return _show_win32_overlay_popup(item, play_chime=sound_on, position=pos)
+        if mode != "desktop":
+            return False
         self._ensure_worker()
         self._queue.put(item)
         return True

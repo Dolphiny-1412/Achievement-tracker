@@ -133,6 +133,8 @@ const state = {
     date_format: "dd/mm/yyyy",
     combine_platform_playtime: true,
     default_ach_sort: "default",
+    notification_mode: "desktop",
+    notification_position: "bottom-right",
   },
   revealedHiddenIds: new Set(),
   rehiddenIds: new Set(),
@@ -462,7 +464,8 @@ function drainUnlockPopupQueue() {
   if (!box) return;
   state.popupActive = true;
 
-  box.className = `unlock-popup${grade ? ` grade-${grade}` : ""}`;
+  const posCls = `pos-${(state.settings && state.settings.notification_position) || "bottom-right"}`;
+  box.className = `unlock-popup ${posCls}${grade ? ` grade-${grade}` : ""}`;
   box.replaceChildren();
   box.appendChild(makeAchIconNode(evt.icon, evt.source, true, false));
 
@@ -524,8 +527,11 @@ async function pollLiveUnlockEvents() {
     if (data.cursor) state.eventsCursor = data.cursor;
     const events = data.events || [];
     if (events.length > 0) {
-      for (const evt of events.slice(0, 5)) {
-        enqueueUnlockPopup(evt);
+      const mode = (state.settings && state.settings.notification_mode) || "desktop";
+      if (mode === "web") {
+        for (const evt of events.slice(0, 5)) {
+          enqueueUnlockPopup(evt);
+        }
       }
       refresh({ forceAchievements: true });
     }
@@ -2218,6 +2224,8 @@ function applyUserSettings(s, { applySort = false } = {}) {
   setVal("set-theme", state.settings.theme || "dark-modern");
   setVal("set-date-format", state.settings.date_format || "dd/mm/yyyy");
   setVal("set-default-sort", state.settings.default_ach_sort || "default");
+  setVal("set-notification-mode", state.settings.notification_mode || "desktop");
+  setVal("set-notification-position", state.settings.notification_position || "bottom-right");
   setChk("set-keep-spoilers", state.settings.keep_revealed_spoilers !== false);
   setChk("set-show-progress", state.settings.show_progress_bars !== false);
   setChk("set-sound-enabled", state.settings.sound_enabled !== false);
@@ -2876,7 +2884,11 @@ async function refresh({ forceAchievements = false } = {}) {
     const prevUnlocks = state.lastUnlockCount;
     const curUnlocks = summary.total_unlocks || 0;
     const unlocksChanged = curUnlocks !== prevUnlocks;
-    if (prevUnlocks >= 0 && curUnlocks > prevUnlocks) {
+    if (
+      prevUnlocks >= 0 &&
+      curUnlocks > prevUnlocks &&
+      ((state.settings && state.settings.notification_mode) || "desktop") === "web"
+    ) {
       const diff = curUnlocks - prevUnlocks;
       const latest = (summary.recent_unlocks || [])[0];
       const msg = latest
@@ -3751,6 +3763,8 @@ function wireEvents() {
       theme: String(document.getElementById("set-theme").value || "dark-modern"),
       date_format: String(document.getElementById("set-date-format").value || "dd/mm/yyyy"),
       default_ach_sort: String(document.getElementById("set-default-sort").value || "default"),
+      notification_mode: String(document.getElementById("set-notification-mode").value || "desktop"),
+      notification_position: String(document.getElementById("set-notification-position").value || "bottom-right"),
       keep_revealed_spoilers: Boolean(document.getElementById("set-keep-spoilers").checked),
       show_progress_bars: Boolean(document.getElementById("set-show-progress").checked),
       sound_enabled: Boolean(document.getElementById("set-sound-enabled").checked),

@@ -1174,6 +1174,24 @@ tr:last-child td { border-bottom: none; }
   z-index: 90;
   animation: popupSlideIn 220ms ease-out;
 }
+.unlock-popup.pos-bottom-left {
+  right: auto;
+  left: 22px;
+  bottom: 22px;
+  top: auto;
+}
+.unlock-popup.pos-top-right {
+  right: 22px;
+  left: auto;
+  top: 22px;
+  bottom: auto;
+}
+.unlock-popup.pos-top-left {
+  right: auto;
+  left: 22px;
+  top: 22px;
+  bottom: auto;
+}
 .unlock-popup.grade-platinum { border-left-color: var(--plat); }
 .unlock-popup.grade-gold {
   border-left-color: var(--warn);

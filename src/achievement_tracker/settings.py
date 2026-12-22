@@ -26,6 +26,8 @@ VALID_THEMES = frozenset(
 )
 VALID_DATE_FORMATS = frozenset({"dd/mm/yyyy", "mm/dd/yyyy", "yyyy-mm-dd"})
 VALID_ACH_SORTS = frozenset({"default", "recent", "rarity", "common", "grade", "title", "locked"})
+VALID_NOTIFICATION_MODES = frozenset({"desktop", "web", "off"})
+VALID_NOTIFICATION_POSITIONS = frozenset({"bottom-right", "bottom-left", "top-right", "top-left"})
 
 
 @dataclass(frozen=True)
@@ -38,6 +40,8 @@ class UserSettings:
     date_format: str = "dd/mm/yyyy"
     combine_platform_playtime: bool = True
     default_ach_sort: str = "default"
+    notification_mode: str = "desktop"
+    notification_position: str = "bottom-right"
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -97,6 +101,20 @@ def _coerce_settings(updates: Mapping[str, Any], *, base: UserSettings) -> UserS
             raise ValueError(f"default_ach_sort must be one of {sorted(VALID_ACH_SORTS)}")
         default_ach_sort = v
 
+    notification_mode = base.notification_mode
+    if "notification_mode" in updates:
+        v = str(updates["notification_mode"] or "").strip().lower()
+        if v not in VALID_NOTIFICATION_MODES:
+            raise ValueError(f"notification_mode must be one of {sorted(VALID_NOTIFICATION_MODES)}")
+        notification_mode = v
+
+    notification_position = base.notification_position
+    if "notification_position" in updates:
+        v = str(updates["notification_position"] or "").strip().lower()
+        if v not in VALID_NOTIFICATION_POSITIONS:
+            raise ValueError(f"notification_position must be one of {sorted(VALID_NOTIFICATION_POSITIONS)}")
+        notification_position = v
+
     return UserSettings(
         profile_name=profile_name,
         theme=theme,
@@ -106,6 +124,8 @@ def _coerce_settings(updates: Mapping[str, Any], *, base: UserSettings) -> UserS
         date_format=date_format,
         combine_platform_playtime=_bool_field("combine_platform_playtime", base.combine_platform_playtime),
         default_ach_sort=default_ach_sort,
+        notification_mode=notification_mode,
+        notification_position=notification_position,
     )
 
 
