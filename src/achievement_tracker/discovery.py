@@ -34,9 +34,12 @@ from typing import Any, Iterable, Sequence
 from .db import transaction
 from .processes import ProcessInfo, is_anticheat_process
 from .registry import (
+    RegistryError,
+    add_alias,
     add_executable,
     add_game,
     find_game,
+    find_game_by_external_id,
     load_matcher,
     normalize_path,
     set_external_id,
@@ -1792,19 +1795,79 @@ def register_discovered(
     by_folder: bool = False,
     clock: Clock = utc_now,
 ) -> RegistrationSummary:
-    """Register discovered games idempotently; existing titles are skipped."""
+    """Register discovered games idempotently; unifies matches by title, Steam AppID, or install folder."""
     added: list[tuple[int, str]] = []
     already: list[str] = []
     skipped: list[tuple[str, str]] = []
 
+    def _find_by_install_dir(idir: Path) -> int | None:
+        want = normalize_path(str(idir))
+        if not want:
+            return None
+        for r in conn.execute(
+            "SELECT game_id, install_dir FROM game_executables WHERE excluded = 0 AND install_dir IS NOT NULL"
+        ):
+            if normalize_path(str(r["install_dir"])) == want:
+                return int(r["game_id"])
+        return None
+
+    def _attach_execs(target_gid: int, g: DiscoveredGame) -> None:
+        all_exes = [p for p in ([g.primary_exe] + list(g.candidate_exes)) if p is not None]
+        ac_exes = [p for p in all_exes if is_anticheat_process(p.name)]
+        if ac_exes:
+            preferred = [p for p in ac_exes if "shipping" in p.name.lower()] or ac_exes
+            added_names: set[str] = set()
+            for exe in preferred:
+                key = exe.name.lower()
+                if key not in added_names:
+                    add_executable(conn, target_gid, process_name=exe.name, clock=clock)
+                    added_names.add(key)
+        elif by_folder or g.primary_exe is None:
+            add_executable(conn, target_gid, install_dir=str(g.install_dir), clock=clock)
+            for helper in DEFAULT_FOLDER_EXCLUDED_PROCESSES:
+                add_executable(conn, target_gid, process_name=helper, excluded=True, clock=clock)
+        else:
+            exes_to_add = [g.primary_exe]
+            for cand in g.candidate_exes:
+                if cand not in exes_to_add and "shipping" in cand.name.lower():
+                    exes_to_add.append(cand)
+            for exe in exes_to_add:
+                add_executable(conn, target_gid, exe_path=str(exe), clock=clock)
+
     with transaction(conn):
         for g in games:
             existing = find_game(conn, g.title)
+            matched_alt = False
+            if existing is None and g.steam_appid:
+                existing = find_game_by_external_id(conn, "steam", g.steam_appid)
+                matched_alt = existing is not None
+            if existing is None and g.install_dir:
+                dir_gid = _find_by_install_dir(g.install_dir)
+                if dir_gid is not None:
+                    row = conn.execute("SELECT id, name FROM games WHERE id = ?", (dir_gid,)).fetchone()
+                    if row is not None:
+                        from .registry import Game
+
+                        existing = Game(int(row["id"]), str(row["name"]))
+                        matched_alt = True
             if existing is not None:
                 if g.steam_appid:
-                    set_external_id(conn, existing.id, "steam", g.steam_appid, clock=clock)
+                    owner = find_game_by_external_id(conn, "steam", g.steam_appid)
+                    if owner is None or owner.id == existing.id:
+                        set_external_id(conn, existing.id, "steam", g.steam_appid, clock=clock)
                 if g.xbox_title_id:
                     set_external_id(conn, existing.id, "xbox", g.xbox_title_id, clock=clock)
+                if matched_alt and g.title.casefold() != existing.name.casefold():
+                    try:
+                        add_alias(conn, existing.id, g.title)
+                    except RegistryError:
+                        pass
+                    has_exec = conn.execute(
+                        "SELECT 1 FROM game_executables WHERE game_id = ? AND excluded = 0 LIMIT 1",
+                        (existing.id,),
+                    ).fetchone()
+                    if has_exec is None and (by_folder or g.primary_exe is not None or g.install_dir.is_dir()):
+                        _attach_execs(existing.id, g)
                 already.append(g.title)
                 continue
             if not by_folder and g.primary_exe is None and not g.install_dir.is_dir():
@@ -1815,30 +1878,7 @@ def register_discovered(
                 set_external_id(conn, game_id, "steam", g.steam_appid, clock=clock)
             if g.xbox_title_id:
                 set_external_id(conn, game_id, "xbox", g.xbox_title_id, clock=clock)
-            all_exes = [p for p in ([g.primary_exe] + list(g.candidate_exes)) if p is not None]
-            ac_exes = [p for p in all_exes if is_anticheat_process(p.name)]
-            if ac_exes:
-                # Anti-cheat titles intentionally have exe_path=None (zero-handle
-                # process-list-only detection), so match strictly by process_name.
-                preferred = [p for p in ac_exes if "shipping" in p.name.lower()] or ac_exes
-                added_names: set[str] = set()
-                for exe in preferred:
-                    key = exe.name.lower()
-                    if key not in added_names:
-                        add_executable(conn, game_id, process_name=exe.name, clock=clock)
-                        added_names.add(key)
-            elif by_folder or g.primary_exe is None:
-                add_executable(conn, game_id, install_dir=str(g.install_dir), clock=clock)
-                for helper in DEFAULT_FOLDER_EXCLUDED_PROCESSES:
-                    add_executable(conn, game_id, process_name=helper, excluded=True, clock=clock)
-            else:
-                # Register primary + any *-Win64-Shipping.exe companion binaries
-                exes_to_add = [g.primary_exe]
-                for cand in g.candidate_exes:
-                    if cand not in exes_to_add and "shipping" in cand.name.lower():
-                        exes_to_add.append(cand)
-                for exe in exes_to_add:
-                    add_executable(conn, game_id, exe_path=str(exe), clock=clock)
+            _attach_execs(game_id, g)
             added.append((game_id, g.title))
 
     return RegistrationSummary(added=added, already_registered=already, skipped=skipped)

@@ -797,4 +797,80 @@ def test_nested_local_appid_detection_and_offline_save_sync(tmp_path: Path) -> N
         conn.close()
 
 
+def test_keyless_steam_public_catalog_and_duplicate_appid_unification(tmp_path: Path) -> None:
+    from achievement_tracker.adapters import HttpResponse
+    from achievement_tracker.adapters.steam import fetch_steam_public_catalog
+    from achievement_tracker.discovery import DiscoveredGame, register_discovered
+    from achievement_tracker.plugins import set_plugin_enabled
+    from achievement_tracker.registry import find_game, list_games, set_external_id
+
+    # 1. Keyless public Steam catalog fetches full achievement list with zero API key
+    set_plugin_enabled(tmp_path, "steam", True)
+    sample_payload = json.dumps(
+        {
+            "response": {
+                "achievements": [
+                    {
+                        "internal_name": "ACH_ONE",
+                        "localized_name": "First Drink",
+                        "localized_desc": "Clear Stage 1",
+                        "hidden": True,
+                        "player_percent_unlocked": "12.5",
+                        "icon": "abc123.jpg",
+                        "icon_gray": "def456.jpg",
+                    }
+                ]
+            }
+        }
+    ).encode("utf-8")
+
+    class _FakeHttp:
+        def get(self, url: str, headers=None):
+            assert "key=" not in url
+            assert "appid=123456" in url
+            return HttpResponse(status=200, body=sample_payload)
+
+    items = fetch_steam_public_catalog(app_id="123456", data_dir=tmp_path, fetcher=_FakeHttp())
+    assert len(items) == 1
+    assert items[0].key == "ACH_ONE"
+    assert items[0].title == "First Drink"
+    assert items[0].description == "Clear Stage 1"
+    assert items[0].is_hidden is True
+    assert items[0].rarity_percent == 12.5
+    assert items[0].icon_url and items[0].icon_url.endswith("/123456/abc123.jpg")
+
+    # 2. register_discovered unifies alternate-title games sharing the same Steam AppID (zero duplicates!)
+    db_path = tmp_path / "dedup_appid.db"
+    gdir = tmp_path / "Pukey Goddess Shot Trick"
+    gdir.mkdir()
+    exe = gdir / "game.exe"
+    exe.write_bytes(b"MZ")
+    conn = open_database(db_path)
+    try:
+        gid = add_game(conn, "Drunken Goddess Reflux")
+        set_external_id(conn, gid, "steam", "3100550")
+        reg = register_discovered(
+            conn,
+            [
+                DiscoveredGame(
+                    title="Pukey Goddess Shot Trick",
+                    title_source="folder",
+                    install_dir=gdir,
+                    primary_exe=exe,
+                    candidate_exes=(exe,),
+                    launcher="PC Folder",
+                    steam_appid="3100550",
+                )
+            ],
+        )
+        assert reg.added == []
+        assert len(list_games(conn)) == 1
+        # Alternate name is now saved as an alias pointing to Drunken Goddess Reflux
+        resolved = find_game(conn, "Pukey Goddess Shot Trick")
+        assert resolved is not None and resolved.id == gid
+    finally:
+        conn.close()
+
+
+
 

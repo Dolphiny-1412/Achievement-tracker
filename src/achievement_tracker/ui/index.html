@@ -289,6 +289,7 @@
                 <div class="menu-divider" role="separator"></div>
                 <button type="button" id="btn-hero-edit-devices" class="menu-item" role="menuitem">Edit Played Devices</button>
                 <button type="button" id="btn-hero-set-icon" class="menu-item" role="menuitem">Change Cover</button>
+                <button type="button" id="btn-hero-merge-game" class="menu-item" role="menuitem">Merge Duplicate...</button>
                 <button type="button" id="btn-hero-unlink-match" class="menu-item hidden" role="menuitem">Wrong Match? Unlink Store</button>
                 <button type="button" id="btn-hero-category" class="menu-item" role="menuitem">Mark as App</button>
                 <button type="button" id="btn-hero-hide" class="menu-item menu-item-danger" role="menuitem">Hide Game</button>
@@ -521,18 +522,19 @@
               <details class="account-card" id="acct-card-steam">
                 <summary class="account-card-head">
                   <div class="account-card-meta">
-                    <strong>Steam (Online Sync &amp; Full Catalog)</strong>
-                    <span class="small muted">Optional — offline Steam sync already works without a key</span>
+                    <strong>Steam (Achievement Lists &amp; Online Sync)</strong>
+                    <span class="small muted">Get full Steam achievement lists, icons &amp; covers without logging in — or sign in for cloud sync</span>
                   </div>
                   <span id="acct-badge-steam" class="badge muted">Not connected</span>
                 </summary>
                 <div class="account-card-body">
                   <div class="signin-hero-row">
-                    <button type="button" id="btn-signin-steam" class="btn primary">Sign in with Steam</button>
-                    <button type="button" id="btn-import-steam-online" class="btn">Sync Steam Online Achievements</button>
+                    <button type="button" id="btn-enable-steam-keyless" class="btn primary">Enable Steam Lists (No Login)</button>
+                    <button type="button" id="btn-signin-steam" class="btn">Sign in with Steam (Optional)</button>
+                    <button type="button" id="btn-import-steam-online" class="btn">Sync Steam Online</button>
                     <button type="button" id="btn-disconnect-steam" class="btn hidden">Disconnect</button>
                   </div>
-                  <p class="muted small">Opens Steam's official API key page (enter <code>localhost</code> if asked for a domain name) and connects automatically — offline Steam sync already works without signing in.</p>
+                  <p class="muted small"><strong>No Steam Guard needed:</strong> Click <strong>Enable Steam Lists (No Login)</strong> to pull official Steam achievement lists, hidden descriptions, icons, rarity %, and covers via Valve's public catalog. Only sign in if you also want to sync uninstalled Steam cloud games.</p>
                   <details class="manual-key-details">
                     <summary class="small muted">Or paste Steam Web API key manually</summary>
                     <form id="form-connect-steam" class="account-step-form sub-step">

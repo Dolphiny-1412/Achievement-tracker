@@ -238,7 +238,13 @@ def auto_enrich_game_catalogs(
 
     from ..discovery import _read_local_steam_appid
     from ..plugins import PluginDisabledError, load_enabled_plugins
-    from ..registry import RegistryError, list_external_ids, list_games, set_external_id
+    from ..registry import (
+        RegistryError,
+        find_game_by_external_id,
+        list_external_ids,
+        list_games,
+        set_external_id,
+    )
     from ..steam_local import LocalSteamError, read_local_steam_achievements
     from ..timeutil import utc_now
     from ..unlocks import record_imported_achievements
@@ -246,6 +252,7 @@ def auto_enrich_game_catalogs(
     clk = clock or utc_now
     do_search = search_fn or search_steam_app_by_title
     do_schema = schema_fn or fetch_steam_schema_only
+    do_public = fetch_steam_public_catalog
     do_local = local_reader or read_local_steam_achievements
 
     games_by_id = {g.id: g for g in list_games(conn)}
@@ -335,6 +342,11 @@ def auto_enrich_game_catalogs(
             if hit is None:
                 unmatched += 1
                 continue
+            existing_owner = find_game_by_external_id(conn, "steam", hit.app_id)
+            if existing_owner is not None and existing_owner.id != gid:
+                # Never hijack a Steam AppID that already belongs to another game entry
+                unmatched += 1
+                continue
             try:
                 set_external_id(conn, gid, "steam", hit.app_id, clock=clk)
                 appid = hit.app_id
@@ -343,11 +355,18 @@ def auto_enrich_game_catalogs(
                 unmatched += 1
                 continue
 
-        if appid and existing_defs == 0 and api_key:
-            try:
-                items = do_schema(api_key=api_key, app_id=appid, data_dir=data_dir)
-            except (AdapterError, PluginDisabledError, OSError):
-                items = []
+        if appid and existing_defs == 0:
+            items: list[ImportedAchievement] = []
+            if api_key:
+                try:
+                    items = do_schema(api_key=api_key, app_id=appid, data_dir=data_dir)
+                except (AdapterError, PluginDisabledError, OSError):
+                    items = []
+            if not items and schema_fn is None:
+                try:
+                    items = do_public(app_id=appid, data_dir=data_dir)
+                except (AdapterError, PluginDisabledError, OSError):
+                    items = []
             if items:
                 s = record_imported_achievements(
                     conn,
@@ -633,6 +652,86 @@ def sync_steam_descriptions_and_hidden(
                 games_updated.add(gid)
                 rows_updated += changed_game
     return len(games_updated), rows_updated
+
+
+_STEAM_ACH_ICON_BASE = "https://steamcdn-a.akamaihd.net/steamcommunity/public/images/apps"
+
+
+def fetch_steam_public_catalog(
+    *,
+    app_id: int | str,
+    data_dir: Path,
+    fetcher: HttpFetcher | None = None,
+) -> list[ImportedAchievement]:
+    """Fetch a game's full Steam achievement list with ZERO API key and ZERO Steam login.
+
+    Uses Valve's public ``IPlayerService/GetGameAchievements/v1`` endpoint,
+    returning keys, titles, descriptions (including hidden descriptions),
+    hidden flags, global unlock %, and official icon URLs.
+    """
+    require_plugin_enabled(
+        BUILTIN_MANIFESTS["steam"],
+        data_dir=data_dir,
+        required_permission="network:steam",
+    )
+    aid = _validate_id(app_id, "app_id")
+    http = fetcher or UrllibFetcher(frozenset({STEAM_HOST}))
+    url = f"{_GAME_ACHIEVEMENTS_V1_URL}?{urlencode({'appid': aid, 'language': 'english'})}"
+    resp = http.get(url)
+    if resp.status != 200:
+        raise AdapterError(f"Steam public catalog returned HTTP {resp.status}")
+    data = parse_json_body(resp)
+    raw_items = (data.get("response") or {}).get("achievements") or []
+    if not isinstance(raw_items, list):
+        return []
+    out: list[ImportedAchievement] = []
+    for entry in raw_items:
+        if not isinstance(entry, dict):
+            continue
+        key = str(entry.get("internal_name") or "").strip()
+        if not key:
+            continue
+        title = str(entry.get("localized_name") or key).strip() or key
+        raw_desc = entry.get("localized_desc")
+        desc = str(raw_desc).strip() if isinstance(raw_desc, str) and raw_desc.strip() else None
+        is_hidden = bool(entry.get("hidden"))
+        pct: float | None = None
+        raw_pct = entry.get("player_percent_unlocked")
+        if raw_pct is not None and not isinstance(raw_pct, bool):
+            try:
+                val = round(float(raw_pct), 2)
+                if 0.0 <= val <= 100.0:
+                    pct = val
+            except (TypeError, ValueError):
+                pct = None
+        raw_icon = str(entry.get("icon") or "").strip()
+        raw_gray = str(entry.get("icon_gray") or "").strip()
+        icon_url = (
+            raw_icon
+            if raw_icon.startswith("https://")
+            else (f"{_STEAM_ACH_ICON_BASE}/{aid}/{raw_icon}" if raw_icon and "/" not in raw_icon else None)
+        )
+        locked_url = (
+            raw_gray
+            if raw_gray.startswith("https://")
+            else (f"{_STEAM_ACH_ICON_BASE}/{aid}/{raw_gray}" if raw_gray and "/" not in raw_gray else None)
+        )
+        out.append(
+            ImportedAchievement(
+                key=key,
+                title=title,
+                description=desc,
+                achieved=False,
+                unlocked_at=None,
+                payload={"app_id": aid, "public_catalog": True},
+                platform="steam",
+                icon_url=icon_url,
+                icon_locked_url=locked_url,
+                is_hidden=is_hidden,
+                rarity_percent=pct,
+            )
+        )
+    return out
 
 
 def fetch_steam_schema_only(

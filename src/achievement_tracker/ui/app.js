@@ -2422,12 +2422,21 @@ async function loadPluginsStatus() {
       if (connected) {
         badge.textContent = "Connected ✓";
         badge.className = "badge src-platform_import";
+      } else if (p.id === "steam" && p.enabled) {
+        badge.textContent = "Public Lists ✓";
+        badge.className = "badge src-platform_import";
       } else if (p.secret_configured) {
         badge.textContent = "Key saved (paused)";
         badge.className = "badge muted";
       } else {
         badge.textContent = "Not connected";
         badge.className = "badge muted";
+      }
+    }
+    if (p.id === "steam") {
+      const keylessBtn = document.getElementById("btn-enable-steam-keyless");
+      if (keylessBtn) {
+        keylessBtn.classList.toggle("hidden", Boolean(p.enabled));
       }
     }
     const disBtn = document.getElementById(`btn-disconnect-${p.id}`);
@@ -3464,6 +3473,22 @@ function wireEvents() {
       showToast(err.message, false);
     }
   });
+  const btnHeroMerge = document.getElementById("btn-hero-merge-game");
+  if (btnHeroMerge) {
+    btnHeroMerge.addEventListener("click", () => {
+      if (!/^\d+$/.test(state.achGameFilter)) return;
+      const gid = String(state.achGameFilter);
+      switchTab("manage");
+      const moreTools = document.querySelector(".advanced-tools");
+      if (moreTools) moreTools.open = true;
+      const srcSel = document.getElementById("merge-source-select");
+      if (srcSel) {
+        srcSel.value = gid;
+        srcSel.scrollIntoView({ behavior: "smooth", block: "center" });
+      }
+      showToast("Pick the main game to keep under Merge Duplicate Games, then click Merge Games.", true);
+    });
+  }
   const btnHeroUnlink = document.getElementById("btn-hero-unlink-match");
   if (btnHeroUnlink) {
     btnHeroUnlink.addEventListener("click", async () => {
@@ -3911,7 +3936,7 @@ function wireEvents() {
       });
       const msg =
         res.definitions_imported === 0 && res.steam_online_enabled === false && res.checked > 0
-          ? `Checked ${res.checked} game(s) offline (0 new lists). Sign in with Steam under Connected Accounts to look up achievement lists for non-Steam games.`
+          ? `Checked ${res.checked} game(s) offline (0 new lists). Click "Enable Steam Lists (No Login)" under Connected Accounts → Steam (no Steam Guard needed).`
           : `Catalog match: checked ${res.checked} game(s), linked ${res.matched_appids}, ` +
             `imported ${res.definitions_imported} achievements, ` +
             `${res.icons_downloaded} icons cached (${res.unmatched} unmatched).`;
@@ -4518,6 +4543,27 @@ function wireEvents() {
   wireBrowserSignIn("btn-signin-psn", "psn", "psn-lookup-info", "PlayStation");
   wireBrowserSignIn("btn-signin-steam", "steam", "steam-connect-info", "Steam");
   wireBrowserSignIn("btn-signin-hoyolab", "hoyolab", "hoyolab-zzz-info", "HoYoLAB");
+
+  const btnSteamKeyless = document.getElementById("btn-enable-steam-keyless");
+  if (btnSteamKeyless) {
+    btnSteamKeyless.addEventListener("click", async () => {
+      const info = document.getElementById("steam-connect-info");
+      btnSteamKeyless.disabled = true;
+      try {
+        await postAction("/api/actions/toggle-plugin", { plugin_id: "steam", enabled: true });
+        const msg =
+          "Steam Public Catalog enabled (no login or Steam Guard needed)! Click Find Missing Achievement Lists or Sync Game on any game.";
+        if (info) info.textContent = msg;
+        showToast(msg, true);
+        await loadPluginsStatus();
+      } catch (err) {
+        if (info) info.textContent = err.message;
+        showToast(err.message, false);
+      } finally {
+        btnSteamKeyless.disabled = false;
+      }
+    });
+  }
 
   const btnImportPsnAll = document.getElementById("btn-import-psn-all");
   if (btnImportPsnAll) {
