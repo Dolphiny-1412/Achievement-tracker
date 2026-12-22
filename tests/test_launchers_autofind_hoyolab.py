@@ -882,5 +882,124 @@ def test_keyless_steam_public_catalog_and_duplicate_appid_unification(tmp_path: 
         conn.close()
 
 
+def test_replay_runs_reunlock_without_touching_permanent_progress(tmp_path: Path) -> None:
+    from datetime import datetime, timezone
+
+    from achievement_tracker.plugins import ImportedAchievement
+    from achievement_tracker.runs import record_active_run_unlocks_by_keys
+    from achievement_tracker.unlocks import record_imported_achievements
+
+    db_path = tmp_path / "runs_test.db"
+    t0 = datetime(2026, 6, 1, 12, 0, 0, tzinfo=timezone.utc)
+    conn = open_database(db_path)
+    try:
+        gid = add_game(conn, "Bloodborne", clock=lambda: t0)
+        record_imported_achievements(
+            conn,
+            game_id=gid,
+            items=[
+                ImportedAchievement("bb_plat", "Bloodborne", "All trophies", True, t0, platform="psn", grade="platinum"),
+                ImportedAchievement("bb_1", "Father Gascoigne", "Defeat Gascoigne", True, t0, platform="psn", grade="bronze"),
+                ImportedAchievement("bb_2", "Vicar Amelia", "Defeat Amelia", True, t0, platform="psn", grade="silver"),
+            ],
+            source="platform_import",
+            origin="platform_import",
+            verification_level="platform_verified",
+            adapter_id="psn",
+            clock=lambda: t0,
+        )
+        aids = {
+            r["key"]: int(r["id"])
+            for r in conn.execute("SELECT id, key FROM achievements WHERE game_id = ?", (gid,))
+        }
+    finally:
+        conn.close()
+
+    t1 = datetime(2026, 6, 10, 12, 0, 0, tzinfo=timezone.utc)
+    srv = make_server(db_path, port=0, clock=lambda: t1)
+    t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    t.start()
+    try:
+        host = f"127.0.0.1:{srv.server_address[1]}"
+        c = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=10)
+        c.request("GET", "/api/csrf", headers={"Host": host})
+        tok = json.loads(c.getresponse().read())["csrf_token"]
+
+        def _post(path: str, payload: dict) -> tuple[int, dict]:
+            b = json.dumps(payload).encode("utf-8")
+            c.request(
+                "POST",
+                path,
+                body=b,
+                headers={
+                    "Host": host,
+                    "Content-Type": "application/json",
+                    "Content-Length": str(len(b)),
+                    "X-CSRF-Token": tok,
+                },
+            )
+            r = c.getresponse()
+            return r.status, json.loads(r.read())
+
+        st, sdoc = _post("/api/actions/start-run", {"game_id": gid, "name": "NG+ Run"})
+        assert st == 200 and sdoc["run"]["name"] == "NG+ Run"
+        run_id = sdoc["run"]["id"]
+
+        # Re-unlock first trophy
+        st1, d1 = _post(
+            "/api/actions/toggle-run-unlock",
+            {"run_id": run_id, "achievement_id": aids["bb_1"], "unlocked": True},
+        )
+        assert st1 == 200 and d1["run_unlock_count"] == 1 and d1["platinum_awarded"] is None
+
+        # Re-unlock final base trophy -> auto-awards Replay Platinum inside this run!
+        st2, d2 = _post(
+            "/api/actions/toggle-run-unlock",
+            {"run_id": run_id, "achievement_id": aids["bb_2"], "unlocked": True},
+        )
+        assert st2 == 200 and d2["run_unlock_count"] == 3
+        assert d2["platinum_awarded"] is not None and d2["platinum_awarded"]["title"] == "Bloodborne"
+
+        # GET /api/games/<id>/runs returns run with all 3 re-unlocked IDs
+        c.request("GET", f"/api/games/{gid}/runs", headers={"Host": host})
+        rdoc = json.loads(c.getresponse().read())
+        assert len(rdoc["runs"]) == 1 and rdoc["runs"][0]["unlock_count"] == 3
+
+        # End and delete run -> permanent unlocks remain 100% intact!
+        st_e, _ = _post("/api/actions/end-run", {"run_id": run_id})
+        assert st_e == 200
+        st_d, _ = _post("/api/actions/delete-run", {"run_id": run_id})
+        assert st_d == 200
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        t.join(timeout=3)
+
+    conn = open_database(db_path)
+    try:
+        # All 3 permanent unlocks untouched
+        assert conn.execute("SELECT COUNT(*) FROM achievement_unlocks").fetchone()[0] == 3
+        # Test auto-mirroring fresh local save unlocks (ignores pre-run timestamp, records post-run timestamp)
+        from achievement_tracker.runs import list_game_runs, start_game_run
+
+        run2 = start_game_run(conn, gid, name="Fresh Save", clock=lambda: t1)
+        added = record_active_run_unlocks_by_keys(
+            conn,
+            gid,
+            [
+                ("bb_1", "2026-06-01T12:00:00.000Z"),  # older than run start -> ignored!
+                ("bb_2", "2026-06-11T15:00:00.000Z"),  # after run start -> recorded!
+            ],
+            clock=lambda: t1,
+        )
+        assert added == 1
+        runs_now = list_game_runs(conn, gid)
+        assert runs_now[0].id == run2.id
+        assert list(runs_now[0].unlocked_ids) == [aids["bb_2"]]
+    finally:
+        conn.close()
+
+
+
 
 

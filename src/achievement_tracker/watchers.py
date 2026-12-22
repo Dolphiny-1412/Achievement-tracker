@@ -41,7 +41,7 @@ from .steam_local import (
     _find_stats_dir,
     read_local_steam_achievements,
 )
-from .timeutil import Clock, from_iso, utc_now
+from .timeutil import Clock, from_iso, to_iso, utc_now
 from .unlocks import ImportRecordSummary, record_imported_achievements
 
 WATCHER_SCHEMA_VERSION = 1
@@ -1464,6 +1464,19 @@ def sync_file_watch_spec(
     )
     if spec.format in BULK_MAP_FORMATS:
         _copy_cached_catalog_icons(conn, game.id)
+    # If the player has an active Replay Run on this game, mirror fresh unlocks (timestamp >= run start)
+    try:
+        from .runs import record_active_run_unlocks_by_keys
+
+        fresh = [
+            (it.key, to_iso(it.unlocked_at) if it.unlocked_at is not None else None)
+            for it in items
+            if it.achieved
+        ]
+        if fresh:
+            record_active_run_unlocks_by_keys(conn, game.id, fresh, clock=clock)
+    except sqlite3.Error:
+        pass
     return game.id, game.name, summary
 
 

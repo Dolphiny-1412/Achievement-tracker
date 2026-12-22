@@ -286,6 +286,7 @@
                 <button type="button" id="btn-hero-sync-psn" class="menu-item" role="menuitem">Sync PSN Trophies</button>
                 <button type="button" id="btn-hero-sync-steam" class="menu-item" role="menuitem">Sync Steam List</button>
                 <button type="button" id="btn-hero-fetch-guide" class="menu-item" role="menuitem">Load Unlock Guide</button>
+                <button type="button" id="btn-hero-start-run" class="menu-item" role="menuitem">Start Replay Run</button>
                 <div class="menu-divider" role="separator"></div>
                 <button type="button" id="btn-hero-edit-devices" class="menu-item" role="menuitem">Edit Played Devices</button>
                 <button type="button" id="btn-hero-set-icon" class="menu-item" role="menuitem">Change Cover</button>
@@ -297,6 +298,14 @@
             </details>
             <input type="file" id="hero-icon-file" class="hidden" accept="image/png,image/jpeg,image/webp,image/gif" aria-label="Choose custom cover icon">
           </div>
+        </section>
+
+        <section id="game-runs-bar" class="runs-bar panel-glass hidden" aria-label="Playthrough Replay Runs">
+          <div class="runs-bar-left">
+            <span class="small muted"><strong>Playthrough:</strong></span>
+            <div id="game-runs-chips" class="pill-group" role="group" aria-label="Switch between All-Time and Replay Runs"></div>
+          </div>
+          <div id="game-runs-actions" class="runs-bar-actions"></div>
         </section>
 
         <section class="toolbar panel-glass">

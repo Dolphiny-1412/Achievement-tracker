@@ -56,6 +56,7 @@ from .adapters.steam import (
     auto_enrich_game_catalogs,
     fetch_steam_achievements,
     fetch_steam_schema_only,
+    search_steam_app_by_title,
     sync_steam_descriptions_and_hidden,
     sync_steam_rarity_for_database,
 )
@@ -146,6 +147,14 @@ from .registry import (
     unlink_game_platform_match,
 )
 from .rules import compute_rule_progress, load_default_rules
+from .runs import (
+    RunError,
+    delete_game_run,
+    end_game_run,
+    list_game_runs,
+    start_game_run,
+    toggle_run_unlock,
+)
 from .rpcs3 import RPCS3Error, discover_rpcs3_trophy_dirs, sync_rpcs3_trophy_dir
 from .scoring import effective_grade, is_xp_eligible, load_profile_score, xp_for_achievement
 from .shadps4 import (
@@ -267,6 +276,10 @@ ACTION_ROUTES = frozenset(
         "/api/actions/unlink-platform-match",
         "/api/actions/classify-apps",
         "/api/actions/set-game-devices",
+        "/api/actions/start-run",
+        "/api/actions/end-run",
+        "/api/actions/delete-run",
+        "/api/actions/toggle-run-unlock",
     }
 )
 VALID_GAME_STATUSES = frozenset({"playing", "completed", "backlog", "on_hold", "dropped"})
@@ -1799,6 +1812,18 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     conn.close()
                 self._send_json(HTTPStatus.OK, view.to_dict())
                 return
+        if route.startswith("/api/games/") and route.endswith("/runs"):
+            middle = route[len("/api/games/") : -len("/runs")]
+            if middle.isdigit():
+                gid = int(middle)
+                self._api_read(
+                    lambda conn, _q: {
+                        "game_id": gid,
+                        "runs": [r.to_dict() for r in list_game_runs(conn, gid)],
+                    },
+                    parts.query,
+                )
+                return
         if route == "/api/csrf":
             self._send_json(HTTPStatus.OK, {"csrf_token": self.server.csrf_token})
             return
@@ -2324,6 +2349,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 if route == "/api/actions/match-steam-catalog":
                     raw_gid = body.get("game_id")
                     raw_steam_id = _body_opt_str(body, "steam_app_id")
+                    raw_search_title = _body_opt_str(body, "search_title")
                     raw_limit = body.get("limit")
                     if raw_limit is not None:
                         if isinstance(raw_limit, bool) or not isinstance(raw_limit, int) or not (1 <= raw_limit <= 5000):
@@ -2333,7 +2359,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     if raw_gid is not None and not isinstance(raw_gid, bool):
                         if not isinstance(raw_gid, int) or raw_gid <= 0:
                             raise ValueError("game_id must be a positive integer")
-                        grow = conn.execute("SELECT id FROM games WHERE id = ?", (raw_gid,)).fetchone()
+                        grow = conn.execute("SELECT id, name FROM games WHERE id = ?", (raw_gid,)).fetchone()
                         if grow is None:
                             raise UnknownGameError(f"no game with id {raw_gid}")
                         if raw_steam_id:
@@ -2341,6 +2367,18 @@ class DashboardHandler(BaseHTTPRequestHandler):
                                 raise ValueError("steam_app_id must be numeric")
                             set_game_auto_match(conn, raw_gid, disabled=False)
                             set_external_id(conn, raw_gid, "steam", raw_steam_id, clock=self.server.clock)
+                        elif raw_search_title:
+                            hit = search_steam_app_by_title(
+                                raw_search_title, data_dir=self.server.db_path.parent
+                            )
+                            if hit is not None:
+                                set_game_auto_match(conn, raw_gid, disabled=False)
+                                set_external_id(conn, raw_gid, "steam", hit.app_id, clock=self.server.clock)
+                                if raw_search_title.casefold() != str(grow["name"]).casefold():
+                                    try:
+                                        add_alias(conn, raw_gid, raw_search_title)
+                                    except RegistryError:
+                                        pass
                         target_ids = [raw_gid]
                     else:
                         game_rows = conn.execute(
@@ -4256,6 +4294,86 @@ class DashboardHandler(BaseHTTPRequestHandler):
                         },
                     )
                     return
+                if route == "/api/actions/start-run":
+                    gid = _body_int(body, "game_id")
+                    run_name = _body_opt_str(body, "name")
+                    run = start_game_run(conn, gid, name=run_name, clock=self.server.clock)
+                    self._send_json(HTTPStatus.OK, {"ok": True, "run": run.to_dict()})
+                    return
+                if route == "/api/actions/end-run":
+                    rid = _body_int(body, "run_id")
+                    res = end_game_run(conn, rid, clock=self.server.clock)
+                    self._send_json(HTTPStatus.OK, {"ok": True, "run": res})
+                    return
+                if route == "/api/actions/delete-run":
+                    rid = _body_int(body, "run_id")
+                    res = delete_game_run(conn, rid)
+                    self._send_json(HTTPStatus.OK, {"ok": True, "deleted": res})
+                    return
+                if route == "/api/actions/toggle-run-unlock":
+                    rid = _body_int(body, "run_id")
+                    aid = _body_int(body, "achievement_id")
+                    if not isinstance(body.get("unlocked"), bool):
+                        raise ValueError("unlocked must be a boolean")
+                    want_un = bool(body["unlocked"])
+                    res = toggle_run_unlock(conn, rid, aid, unlocked=want_un, clock=self.server.clock)
+                    # Fire native desktop overlay popup when re-unlocking in desktop notification mode
+                    if want_un and "PYTEST_CURRENT_TEST" not in os.environ:
+                        try:
+                            data_dir = self.server.db_path.parent
+                            us = load_user_settings(data_dir)
+                            if us.notification_mode == "desktop":
+                                import threading
+                                from .notifications import UnlockNotification, default_notifier
+
+                                grow = conn.execute(
+                                    "SELECT name FROM games WHERE id = ?", (res["game_id"],)
+                                ).fetchone()
+                                arow = conn.execute(
+                                    "SELECT description, icon_path FROM achievements WHERE id = ?",
+                                    (aid,),
+                                ).fetchone()
+                                icon_file = None
+                                if arow and arow["icon_path"]:
+                                    cand = data_dir / "cache" / "icons" / str(arow["icon_path"])
+                                    if cand.is_file():
+                                        icon_file = str(cand)
+                                gname_n = str(grow["name"]) if grow else "Replay Run"
+                                notes = [
+                                    UnlockNotification(
+                                        title=str(res["title"]),
+                                        game_name=f"{gname_n} · {res['run_name']}",
+                                        description=(str(arow["description"]) if arow and arow["description"] else None),
+                                        grade=res.get("grade"),
+                                        xp=0,
+                                        icon_path=icon_file,
+                                        sound_enabled=bool(us.sound_enabled),
+                                        position=str(us.notification_position or "bottom-right"),
+                                    )
+                                ]
+                                plat_aw = res.get("platinum_awarded")
+                                if isinstance(plat_aw, dict):
+                                    notes.append(
+                                        UnlockNotification(
+                                            title=str(plat_aw.get("title") or "Platinum"),
+                                            game_name=f"{gname_n} · {res['run_name']}",
+                                            description=plat_aw.get("description"),
+                                            grade="platinum",
+                                            xp=0,
+                                            icon_path=icon_file,
+                                            sound_enabled=bool(us.sound_enabled),
+                                            position=str(us.notification_position or "bottom-right"),
+                                        )
+                                    )
+                                notifier = default_notifier()
+                                threading.Thread(
+                                    target=lambda items=notes: [notifier.notify(x) for x in items],
+                                    daemon=True,
+                                ).start()
+                        except Exception:
+                            pass
+                    self._send_json(HTTPStatus.OK, res)
+                    return
             finally:
                 conn.close()
         except UnknownAchievementError as exc:
@@ -4266,6 +4384,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             PluginDisabledError,
             TrayError,
             RegistryError,
+            RunError,
             UnknownGameError,
             LocalSteamError,
             GogLocalError,

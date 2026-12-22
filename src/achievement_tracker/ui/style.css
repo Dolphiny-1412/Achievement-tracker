@@ -868,6 +868,33 @@ p { margin: 4px 0; }
   width: 100%;
   gap: 8px;
 }
+.runs-bar {
+  margin-top: 0;
+  margin-bottom: 12px;
+  padding: 10px 14px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.runs-bar-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.runs-bar-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.badge.alltime-badge {
+  color: var(--good);
+  border-color: rgba(62, 226, 138, 0.45);
+  background: rgba(62, 226, 138, 0.1);
+}
 .toolbar-search {
   flex: 1 1 200px;
   min-width: 160px;

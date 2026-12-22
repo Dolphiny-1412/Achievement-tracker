@@ -120,6 +120,8 @@ const state = {
   achSortFilter: "default",
   achSearch: "",
   collapsedGroups: new Set(),
+  gameRuns: [],
+  activeRunId: null,
   recapPeriod: "month",
   hoyolabZzz: null,
   startupEnabled: false,
@@ -1176,9 +1178,14 @@ function renderGameHero() {
 
   const uCount = game.unlock_count || 0;
   const tCount = game.achievement_total || 0;
-  const pct = tCount > 0 ? Math.min(100, Math.round((uCount / tCount) * 100)) : 0;
-  document.getElementById("game-hero-completion-text").textContent =
-    tCount > 0 ? `${uCount} / ${tCount} achievements unlocked` : `${uCount} achievements unlocked`;
+  const run = activeReplayRun();
+  const displayUn = run ? (run.unlocked_ids || []).length : uCount;
+  const pct = tCount > 0 ? Math.min(100, Math.round((displayUn / tCount) * 100)) : 0;
+  document.getElementById("game-hero-completion-text").textContent = run
+    ? `${displayUn} / ${tCount} re-unlocked in ${run.name} · Permanent: ${uCount}/${tCount} ✓`
+    : tCount > 0
+      ? `${uCount} / ${tCount} achievements unlocked`
+      : `${uCount} achievements unlocked`;
   document.getElementById("game-hero-completion-pct").textContent = tCount > 0 ? `${pct}%` : "";
   const fill = document.getElementById("game-hero-progress-fill");
   fill.style.width = `${pct}%`;
@@ -1415,9 +1422,156 @@ function formatAchProgress(u) {
   };
 }
 
+function activeReplayRun() {
+  if (!/^\d+$/.test(state.achGameFilter) || !state.activeRunId) return null;
+  const gid = Number(state.achGameFilter);
+  return state.gameRuns.find((r) => r.id === state.activeRunId && r.game_id === gid) || null;
+}
+
+function renderRunsBar() {
+  const bar = document.getElementById("game-runs-bar");
+  const chipsWrap = document.getElementById("game-runs-chips");
+  const actWrap = document.getElementById("game-runs-actions");
+  if (!bar || !chipsWrap || !actWrap) return;
+  const isSingleGame = /^\d+$/.test(state.achGameFilter);
+  if (!isSingleGame || state.gameRuns.length === 0) {
+    bar.classList.add("hidden");
+    chipsWrap.replaceChildren();
+    actWrap.replaceChildren();
+    return;
+  }
+  bar.classList.remove("hidden");
+  const gid = Number(state.achGameFilter);
+  const game = state.summary && state.summary.games.find((g) => g.id === gid);
+  const permUn = game ? (game.unlock_count || 0) : 0;
+  const totalDef = game ? (game.achievement_total || 0) : 0;
+
+  const chips = [];
+  const allBtn = el(
+    "button",
+    `All-Time (${permUn}/${totalDef})`,
+    `chip${state.activeRunId === null ? " active" : ""}`
+  );
+  allBtn.type = "button";
+  allBtn.addEventListener("click", () => {
+    state.activeRunId = null;
+    renderRunsBar();
+    renderGameHero();
+    renderAchievements();
+  });
+  chips.push(allBtn);
+
+  for (const r of state.gameRuns) {
+    const rUn = (r.unlocked_ids || []).length;
+    const statusDot = r.active ? "● " : "";
+    const btn = el(
+      "button",
+      `${statusDot}${r.name} (${rUn}/${totalDef})`,
+      `chip${state.activeRunId === r.id ? " active" : ""}`
+    );
+    btn.type = "button";
+    btn.addEventListener("click", () => {
+      state.activeRunId = r.id;
+      renderRunsBar();
+      renderGameHero();
+      renderAchievements();
+    });
+    chips.push(btn);
+  }
+  chipsWrap.replaceChildren(...chips);
+
+  const curRun = activeReplayRun();
+  const acts = [];
+  const newBtn = el("button", "+ New Run", "btn btn-tiny");
+  newBtn.type = "button";
+  newBtn.addEventListener("click", () => promptAndStartReplayRun(gid));
+  acts.push(newBtn);
+
+  if (curRun) {
+    if (curRun.active) {
+      const endBtn = el("button", "End Run", "btn btn-tiny");
+      endBtn.type = "button";
+      endBtn.addEventListener("click", async () => {
+        endBtn.disabled = true;
+        try {
+          await postAction("/api/actions/end-run", { run_id: curRun.id });
+          showToast(`Finished "${curRun.name}" — saved in your playthrough history.`, true);
+          await loadGameRuns(gid);
+        } catch (err) {
+          endBtn.disabled = false;
+          showToast(err.message, false);
+        }
+      });
+      acts.push(endBtn);
+    }
+    const delBtn = el("button", "Delete Run", "btn btn-tiny");
+    delBtn.type = "button";
+    delBtn.addEventListener("click", async () => {
+      if (!window.confirm(`Delete "${curRun.name}"? Your permanent All-Time unlocks and XP will NOT be touched.`)) {
+        return;
+      }
+      delBtn.disabled = true;
+      try {
+        await postAction("/api/actions/delete-run", { run_id: curRun.id });
+        state.activeRunId = null;
+        showToast(`Deleted "${curRun.name}" (permanent unlocks untouched).`, true);
+        await loadGameRuns(gid);
+      } catch (err) {
+        delBtn.disabled = false;
+        showToast(err.message, false);
+      }
+    });
+    acts.push(delBtn);
+  }
+  actWrap.replaceChildren(...acts);
+}
+
+async function loadGameRuns(gameId, { selectRunId = undefined } = {}) {
+  try {
+    const data = await getJson(`/api/games/${gameId}/runs`);
+    if (String(gameId) !== state.achGameFilter) return;
+    state.gameRuns = Array.isArray(data.runs) ? data.runs : [];
+    if (selectRunId !== undefined) {
+      state.activeRunId = selectRunId;
+    } else if (state.activeRunId !== null && !state.gameRuns.some((r) => r.id === state.activeRunId)) {
+      state.activeRunId = null;
+    }
+    renderRunsBar();
+    renderGameHero();
+    renderAchievements();
+  } catch {
+    state.gameRuns = [];
+    state.activeRunId = null;
+    renderRunsBar();
+  }
+}
+
+async function promptAndStartReplayRun(gameId) {
+  const nextNum = state.gameRuns.length + 2;
+  const rawName = window.prompt(
+    "Name this Replay Run (your permanent All-Time achievements, Platinum, and XP stay completely intact):",
+    `Playthrough #${nextNum}`
+  );
+  if (rawName === null) return;
+  try {
+    const res = await postAction("/api/actions/start-run", {
+      game_id: gameId,
+      name: rawName.trim() || null,
+    });
+    const created = res.run;
+    showToast(`Started "${created.name}"! Re-unlock achievements as you play — your All-Time progress stays safe.`, true);
+    await loadGameRuns(gameId, { selectRunId: created.id });
+  } catch (err) {
+    showToast(err.message, false);
+  }
+}
+
 function buildAchievementCard(u) {
-  const isUnlocked = u.unlocked !== undefined ? u.unlocked : true;
-  const masked = isHiddenMasked(u);
+  const run = activeReplayRun();
+  const runUnlockedSet = run ? new Set(run.unlocked_ids || []) : null;
+  const permUnlocked = u.unlocked !== undefined ? Boolean(u.unlocked) : true;
+  const isUnlocked = run ? runUnlockedSet.has(u.achievement_id) : permUnlocked;
+  const masked = run ? false : isHiddenMasked(u);
   const displayTitle = masked ? hiddenPlaceholderTitle(u) : u.title;
   const card = el(
     "div",
@@ -1493,10 +1647,15 @@ function buildAchievementCard(u) {
       el("span", isUnlocked ? `+${u.xp} XP` : `${u.xp} XP`, `badge xp-pill${isUnlocked ? "" : " locked"}`)
     );
   }
-  if (isUnlocked && u.verification_level && !isSelfReported) {
+  if (run && permUnlocked) {
+    meta.appendChild(el("span", "All-Time ✓", "badge alltime-badge"));
+  }
+  if (isUnlocked && u.verification_level && !isSelfReported && !run) {
     meta.appendChild(el("span", u.verification_level, "badge muted"));
+  } else if (run && isUnlocked) {
+    meta.appendChild(el("span", `Earned in ${run.name}`, "badge src-platform_import"));
   } else if (!isUnlocked) {
-    meta.appendChild(el("span", "Locked", "badge muted"));
+    meta.appendChild(el("span", run ? "Locked in run" : "Locked", "badge muted"));
   }
   body.appendChild(meta);
   if (masked) {
@@ -1540,7 +1699,72 @@ function buildAchievementCard(u) {
     pWrap.appendChild(pTrack);
     body.appendChild(pWrap);
   }
-  if (!isUnlocked && u.achievement_id) {
+  if (run && u.achievement_id) {
+    const act = el("div", null, "ach-actions");
+    const runBtn = el("button", isUnlocked ? "Undo in Run" : "Re-Unlock", `btn btn-tiny${isUnlocked ? "" : " primary"}`);
+    runBtn.type = "button";
+    runBtn.title = isUnlocked
+      ? `Undo this achievement in ${run.name} (never touches All-Time unlocks)`
+      : `Re-unlock this achievement in ${run.name} (never duplicates XP or changes All-Time unlocks)`;
+    runBtn.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      runBtn.disabled = true;
+      const nextUn = !isUnlocked;
+      try {
+        const res = await postAction("/api/actions/toggle-run-unlock", {
+          run_id: run.id,
+          achievement_id: u.achievement_id,
+          unlocked: nextUn,
+        });
+        if (nextUn) {
+          if (!run.unlocked_ids.includes(u.achievement_id)) run.unlocked_ids.push(u.achievement_id);
+          if (res.platinum_awarded && !run.unlocked_ids.includes(res.platinum_awarded.achievement_id)) {
+            run.unlocked_ids.push(res.platinum_awarded.achievement_id);
+          }
+          const mode = (state.settings && state.settings.notification_mode) || "desktop";
+          if (mode === "web") {
+            enqueueUnlockPopup({
+              title: u.title,
+              game_name: `${u.game_name || "Replay Run"} · ${run.name}`,
+              description: u.description,
+              source: u.source || "platform_import",
+              grade: u.grade,
+              xp: 0,
+              icon: u.icon,
+            });
+            if (res.platinum_awarded) {
+              enqueueUnlockPopup({
+                title: res.platinum_awarded.title,
+                game_name: `${u.game_name || "Replay Run"} · ${run.name}`,
+                description: res.platinum_awarded.description || "Replay Run 100% Platinum!",
+                source: "platform_import",
+                grade: "platinum",
+                xp: 0,
+                icon: u.icon,
+              });
+            }
+          }
+          showToast(
+            res.platinum_awarded
+              ? `Re-unlocked "${u.title}" + Replay Platinum in ${run.name}!`
+              : `Re-unlocked "${u.title}" in ${run.name}!`,
+            true
+          );
+        } else {
+          run.unlocked_ids = run.unlocked_ids.filter((id) => id !== u.achievement_id);
+          showToast(`Removed "${u.title}" from ${run.name}.`, true);
+        }
+        renderRunsBar();
+        renderGameHero();
+        renderAchievements();
+      } catch (err) {
+        runBtn.disabled = false;
+        showToast(err.message, false);
+      }
+    });
+    act.appendChild(runBtn);
+    body.appendChild(act);
+  } else if (!isUnlocked && u.achievement_id) {
     const act = el("div", null, "ach-actions");
     if (u.is_hidden) {
       const revBtn = el("button", masked ? "Reveal Spoiler" : "Hide Spoiler", "btn btn-tiny");
@@ -1608,6 +1832,7 @@ function renderAchievements() {
   if (!data) return;
 
   renderGameHero();
+  renderRunsBar();
   renderSidebarLibrary();
 
   const items = state.achCatalog;
@@ -2064,7 +2289,72 @@ function renderAchievementModal() {
     });
     footer.appendChild(goBtn);
   }
-  if (!isUnlocked && u.achievement_id) {
+  if (run && u.achievement_id) {
+    const act = el("div", null, "ach-actions");
+    const runBtn = el("button", isUnlocked ? "Undo in Run" : "Re-Unlock", `btn btn-tiny${isUnlocked ? "" : " primary"}`);
+    runBtn.type = "button";
+    runBtn.title = isUnlocked
+      ? `Undo this achievement in ${run.name} (never touches All-Time unlocks)`
+      : `Re-unlock this achievement in ${run.name} (never duplicates XP or changes All-Time unlocks)`;
+    runBtn.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      runBtn.disabled = true;
+      const nextUn = !isUnlocked;
+      try {
+        const res = await postAction("/api/actions/toggle-run-unlock", {
+          run_id: run.id,
+          achievement_id: u.achievement_id,
+          unlocked: nextUn,
+        });
+        if (nextUn) {
+          if (!run.unlocked_ids.includes(u.achievement_id)) run.unlocked_ids.push(u.achievement_id);
+          if (res.platinum_awarded && !run.unlocked_ids.includes(res.platinum_awarded.achievement_id)) {
+            run.unlocked_ids.push(res.platinum_awarded.achievement_id);
+          }
+          const mode = (state.settings && state.settings.notification_mode) || "desktop";
+          if (mode === "web") {
+            enqueueUnlockPopup({
+              title: u.title,
+              game_name: `${u.game_name || "Replay Run"} · ${run.name}`,
+              description: u.description,
+              source: u.source || "platform_import",
+              grade: u.grade,
+              xp: 0,
+              icon: u.icon,
+            });
+            if (res.platinum_awarded) {
+              enqueueUnlockPopup({
+                title: res.platinum_awarded.title,
+                game_name: `${u.game_name || "Replay Run"} · ${run.name}`,
+                description: res.platinum_awarded.description || "Replay Run 100% Platinum!",
+                source: "platform_import",
+                grade: "platinum",
+                xp: 0,
+                icon: u.icon,
+              });
+            }
+          }
+          showToast(
+            res.platinum_awarded
+              ? `Re-unlocked "${u.title}" + Replay Platinum in ${run.name}!`
+              : `Re-unlocked "${u.title}" in ${run.name}!`,
+            true
+          );
+        } else {
+          run.unlocked_ids = run.unlocked_ids.filter((id) => id !== u.achievement_id);
+          showToast(`Removed "${u.title}" from ${run.name}.`, true);
+        }
+        renderRunsBar();
+        renderGameHero();
+        renderAchievements();
+      } catch (err) {
+        runBtn.disabled = false;
+        showToast(err.message, false);
+      }
+    });
+    act.appendChild(runBtn);
+    body.appendChild(act);
+  } else if (!isUnlocked && u.achievement_id) {
     const unlockBtn = el("button", "Unlock (0 XP)", "btn");
     unlockBtn.type = "button";
     unlockBtn.addEventListener("click", async () => {
@@ -2198,10 +2488,14 @@ function openGameAchievements(gameId) {
   if (moreMenu) moreMenu.open = false;
   state.achGameFilter = String(gameId);
   state.achGroupFilter = "all";
+  state.gameRuns = [];
+  state.activeRunId = null;
+  renderRunsBar();
   const sel = document.getElementById("ach-game-filter");
   if (sel) sel.value = String(gameId);
   switchTab("achievements");
   fetchAchievements().catch((err) => showToast(err.message, false));
+  loadGameRuns(gameId);
 }
 
 async function loadPsnLookupConfig() {
@@ -3302,15 +3596,15 @@ function wireEvents() {
         cache_icons: true,
       });
       if (res.definitions_imported === 0 && res.unmatched > 0) {
-        const manualId = window.prompt(
-          "Could not auto-match this title on Steam. Paste the numeric Steam AppID from its store URL (e.g. 4150720) to link and fetch achievements:"
+        const manualVal = window.prompt(
+          "Could not auto-match this title on Steam. Paste EITHER its Steam store name (e.g. Drunken Goddess Reflux) OR numeric Steam AppID (e.g. 1748620):"
         );
-        if (manualId && /^\d+$/.test(manualId.trim())) {
-          res = await postAction("/api/actions/match-steam-catalog", {
-            game_id: gid,
-            steam_app_id: manualId.trim(),
-            cache_icons: true,
-          });
+        if (manualVal && manualVal.trim()) {
+          const cleanVal = manualVal.trim();
+          const payload = /^\d+$/.test(cleanVal)
+            ? { game_id: gid, steam_app_id: cleanVal, cache_icons: true }
+            : { game_id: gid, search_title: cleanVal, cache_icons: true };
+          res = await postAction("/api/actions/match-steam-catalog", payload);
         }
       }
       const msg =
@@ -3480,6 +3774,13 @@ function wireEvents() {
       showToast(err.message, false);
     }
   });
+  const btnHeroStartRun = document.getElementById("btn-hero-start-run");
+  if (btnHeroStartRun) {
+    btnHeroStartRun.addEventListener("click", () => {
+      if (!/^\d+$/.test(state.achGameFilter)) return;
+      promptAndStartReplayRun(Number(state.achGameFilter));
+    });
+  }
   const btnHeroMerge = document.getElementById("btn-hero-merge-game");
   if (btnHeroMerge) {
     btnHeroMerge.addEventListener("click", () => {
