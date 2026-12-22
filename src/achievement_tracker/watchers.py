@@ -1092,6 +1092,75 @@ def find_achievement_files_for_game(
     return found
 
 
+def _create_topmost_dialog_owner() -> int:
+    """Create a tiny hidden ``WS_EX_TOPMOST`` owner window so native dialogs open on top of the browser."""
+    user32 = ctypes.windll.user32
+    user32.CreateWindowExW.argtypes = [
+        wintypes.DWORD,
+        wintypes.LPCWSTR,
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        wintypes.HWND,
+        wintypes.HMENU,
+        wintypes.HINSTANCE,
+        wintypes.LPVOID,
+    ]
+    user32.CreateWindowExW.restype = wintypes.HWND
+    user32.SetWindowPos.argtypes = [
+        wintypes.HWND,
+        wintypes.HWND,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        wintypes.UINT,
+    ]
+    user32.SetWindowPos.restype = wintypes.BOOL
+    user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+    user32.SetForegroundWindow.restype = wintypes.BOOL
+    user32.BringWindowToTop.argtypes = [wintypes.HWND]
+    user32.BringWindowToTop.restype = wintypes.BOOL
+    # WS_EX_TOPMOST (0x00000008) | WS_EX_TOOLWINDOW (0x00000080)
+    # Place at center of primary screen so owned modal dialogs open visibly on screen
+    cx = max(100, int(user32.GetSystemMetrics(0) or 1280) // 2)
+    cy = max(100, int(user32.GetSystemMetrics(1) or 720) // 2)
+    hwnd = user32.CreateWindowExW(
+        0x00000088,
+        "STATIC",
+        "",
+        0,
+        cx,
+        cy,
+        1,
+        1,
+        0,
+        0,
+        0,
+        0,
+    )
+    if hwnd:
+        # HWND_TOPMOST = -1; SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE = 0x0013
+        user32.SetWindowPos(hwnd, wintypes.HWND(-1), 0, 0, 0, 0, 0x0013)
+        user32.BringWindowToTop(hwnd)
+        user32.SetForegroundWindow(hwnd)
+    return int(hwnd or 0)
+
+
+def _destroy_dialog_owner(hwnd: int) -> None:
+    if hwnd:
+        try:
+            user32 = ctypes.windll.user32
+            user32.DestroyWindow.argtypes = [wintypes.HWND]
+            user32.DestroyWindow.restype = wintypes.BOOL
+            user32.DestroyWindow(wintypes.HWND(hwnd))
+        except Exception:
+            pass
+
+
 def browse_achievement_file_dialog(
     *,
     title: str = "Select local achievement file",
@@ -1132,33 +1201,37 @@ def browse_achievement_file_dialog(
     comdlg32.GetOpenFileNameW.argtypes = [ctypes.POINTER(OPENFILENAMEW)]
     comdlg32.GetOpenFileNameW.restype = wintypes.BOOL
 
-    buf = ctypes.create_unicode_buffer(4096)
-    filt = "Achievement Files (*.json;*.ini;*.txt)\0*.json;*.ini;*.txt\0All Files (*.*)\0*.*\0\0"
-    ofn = OPENFILENAMEW()
-    ofn.lStructSize = ctypes.sizeof(OPENFILENAMEW)
-    ofn.lpstrFilter = filt
-    ofn.nFilterIndex = 1
-    ofn.lpstrFile = ctypes.cast(buf, wintypes.LPWSTR)
-    ofn.nMaxFile = len(buf)
-    ofn.lpstrTitle = title
-    if initial_dir is not None and initial_dir.is_dir():
-        ofn.lpstrInitialDir = str(initial_dir)
-    # OFN_FILEMUSTEXIST (0x1000) | OFN_PATHMUSTEXIST (0x0800) | OFN_NOCHANGEDIR (0x0008)
-    ofn.Flags = 0x00001808
+    owner = _create_topmost_dialog_owner()
+    try:
+        buf = ctypes.create_unicode_buffer(4096)
+        filt = "Achievement Files (*.json;*.ini;*.txt)\0*.json;*.ini;*.txt\0All Files (*.*)\0*.*\0\0"
+        ofn = OPENFILENAMEW()
+        ofn.lStructSize = ctypes.sizeof(OPENFILENAMEW)
+        if owner:
+            ofn.hwndOwner = wintypes.HWND(owner)
+        ofn.lpstrFilter = filt
+        ofn.nFilterIndex = 1
+        ofn.lpstrFile = ctypes.cast(buf, wintypes.LPWSTR)
+        ofn.nMaxFile = len(buf)
+        ofn.lpstrTitle = title
+        if initial_dir is not None and initial_dir.is_dir():
+            ofn.lpstrInitialDir = str(initial_dir)
+        # OFN_FILEMUSTEXIST (0x1000) | OFN_PATHMUSTEXIST (0x0800) | OFN_NOCHANGEDIR (0x0008)
+        ofn.Flags = 0x00001808
 
-    if comdlg32.GetOpenFileNameW(ctypes.byref(ofn)):
-        picked = buf.value.strip()
-        if picked:
-            return Path(picked)
-    return None
+        if comdlg32.GetOpenFileNameW(ctypes.byref(ofn)):
+            picked = buf.value.strip()
+            if picked:
+                return Path(picked)
+        return None
+    finally:
+        _destroy_dialog_owner(owner)
 
 
 def browse_folder_dialog(*, title: str = "Select folder") -> Path | None:
     """Open a native Windows folder picker via stdlib ``ctypes`` (``shell32.dll``) — zero deps."""
     if sys.platform != "win32" or "PYTEST_CURRENT_TEST" in os.environ:
         return None
-    import ctypes
-    from ctypes import wintypes
 
     class BROWSEINFOW(ctypes.Structure):
         _fields_ = [
@@ -1172,6 +1245,23 @@ def browse_folder_dialog(*, title: str = "Select folder") -> Path | None:
             ("iImage", ctypes.c_int),
         ]
 
+    BFFCALLBACK = ctypes.WINFUNCTYPE(
+        ctypes.c_int, wintypes.HWND, wintypes.UINT, wintypes.LPARAM, wintypes.LPARAM
+    )
+    user32 = ctypes.windll.user32
+
+    def _on_browse_event(hwnd: int, msg: int, _lp: int, _data: int) -> int:
+        # BFFM_INITIALIZED = 1 -> force dialog to front and topmost on screen
+        if msg == 1 and hwnd:
+            try:
+                user32.SetWindowPos(wintypes.HWND(hwnd), wintypes.HWND(-1), 0, 0, 0, 0, 0x0043)
+                user32.BringWindowToTop(wintypes.HWND(hwnd))
+                user32.SetForegroundWindow(wintypes.HWND(hwnd))
+            except Exception:
+                pass
+        return 0
+
+    cb = BFFCALLBACK(_on_browse_event)
     ole32 = ctypes.windll.ole32
     shell32 = ctypes.windll.shell32
     shell32.SHBrowseForFolderW.argtypes = [ctypes.POINTER(BROWSEINFOW)]
@@ -1182,13 +1272,17 @@ def browse_folder_dialog(*, title: str = "Select folder") -> Path | None:
     ole32.CoTaskMemFree.restype = None
 
     ole32.CoInitialize(None)
+    owner = _create_topmost_dialog_owner()
     try:
         disp = ctypes.create_unicode_buffer(1024)
         bi = BROWSEINFOW()
+        if owner:
+            bi.hwndOwner = wintypes.HWND(owner)
         bi.pszDisplayName = ctypes.cast(disp, wintypes.LPWSTR)
         bi.lpszTitle = title
         # BIF_RETURNONLYFSDIRS (0x0001) | BIF_NEWDIALOGSTYLE (0x0040)
         bi.ulFlags = 0x00000041
+        bi.lpfn = ctypes.cast(cb, ctypes.c_void_p)
         pidl = shell32.SHBrowseForFolderW(ctypes.byref(bi))
         if not pidl:
             return None
@@ -1202,6 +1296,7 @@ def browse_folder_dialog(*, title: str = "Select folder") -> Path | None:
             ole32.CoTaskMemFree(pidl)
         return None
     finally:
+        _destroy_dialog_owner(owner)
         ole32.CoUninitialize()
 
 
