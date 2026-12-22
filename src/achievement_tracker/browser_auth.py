@@ -36,6 +36,7 @@ from urllib.parse import urlsplit
 
 _WS_MAGIC = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 _STEAM_KEY_RE = re.compile(r"\bKey:\s*([0-9A-Fa-f]{32})\b")
+_STEAM_HEX32_RE = re.compile(r"\b([0-9A-F]{32})\b")
 _NPSSO_JSON_RE = re.compile(r'"npsso"\s*:\s*"([A-Za-z0-9_\-]{32,128})"')
 
 
@@ -349,9 +350,12 @@ def interactive_browser_sign_in(
 
             elif clean_provider == "steam":
                 cur_url = _eval_js_str(cdp, "window.location.href").lower()
-                if "steamcommunity.com/dev/apikey" in cur_url:
-                    body_txt = _eval_js_str(cdp, "document.body ? document.body.innerText : ''")
-                    m = _STEAM_KEY_RE.search(body_txt)
+                if "steamcommunity.com/dev/apikey" in cur_url or "steamcommunity.com/dev/registerkey" in cur_url:
+                    body_txt = _eval_js_str(
+                        cdp,
+                        "(document.getElementById('bodyContents_ex') || document.body) ? (document.getElementById('bodyContents_ex') || document.body).innerText : ''",
+                    )
+                    m = _STEAM_KEY_RE.search(body_txt) or _STEAM_HEX32_RE.search(body_txt)
                     if m:
                         return BrowserSignInResult(
                             provider="steam",
