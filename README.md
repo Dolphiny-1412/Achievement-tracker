@@ -2,7 +2,7 @@
 
 A launcher-independent, local-first PC & cross-platform game session and achievement hub that works for **any** game — Steam, PlayStation, Xbox / Game Pass, Epic Games, GOG Galaxy, emulators (`shadPS4`, `RPCS3`, RetroAchievements), standalone/offline installs, and delisted titles. Stores everything in a local SQLite database and runs either installed or straight from a USB drive (portable mode) with **zero third-party Python dependencies** on 64-bit Windows.
 
-> See [docs/STATUS.md](docs/STATUS.md) for verified test results (`295` automated tests), live Windows verification notes, and known limitations.
+> See [docs/STATUS.md](docs/STATUS.md) for verified test results (`296` automated tests), live Windows verification notes, and known limitations.
 
 ## Highlights
 
@@ -14,7 +14,7 @@ A launcher-independent, local-first PC & cross-platform game session and achieve
   - Searchable, filterable two-pane library sidebar with **Console / Device** filters (`PC`, `PS5`, `PS4`, `PS3`, `PS Vita`, `Xbox`, `Switch`, `Steam Deck`, `Mobile`, `Retro`), **Status** tags (`Playing`, `Completed`, `Backlog`, `On Hold`, `Dropped`), and automatic **Game vs. App** separation (excludes launchers & desktop utilities from counts, playtime, and XP).
   - **Official HD Game Art & Hero Banners:** Fetches official `512×512` PS5 cover art, `616×353` Steam HD capsules, and `1920×620` Steam `library_hero.jpg` Game Page backdrops sized cleanly to each image's aspect ratio (plus a local **Set Cover Icon** image picker).
   - **Spoiler-Safe Hidden Achievements, Missable Warnings & Credited Unlock Guides:** Locked hidden achievements mask title, description, and artwork (`?`) with per-card & modal **Reveal Spoiler / Hide Spoiler** toggles, plain-English **"How earned"** provenance, progressive 3-tier spoiler-free hints (with portable JSON Hint Pack import/export), on-demand **Fetch Unlock Guide** caching (PowerPyx + automatic **Steam Community Achievement Guide** fallback with uploader attribution and automatic **Missable** badge tagging/filtering), and editable personal notes.
-  - **Profile Level, XP & Live Celebrations:** Rarity-aware XP & rank progression (`Explorer` → `Grandmaster`), Pinned Trophy Showcase (up to 6 trophies), Closest to 100% Mastery & Rarest Unlocks shelves, 90-day play activity heatmap, offline Canvas **Share Trophy Card (PNG)** export, tiered Web Audio dashboard fanfares (Bronze / Silver / Gold / extravagant Platinum particle burst), and pure-Win32 always-on-top desktop achievement overlay popups with native tiered WAV chimes (even when the browser tab is closed).
+  - **Profile Level, XP, Gaming Recap & Live Celebrations:** Rarity-aware XP & rank progression (`Explorer` → `Grandmaster`), Pinned Trophy Showcase (up to 6 trophies), **Monthly & Yearly Gaming Recap** (This Month / This Year toggle + offline themed `960×540` **Share Recap Card PNG** export), Closest to 100% Mastery & Rarest Unlocks shelves, 90-day play activity heatmap, offline Canvas **Share Trophy Card (PNG)** export, tiered Web Audio dashboard fanfares (Bronze / Silver / Gold / extravagant Platinum particle burst), and pure-Win32 always-on-top desktop achievement overlay popups displaying real cached achievement artwork (via built-in Windows GDI+) with native tiered WAV chimes (even when the browser tab is closed).
   - **Windows System Tray & Auto-Start:** Pure-Win32 system tray host (`Launch in System Tray.vbs`) with a one-click **Start with Windows (System Tray)** toggle in *Manage & Sync*.
 
 ## Three-Layer Achievement Architecture
@@ -113,7 +113,7 @@ achievement-tracker build-portable dist\AchievementTracker-Portable --include-da
 | Path | Purpose |
 |---|---|
 | `src/achievement_tracker/` | Core package (pure Python stdlib runtime on 64-bit Windows, SQLite schema v16) |
-| `tests/` | Automated test suite (`295` tests via `pytest`) |
+| `tests/` | Automated test suite (`296` tests via `pytest`) |
 | `integrations/` | Playnite bridge & Heroic/custom launcher hooks |
 | `sdk/` | Layer 2 connector client SDK & external plugin example |
 | `fixtures/` | Runnable fake test game for Layer 2 connector protocol |

@@ -400,6 +400,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--game", default="Universal Achievement Tracker")
     p.add_argument("--grade", choices=["bronze", "silver", "gold", "platinum"], default="gold")
     p.add_argument("--desc", default="Desktop unlock popups are active on this PC.")
+    p.add_argument("--icon", type=Path, default=None, help="optional local PNG/JPG icon path (auto-picks a cached icon for --game if omitted)")
 
     p = sub.add_parser("tray", help="run dashboard + process monitor silently in the Windows system tray")
     p.add_argument("--port", type=int, default=8765)
@@ -925,6 +926,27 @@ def _cmd_monitor(args, db_path: Path, factory: ProviderFactory) -> int:
 
 
 def _cmd_test_notify(args, db_path: Path, _factory) -> int:
+    icon_file: Path | None = args.icon
+    if icon_file is None and db_path.is_file() and args.game:
+        conn = open_database(db_path)
+        try:
+            g = find_game(conn, args.game)
+            if g is not None:
+                row = conn.execute(
+                    """
+                    SELECT icon_path FROM achievements
+                    WHERE game_id = ? AND icon_path IS NOT NULL
+                    ORDER BY CASE WHEN lower(coalesce(grade, '')) = ? THEN 0 ELSE 1 END, id
+                    LIMIT 1
+                    """,
+                    (g.id, (args.grade or "").lower()),
+                ).fetchone()
+                if row and row["icon_path"]:
+                    cand = _icons_dir_for_db(db_path) / str(row["icon_path"])
+                    if cand.is_file():
+                        icon_file = cand
+        finally:
+            conn.close()
     notifier = WindowsOverlayNotifier(async_dispatch=False, data_dir=db_path.parent)
     ok = notifier.notify(
         UnlockNotification(
@@ -933,6 +955,7 @@ def _cmd_test_notify(args, db_path: Path, _factory) -> int:
             description=args.desc,
             source="tracker_auto",
             grade=args.grade,
+            icon_file=icon_file,
         )
     )
     if ok:

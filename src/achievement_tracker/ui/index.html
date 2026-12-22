@@ -183,6 +183,33 @@
           <div id="recent-unlocks" class="recent-grid"></div>
         </section>
 
+        <section id="recap-section" class="panel-glass hidden">
+          <div class="section-head">
+            <div>
+              <h2 class="compact-title">Gaming Recap · <span id="recap-period-label">—</span></h2>
+              <p class="muted small">Highlights from your local sessions and verified unlocks.</p>
+            </div>
+            <div class="filters">
+              <div class="chip-row" role="group" aria-label="Recap timeframe">
+                <button type="button" id="btn-recap-month" class="chip active">This Month</button>
+                <button type="button" id="btn-recap-year" class="chip">This Year</button>
+              </div>
+              <button type="button" id="btn-export-recap" class="btn small-btn primary">Share Recap Card (PNG)</button>
+            </div>
+          </div>
+          <div id="recap-stats" class="recap-kpis"></div>
+          <div class="recap-bottom">
+            <div class="recap-col">
+              <div class="small muted recap-subhead">Top Games</div>
+              <div id="recap-top-games" class="stack"></div>
+            </div>
+            <div class="recap-col">
+              <div class="small muted recap-subhead">Rarest Unlock</div>
+              <div id="recap-rarest" class="recap-rarest-box"></div>
+            </div>
+          </div>
+        </section>
+
         <section class="detect-bar panel-glass">
           <div class="section-head">
             <div>

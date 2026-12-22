@@ -120,6 +120,7 @@ const state = {
   achSortFilter: "default",
   achSearch: "",
   collapsedGroups: new Set(),
+  recapPeriod: "month",
   startupEnabled: false,
   startupSupported: false,
   settings: {
@@ -958,6 +959,8 @@ function renderOverview() {
       ...recent.map((u) => makeShelfCard(u, null))
     );
   }
+
+  renderRecapCard();
 
   if (state.sessions) {
     const sessRows = state.sessions.sessions.slice(0, 30).map((s) => {
@@ -2366,6 +2369,245 @@ function exportTrophyCardPng() {
   }, "image/png");
 }
 
+function renderRecapCard() {
+  const sec = document.getElementById("recap-section");
+  if (!sec || !state.summary || !state.summary.recap) return;
+  const period = state.recapPeriod === "year" ? "year" : "month";
+  const rec = state.summary.recap[period];
+  if (!rec) {
+    sec.classList.add("hidden");
+    return;
+  }
+  sec.classList.remove("hidden");
+  const lbl = document.getElementById("recap-period-label");
+  if (lbl) lbl.textContent = rec.label || (period === "year" ? "This Year" : "This Month");
+  const btnM = document.getElementById("btn-recap-month");
+  const btnY = document.getElementById("btn-recap-year");
+  if (btnM) btnM.classList.toggle("active", period === "month");
+  if (btnY) btnY.classList.toggle("active", period === "year");
+
+  const statsWrap = document.getElementById("recap-stats");
+  if (statsWrap) {
+    const kpis = [
+      ["Achievements", String(rec.unlocks_count || 0)],
+      ["Verified XP", `+${(rec.xp_earned || 0).toLocaleString()}`],
+      ["Platinums", String(rec.platinums || 0)],
+      ["Session Time", fmtDuration(rec.playtime_seconds || 0)],
+    ];
+    statsWrap.replaceChildren(
+      ...kpis.map(([k, v]) => {
+        const box = el("div", null, "recap-kpi");
+        box.appendChild(el("div", k, "recap-kpi-label"));
+        box.appendChild(el("div", v, "recap-kpi-val"));
+        return box;
+      })
+    );
+  }
+
+  const topWrap = document.getElementById("recap-top-games");
+  if (topWrap) {
+    const tops = rec.top_games || [];
+    if (tops.length === 0) {
+      topWrap.replaceChildren(el("p", "No activity recorded in this period yet.", "muted small"));
+    } else {
+      topWrap.replaceChildren(
+        ...tops.map((g, idx) => {
+          const r = el("div", null, "recap-game-row");
+          r.appendChild(el("span", `#${idx + 1} ${g.name}`, "small"));
+          const parts = [];
+          if (g.unlocks > 0) parts.push(`${g.unlocks} unlocked`);
+          if (g.playtime_seconds > 0) parts.push(fmtDuration(g.playtime_seconds));
+          r.appendChild(el("span", parts.join(" · ") || "Active", "small muted"));
+          r.addEventListener("click", () => openGameAchievements(g.game_id));
+          return r;
+        })
+      );
+    }
+  }
+
+  const rareWrap = document.getElementById("recap-rarest");
+  if (rareWrap) {
+    const ru = rec.rarest_unlock;
+    if (!ru) {
+      rareWrap.replaceChildren(el("p", "Unlock achievements with synced rarity % to highlight your rarest earn.", "muted small"));
+    } else {
+      const nodes = [
+        el("div", ru.title, "ach-title"),
+        el("div", ru.game_name || "Global", "small muted"),
+        el(
+          "div",
+          `${Number(ru.rarity_percent).toFixed(1)}% rare${ru.grade ? ` · ${String(ru.grade).toUpperCase()}` : ""}${ru.xp ? ` · +${ru.xp} XP` : ""}`,
+          "badge rarity-very-rare"
+        ),
+      ];
+      rareWrap.replaceChildren(...nodes);
+    }
+  }
+}
+
+function exportRecapCardPng() {
+  if (!state.summary || !state.summary.recap) {
+    showToast("Wait for dashboard data to load first.", false);
+    return;
+  }
+  const period = state.recapPeriod === "year" ? "year" : "month";
+  const rec = state.summary.recap[period];
+  if (!rec) return;
+
+  const cs = getComputedStyle(document.documentElement);
+  const bg = (cs.getPropertyValue("--bg") || "#0b0f17").trim();
+  const panel = (cs.getPropertyValue("--panel") || "#131926").trim();
+  const line = (cs.getPropertyValue("--line-bright") || "#2e3d59").trim();
+  const text = (cs.getPropertyValue("--text") || "#e8eef7").trim();
+  const muted = (cs.getPropertyValue("--muted") || "#8e9db5").trim();
+  const accent = (cs.getPropertyValue("--accent") || "#4fa3ff").trim();
+  const good = (cs.getPropertyValue("--good") || "#34d399").trim();
+
+  const canvas = document.createElement("canvas");
+  canvas.width = 960;
+  canvas.height = 540;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
+
+  const roundRect = (x, y, w, h, r) => {
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.arcTo(x + w, y, x + w, y + h, r);
+    ctx.arcTo(x + w, y + h, x, y + h, r);
+    ctx.arcTo(x, y + h, x, y, r);
+    ctx.arcTo(x, y, x + w, y, r);
+    ctx.closePath();
+  };
+
+  ctx.fillStyle = bg;
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+  roundRect(24, 24, 912, 492, 20);
+  ctx.fillStyle = panel;
+  ctx.fill();
+  ctx.strokeStyle = line;
+  ctx.lineWidth = 2;
+  ctx.stroke();
+
+  const who =
+    state.settings && state.settings.profile_name
+      ? `${String(state.settings.profile_name).toUpperCase()} · GAMING RECAP`
+      : "ACHIEVEMENT TRACKER · GAMING RECAP";
+  ctx.fillStyle = accent;
+  ctx.font = "700 15px Segoe UI, system-ui, sans-serif";
+  ctx.fillText(who, 56, 68);
+
+  ctx.fillStyle = text;
+  ctx.font = "800 34px Segoe UI, system-ui, sans-serif";
+  ctx.fillText(String(rec.label || (period === "year" ? "Year in Review" : "Monthly Recap")), 56, 112);
+
+  const kpis = [
+    ["ACHIEVEMENTS", String(rec.unlocks_count || 0)],
+    ["VERIFIED XP", `+${(rec.xp_earned || 0).toLocaleString()}`],
+    ["PLATINUMS", String(rec.platinums || 0)],
+    ["SESSION TIME", fmtDuration(rec.playtime_seconds || 0)],
+  ];
+  kpis.forEach(([lbl, val], idx) => {
+    const x = 56 + idx * 218;
+    roundRect(x, 138, 204, 86, 12);
+    ctx.fillStyle = bg;
+    ctx.fill();
+    ctx.strokeStyle = line;
+    ctx.lineWidth = 1;
+    ctx.stroke();
+    ctx.fillStyle = muted;
+    ctx.font = "700 12px Segoe UI, system-ui, sans-serif";
+    ctx.fillText(lbl, x + 14, 166);
+    ctx.fillStyle = idx === 1 ? good : text;
+    ctx.font = "800 24px Segoe UI, system-ui, sans-serif";
+    ctx.fillText(val, x + 14, 204);
+  });
+
+  // Left: Top Games
+  ctx.fillStyle = muted;
+  ctx.font = "700 13px Segoe UI, system-ui, sans-serif";
+  ctx.fillText("TOP GAMES", 56, 266);
+  const tops = rec.top_games || [];
+  if (tops.length === 0) {
+    ctx.fillStyle = muted;
+    ctx.font = "500 15px Segoe UI, system-ui, sans-serif";
+    ctx.fillText("No games recorded in this period yet.", 56, 304);
+  } else {
+    tops.slice(0, 3).forEach((g, idx) => {
+      const y = 280 + idx * 62;
+      roundRect(56, y, 470, 52, 10);
+      ctx.fillStyle = bg;
+      ctx.fill();
+      ctx.strokeStyle = line;
+      ctx.stroke();
+      ctx.fillStyle = accent;
+      ctx.font = "800 16px Segoe UI, system-ui, sans-serif";
+      ctx.fillText(`#${idx + 1}`, 72, y + 32);
+      ctx.fillStyle = text;
+      ctx.font = "700 15px Segoe UI, system-ui, sans-serif";
+      ctx.fillText(String(g.name || "").slice(0, 28), 108, y + 25);
+      ctx.fillStyle = muted;
+      ctx.font = "500 12px Segoe UI, system-ui, sans-serif";
+      const meta = [
+        g.unlocks > 0 ? `${g.unlocks} unlocked` : "",
+        g.playtime_seconds > 0 ? fmtDuration(g.playtime_seconds) : "",
+      ].filter(Boolean).join(" · ");
+      ctx.fillText(meta || "Active", 108, y + 43);
+    });
+  }
+
+  // Right: Rarest Unlock
+  ctx.fillStyle = muted;
+  ctx.font = "700 13px Segoe UI, system-ui, sans-serif";
+  ctx.fillText("RAREST VERIFIED UNLOCK", 552, 266);
+  roundRect(552, 280, 352, 176, 12);
+  ctx.fillStyle = bg;
+  ctx.fill();
+  ctx.strokeStyle = accent;
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+  const ru = rec.rarest_unlock;
+  if (!ru) {
+    ctx.fillStyle = muted;
+    ctx.font = "500 15px Segoe UI, system-ui, sans-serif";
+    ctx.fillText("No verified rare unlocks yet.", 572, 330);
+  } else {
+    ctx.fillStyle = accent;
+    ctx.font = "800 28px Segoe UI, system-ui, sans-serif";
+    ctx.fillText(`${Number(ru.rarity_percent).toFixed(1)}% RARE`, 572, 326);
+    ctx.fillStyle = text;
+    ctx.font = "700 18px Segoe UI, system-ui, sans-serif";
+    ctx.fillText(String(ru.title || "").slice(0, 30), 572, 362);
+    ctx.fillStyle = muted;
+    ctx.font = "500 14px Segoe UI, system-ui, sans-serif";
+    ctx.fillText(String(ru.game_name || "Global").slice(0, 34), 572, 390);
+    ctx.fillStyle = good;
+    ctx.font = "700 14px Segoe UI, system-ui, sans-serif";
+    const badgeTxt = [
+      ru.grade ? String(ru.grade).toUpperCase() : "",
+      ru.xp ? `+${ru.xp} XP` : "",
+    ].filter(Boolean).join(" · ");
+    if (badgeTxt) ctx.fillText(badgeTxt, 572, 424);
+  }
+
+  ctx.fillStyle = muted;
+  ctx.font = "500 12px Segoe UI, system-ui, sans-serif";
+  ctx.fillText(`Generated locally on ${fmtDate(new Date())} · Universal Portable Achievement Tracker`, 56, 492);
+
+  canvas.toBlob((blob) => {
+    if (!blob) return;
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `gaming-recap-${period}.png`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    showToast(`Downloaded ${rec.label || period} Gaming Recap PNG.`, true);
+  }, "image/png");
+}
+
 async function loadWatchers() {
   const wrap = document.getElementById("watcher-list");
   const emuWrap = document.getElementById("emu-watch-dirs");
@@ -3090,6 +3332,25 @@ function wireEvents() {
   } catch (_e) {
     // Ignore storage restrictions
   }
+  const btnRecapMonth = document.getElementById("btn-recap-month");
+  const btnRecapYear = document.getElementById("btn-recap-year");
+  const btnExportRecap = document.getElementById("btn-export-recap");
+  if (btnRecapMonth) {
+    btnRecapMonth.addEventListener("click", () => {
+      state.recapPeriod = "month";
+      renderRecapCard();
+    });
+  }
+  if (btnRecapYear) {
+    btnRecapYear.addEventListener("click", () => {
+      state.recapPeriod = "year";
+      renderRecapCard();
+    });
+  }
+  if (btnExportRecap) {
+    btnExportRecap.addEventListener("click", exportRecapCardPng);
+  }
+
   document.getElementById("btn-detect-running").addEventListener("click", detectRunningGames);
 
   const reloadAchievements = () => {

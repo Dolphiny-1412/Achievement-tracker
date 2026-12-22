@@ -318,6 +318,69 @@ _TIER_STYLE: dict[str, tuple[int, int, int, str, str]] = {
 }
 
 
+def _draw_gdiplus_image(hdc: int, icon_path: Path, x: int, y: int, w: int, h: int) -> bool:
+    """Draw a PNG/JPEG/GIF icon onto a Win32 HDC via built-in ``gdiplus.dll`` (zero third-party deps)."""
+    if sys.platform != "win32":
+        return False
+    try:
+        resolved = icon_path.resolve()
+        if not resolved.is_file():
+            return False
+    except OSError:
+        return False
+
+    class GdiplusStartupInput(ctypes.Structure):
+        _fields_ = [
+            ("GdiplusVersion", wintypes.UINT),
+            ("DebugEventCallback", ctypes.c_void_p),
+            ("SuppressBackgroundThread", wintypes.BOOL),
+            ("SuppressExternalCodecs", wintypes.BOOL),
+        ]
+
+    try:
+        gdip = ctypes.windll.gdiplus
+    except OSError:
+        return False
+
+    gdip.GdiplusStartup.argtypes = [ctypes.POINTER(ctypes.c_size_t), ctypes.POINTER(GdiplusStartupInput), ctypes.c_void_p]
+    gdip.GdiplusStartup.restype = ctypes.c_int
+    gdip.GdiplusShutdown.argtypes = [ctypes.c_size_t]
+    gdip.GdiplusShutdown.restype = None
+    gdip.GdipCreateFromHDC.argtypes = [wintypes.HDC, ctypes.POINTER(ctypes.c_void_p)]
+    gdip.GdipCreateFromHDC.restype = ctypes.c_int
+    gdip.GdipDeleteGraphics.argtypes = [ctypes.c_void_p]
+    gdip.GdipDeleteGraphics.restype = ctypes.c_int
+    gdip.GdipSetInterpolationMode.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    gdip.GdipSetInterpolationMode.restype = ctypes.c_int
+    gdip.GdipLoadImageFromFile.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_void_p)]
+    gdip.GdipLoadImageFromFile.restype = ctypes.c_int
+    gdip.GdipDisposeImage.argtypes = [ctypes.c_void_p]
+    gdip.GdipDisposeImage.restype = ctypes.c_int
+    gdip.GdipDrawImageRectI.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+    gdip.GdipDrawImageRectI.restype = ctypes.c_int
+
+    token = ctypes.c_size_t(0)
+    startup = GdiplusStartupInput(1, None, False, False)
+    if gdip.GdiplusStartup(ctypes.byref(token), ctypes.byref(startup), None) != 0:
+        return False
+    graphics = ctypes.c_void_p(0)
+    image = ctypes.c_void_p(0)
+    try:
+        if gdip.GdipCreateFromHDC(hdc, ctypes.byref(graphics)) != 0 or not graphics.value:
+            return False
+        # InterpolationModeHighQualityBicubic = 7
+        gdip.GdipSetInterpolationMode(graphics, 7)
+        if gdip.GdipLoadImageFromFile(str(resolved), ctypes.byref(image)) != 0 or not image.value:
+            return False
+        return gdip.GdipDrawImageRectI(graphics, image, int(x), int(y), int(w), int(h)) == 0
+    finally:
+        if image.value:
+            gdip.GdipDisposeImage(image)
+        if graphics.value:
+            gdip.GdipDeleteGraphics(graphics)
+        gdip.GdiplusShutdown(token)
+
+
 def _show_win32_overlay_popup(
     item: UnlockNotification,
     *,
@@ -504,8 +567,8 @@ def _show_win32_overlay_popup(
                 stripe_rc = wintypes.RECT(1, 10, 7, height - 10)
                 user32.FillRect(hdc, ctypes.byref(stripe_rc), brush_accent)
 
-                # Left trophy crest box
-                crest_size = 58 if is_plat else 52
+                # Left trophy crest box (renders actual cached achievement icon via GDI+ if available)
+                crest_size = 64 if is_plat else 56
                 crest_x = 18
                 crest_y = (height - crest_size) // 2
                 gdi32.SelectObject(hdc, pen_border)
@@ -514,9 +577,20 @@ def _show_win32_overlay_popup(
 
                 gdi32.SetBkMode(hdc, 1)  # TRANSPARENT
                 old_font = gdi32.SelectObject(hdc, font_glyph)
-                gdi32.SetTextColor(hdc, accent_col)
-                rc_glyph = wintypes.RECT(crest_x, crest_y, crest_x + crest_size, crest_y + crest_size)
-                user32.DrawTextW(hdc, glyph, -1, ctypes.byref(rc_glyph), DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX)
+                drew_icon = False
+                if item.icon_file is not None:
+                    drew_icon = _draw_gdiplus_image(
+                        hdc,
+                        item.icon_file,
+                        crest_x + 3,
+                        crest_y + 3,
+                        crest_size - 6,
+                        crest_size - 6,
+                    )
+                if not drew_icon:
+                    gdi32.SetTextColor(hdc, accent_col)
+                    rc_glyph = wintypes.RECT(crest_x, crest_y, crest_x + crest_size, crest_y + crest_size)
+                    user32.DrawTextW(hdc, glyph, -1, ctypes.byref(rc_glyph), DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX)
 
                 # Text column
                 tx = crest_x + crest_size + 14

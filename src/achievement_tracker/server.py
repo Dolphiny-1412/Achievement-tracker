@@ -613,6 +613,93 @@ def build_summary(
     )
     closest_to_mastery = closest_to_mastery[:6]
 
+    def _build_period_recap(since_dt: datetime, label: str) -> dict[str, Any]:
+        since_iso = to_iso(since_dt)
+        sess_rows = conn.execute(
+            """
+            SELECT s.game_id, s.started_at, s.ended_at, s.last_seen_at
+            FROM sessions s
+            JOIN games g ON g.id = s.game_id
+            WHERE g.category = 'game'
+              AND coalesce(s.ended_at, s.last_seen_at, s.started_at) >= ?
+            """,
+            (since_iso,),
+        ).fetchall()
+        play_by_gid: dict[int, float] = {}
+        sess_count = 0
+        for sr in sess_rows:
+            gid = int(sr["game_id"])
+            dur = _duration(sr["started_at"], sr["ended_at"] or sr["last_seen_at"])
+            if dur > 0:
+                play_by_gid[gid] = play_by_gid.get(gid, 0.0) + dur
+                sess_count += 1
+
+        period_unlocks = [
+            x
+            for x in deduped
+            if x["unlocked"]
+            and x.get("unlocked_at")
+            and str(x["unlocked_at"]) >= since_iso
+        ]
+        unlocks_by_gid: dict[int, int] = {}
+        xp_sum = 0
+        plat_sum = 0
+        rarest_item: dict[str, Any] | None = None
+        for x in period_unlocks:
+            if x["game_id"] is not None:
+                gid = int(x["game_id"])
+                unlocks_by_gid[gid] = unlocks_by_gid.get(gid, 0) + 1
+            eligible = is_xp_eligible(str(x["source"]), x.get("verification_level"))
+            if eligible:
+                xp_val = xp_for_achievement(
+                    None if x.get("grade_inferred") else x.get("grade"),
+                    x.get("rarity_percent"),
+                )
+                xp_sum += xp_val
+                if str(x.get("grade") or "").lower() == "platinum":
+                    plat_sum += 1
+                rp = x.get("rarity_percent")
+                if rp is not None:
+                    if rarest_item is None or float(rp) < float(rarest_item["rarity_percent"]):
+                        rarest_item = {
+                            "title": x["title"],
+                            "game_name": game_names_map.get(int(x["game_id"])) if x["game_id"] is not None else "Global",
+                            "rarity_percent": float(rp),
+                            "grade": x.get("grade"),
+                            "xp": xp_val,
+                        }
+
+        involved_gids = set(play_by_gid.keys()) | set(unlocks_by_gid.keys())
+        top_games = [
+            {
+                "game_id": gid,
+                "name": game_names_map.get(gid, f"Game #{gid}"),
+                "playtime_seconds": round(play_by_gid.get(gid, 0.0), 1),
+                "unlocks": unlocks_by_gid.get(gid, 0),
+            }
+            for gid in involved_gids
+            if gid not in app_ids
+        ]
+        top_games.sort(key=lambda g: (-g["unlocks"], -g["playtime_seconds"], str(g["name"]).casefold()))
+        return {
+            "label": label,
+            "since": since_iso,
+            "unlocks_count": len(period_unlocks),
+            "xp_earned": xp_sum,
+            "platinums": plat_sum,
+            "sessions_count": sess_count,
+            "playtime_seconds": round(sum(play_by_gid.values()), 1),
+            "top_games": top_games[:3],
+            "rarest_unlock": rarest_item,
+        }
+
+    month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    year_start = now.replace(month=1, day=1, hour=0, minute=0, second=0, microsecond=0)
+    recap = {
+        "month": _build_period_recap(month_start, now.strftime("%B %Y")),
+        "year": _build_period_recap(year_start, now.strftime("%Y")),
+    }
+
     return {
         "generated_at": to_iso(now),
         "mode": "portable" if is_portable() else "installed",
@@ -623,6 +710,7 @@ def build_summary(
         "total_definitions": total_definitions,
         "trophy_grades": trophy_grades,
         "profile_score": profile_score.to_dict(),
+        "recap": recap,
         "pinned_showcase": pinned_showcase,
         "rarest_unlocks": rarest_unlocks,
         "closest_to_mastery": closest_to_mastery,

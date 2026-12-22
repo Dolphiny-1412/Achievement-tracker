@@ -206,3 +206,130 @@ def test_hoyolab_zzz_summary_disabled_by_default_and_sync(tmp_path: Path) -> Non
         srv.shutdown()
         srv.server_close()
         t.join(timeout=3)
+
+
+def test_monthly_and_yearly_recap_and_gdiplus_missing_icon(tmp_path: Path) -> None:
+    from datetime import datetime, timezone
+
+    from achievement_tracker.notifications import _draw_gdiplus_image
+    from achievement_tracker.plugins import ImportedAchievement
+    from achievement_tracker.server import build_summary
+    from achievement_tracker.unlocks import manual_toggle_achievement_unlock, record_imported_achievements
+
+    assert _draw_gdiplus_image(0, tmp_path / "missing.png", 0, 0, 48, 48) is False
+
+    db_path = tmp_path / "recap.db"
+    conn = open_database(db_path)
+    try:
+        g1 = add_game(conn, "Bloodborne")
+        g2 = add_game(conn, "Hollow Knight")
+
+        # Bloodborne: June 2026 gold (4.5%), Feb 2026 platinum (2.1%), Nov 2025 bronze (50%)
+        record_imported_achievements(
+            conn,
+            game_id=g1,
+            items=[
+                ImportedAchievement(
+                    key="bb_gold",
+                    title="Yharnam Queen",
+                    description="Defeat Yharnam",
+                    achieved=True,
+                    unlocked_at=datetime(2026, 6, 10, 18, 0, tzinfo=timezone.utc),
+                    platform="psn",
+                    grade="gold",
+                    rarity_percent=4.5,
+                ),
+                ImportedAchievement(
+                    key="bb_plat",
+                    title="Bloodborne",
+                    description="All trophies acquired",
+                    achieved=True,
+                    unlocked_at=datetime(2026, 2, 14, 20, 0, tzinfo=timezone.utc),
+                    platform="psn",
+                    grade="platinum",
+                    rarity_percent=2.1,
+                ),
+                ImportedAchievement(
+                    key="bb_old",
+                    title="Old Trophy",
+                    description="From 2025",
+                    achieved=True,
+                    unlocked_at=datetime(2025, 11, 1, 10, 0, tzinfo=timezone.utc),
+                    platform="psn",
+                    grade="bronze",
+                    rarity_percent=50.0,
+                ),
+            ],
+            source="platform_import",
+            origin="platform_import",
+            verification_level="platform_verified",
+            adapter_id="psn",
+        )
+        # Hollow Knight: locked rare platinum self-reported in June 2026 -> 0 XP, 0 platinums, ignored for rarest!
+        record_imported_achievements(
+            conn,
+            game_id=g2,
+            items=[
+                ImportedAchievement(
+                    key="hk_self",
+                    title="Steel Heart",
+                    description="Self ticked",
+                    achieved=False,
+                    platform="psn",
+                    grade="platinum",
+                    rarity_percent=0.5,
+                ),
+            ],
+            source="platform_import",
+            origin="platform_import",
+            verification_level="platform_verified",
+            adapter_id="psn",
+        )
+        hk_aid = int(conn.execute("SELECT id FROM achievements WHERE key = 'hk_self'").fetchone()[0])
+        manual_toggle_achievement_unlock(
+            conn,
+            hk_aid,
+            unlocked=True,
+            clock=lambda: datetime(2026, 6, 12, 12, 0, tzinfo=timezone.utc),
+        )
+
+        # Sessions: 2h in June 2026, 3h in Feb 2026, 5h in Nov 2025
+        conn.execute(
+            "INSERT INTO sessions (game_id, started_at, ended_at, last_seen_at, end_reason) VALUES (?, ?, ?, ?, 'process_exit')",
+            (g1, "2026-06-10T16:00:00.000Z", "2026-06-10T18:00:00.000Z", "2026-06-10T18:00:00.000Z"),
+        )
+        conn.execute(
+            "INSERT INTO sessions (game_id, started_at, ended_at, last_seen_at, end_reason) VALUES (?, ?, ?, ?, 'process_exit')",
+            (g1, "2026-02-14T17:00:00.000Z", "2026-02-14T20:00:00.000Z", "2026-02-14T20:00:00.000Z"),
+        )
+        conn.execute(
+            "INSERT INTO sessions (game_id, started_at, ended_at, last_seen_at, end_reason) VALUES (?, ?, ?, ?, 'process_exit')",
+            (g2, "2025-11-01T10:00:00.000Z", "2025-11-01T15:00:00.000Z", "2025-11-01T15:00:00.000Z"),
+        )
+        conn.commit()
+
+        fixed_now = datetime(2026, 6, 15, 12, 0, 0, tzinfo=timezone.utc)
+        summary = build_summary(conn, clock=lambda: fixed_now)
+        recap = summary["recap"]
+
+        month = recap["month"]
+        assert month["label"] == "June 2026"
+        assert month["unlocks_count"] == 2  # 1 verified + 1 self-reported in June
+        assert month["platinums"] == 0  # self-reported platinum must NOT count!
+        assert month["xp_earned"] > 0
+        assert month["sessions_count"] == 1
+        assert month["playtime_seconds"] == 7200.0
+        assert month["rarest_unlock"]["title"] == "Yharnam Queen"  # self-reported 0.5% ignored!
+        assert month["top_games"][0]["name"] == "Bloodborne"
+
+        year = recap["year"]
+        assert year["label"] == "2026"
+        assert year["unlocks_count"] == 3  # June (2) + Feb (1), excludes 2025
+        assert year["platinums"] == 1
+        assert year["xp_earned"] > month["xp_earned"]
+        assert year["sessions_count"] == 2
+        assert year["playtime_seconds"] == 18000.0
+        assert year["rarest_unlock"]["title"] == "Bloodborne"
+        assert year["rarest_unlock"]["rarity_percent"] == 2.1
+    finally:
+        conn.close()
