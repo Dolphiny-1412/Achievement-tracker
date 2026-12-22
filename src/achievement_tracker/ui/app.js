@@ -3692,9 +3692,11 @@ function wireEvents() {
         cache_icons: true,
       });
       const msg =
-        `Catalog match: checked ${res.checked} game(s), linked ${res.matched_appids}, ` +
-        `imported ${res.definitions_imported} achievements, ` +
-        `${res.icons_downloaded} icons cached (${res.unmatched} unmatched).`;
+        res.definitions_imported === 0 && res.steam_online_enabled === false && res.checked > 0
+          ? `Checked ${res.checked} game(s) offline (0 new lists). Sign in with Steam under Connected Accounts to look up achievement lists for non-Steam games.`
+          : `Catalog match: checked ${res.checked} game(s), linked ${res.matched_appids}, ` +
+            `imported ${res.definitions_imported} achievements, ` +
+            `${res.icons_downloaded} icons cached (${res.unmatched} unmatched).`;
       info.textContent = msg;
       showToast(msg, true);
       await refresh({ forceAchievements: true });
@@ -4220,6 +4222,60 @@ function wireEvents() {
     "HoYoLAB"
   );
   wireAccountConnect("form-connect-ra", "retroachievements", { ra_api_key: "ra_api_key" }, "ra-connect-info", "RetroAchievements");
+
+  const wireBrowseFolder = (btnId, inputId, dialogTitle) => {
+    const btn = document.getElementById(btnId);
+    if (!btn) return;
+    btn.addEventListener("click", async () => {
+      btn.disabled = true;
+      try {
+        const res = await postAction("/api/actions/browse-folder", { title: dialogTitle });
+        if (res.folder_path) {
+          const inp = document.getElementById(inputId);
+          if (inp) inp.value = res.folder_path;
+        }
+      } catch (err) {
+        showToast(err.message, false);
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  };
+  wireBrowseFolder("btn-browse-scan-folder", "scan-custom-folder", "Choose your Games folder");
+  wireBrowseFolder("btn-browse-appid-folder", "appid-dir-path", "Choose a local achievement saves folder");
+
+  const wireBrowserSignIn = (btnId, provider, infoId, label) => {
+    const btn = document.getElementById(btnId);
+    if (!btn) return;
+    const origText = btn.textContent;
+    btn.addEventListener("click", async () => {
+      const info = document.getElementById(infoId);
+      btn.disabled = true;
+      btn.textContent = `Waiting for ${label} sign-in...`;
+      if (info) info.textContent = `Sign in inside the ${label} popup window that just opened. It will close automatically when connected.`;
+      try {
+        const res = await postAction("/api/actions/browser-signin", { provider });
+        if (res.cancelled || !res.connected) {
+          if (info) info.textContent = `${label} sign-in was closed before finishing.`;
+          return;
+        }
+        const msg = `${label} connected! Your session is saved encrypted in Windows Credential Manager — click Sync next.`;
+        if (info) info.textContent = msg;
+        showToast(msg, true);
+        await loadPluginsStatus();
+        if (provider === "hoyolab") await loadHoyolabZzzStatus();
+      } catch (err) {
+        if (info) info.textContent = err.message;
+        showToast(err.message, false);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = origText;
+      }
+    });
+  };
+  wireBrowserSignIn("btn-signin-psn", "psn", "psn-lookup-info", "PlayStation");
+  wireBrowserSignIn("btn-signin-steam", "steam", "steam-connect-info", "Steam");
+  wireBrowserSignIn("btn-signin-hoyolab", "hoyolab", "hoyolab-zzz-info", "HoYoLAB");
 
   const btnImportPsnAll = document.getElementById("btn-import-psn-all");
   if (btnImportPsnAll) {

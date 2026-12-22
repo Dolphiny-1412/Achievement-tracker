@@ -894,12 +894,7 @@ def scan_epic(
 
 
 def _default_xbox_roots() -> list[Path]:
-    roots: list[Path] = []
-    for ch in "CDEFGHIJKLMNOPQRSTUVWXYZ":
-        cand = Path(f"{ch}:\\XboxGames")
-        if cand.is_dir():
-            roots.append(cand)
-    return roots
+    return _mounted_drive_subfolders("XboxGames")
 
 
 def _parse_microsoft_game_config(cfg_path: Path) -> tuple[str | None, str | None, str | None]:
@@ -945,17 +940,24 @@ def scan_xbox(
     result = ScanResult()
     seen_dirs: set[str] = set()
     for root in targets:
-        if not root.is_dir():
-            continue
-        for sub in sorted(root.iterdir()):
-            if not sub.is_dir():
+        try:
+            if not root.is_dir():
                 continue
-            cfg = sub / "Content" / "MicrosoftGame.config"
-            content_dir = sub / "Content"
-            if not cfg.is_file():
-                cfg = sub / "MicrosoftGame.config"
-                content_dir = sub
-            if not cfg.is_file():
+            subs = sorted(root.iterdir())
+        except OSError:
+            continue
+        for sub in subs:
+            try:
+                if not sub.is_dir():
+                    continue
+                cfg = sub / "Content" / "MicrosoftGame.config"
+                content_dir = sub / "Content"
+                if not cfg.is_file():
+                    cfg = sub / "MicrosoftGame.config"
+                    content_dir = sub
+                if not cfg.is_file():
+                    continue
+            except OSError:
                 continue
             norm = normalize_path(str(sub))
             if norm in seen_dirs:
@@ -1173,10 +1175,18 @@ def scan_ubisoft(
         )
     )
     for root in targets:
-        if not root.is_dir():
+        try:
+            if not root.is_dir():
+                continue
+            subs = sorted(root.iterdir())
+        except OSError:
             continue
-        for sub in sorted(root.iterdir()):
-            if sub.is_dir():
+        for sub in subs:
+            try:
+                is_d = sub.is_dir()
+            except OSError:
+                continue
+            if is_d:
                 _append_launcher_game(
                     result, seen_dirs, launcher="Ubisoft", game_dir=sub, pe_reader=pe_reader
                 )
@@ -1213,10 +1223,17 @@ def scan_battlenet(
 
     targets = list(roots) if roots is not None else _mounted_drive_subfolders("Battle.net")
     for root in targets:
-        if not root.is_dir():
+        try:
+            if not root.is_dir():
+                continue
+            subs = sorted(root.iterdir())
+        except OSError:
             continue
-        for sub in sorted(root.iterdir()):
-            if not sub.is_dir():
+        for sub in subs:
+            try:
+                if not sub.is_dir():
+                    continue
+            except OSError:
                 continue
             if sub.name.lower().startswith("battle.net") or sub.name.startswith("."):
                 continue
@@ -1371,17 +1388,51 @@ def _read_local_steam_appid(game_dir: Path, primary_exe: Path | None = None) -> 
     return None
 
 
+def scan_common_game_folders(
+    roots: Sequence[Path] | None = None, *, pe_reader=read_pe_version_strings
+) -> ScanResult:
+    """Auto-scan common top-level standalone game directories across mounted Windows drives."""
+    targets = (
+        list(roots)
+        if roots is not None
+        else _mounted_drive_subfolders("Games", "PC Games", "My Games", "Installed Games")
+    )
+    combined = ScanResult()
+    seen_dirs: set[str] = set()
+    for root in targets:
+        try:
+            if not root.is_dir():
+                continue
+        except OSError:
+            continue
+        r = scan_folder(root, label="PC Folder", pe_reader=pe_reader)
+        for g in r.games:
+            key = normalize_path(str(g.install_dir))
+            if key not in seen_dirs:
+                seen_dirs.add(key)
+                combined.games.append(g)
+        combined.skipped.extend(r.skipped)
+    return combined
+
+
 def scan_folder(
     folder: str | Path, *, label: str = "Folder", pe_reader=read_pe_version_strings
 ) -> ScanResult:
     """Scan a user games directory where each immediate subfolder is a game."""
     root = Path(folder)
     result = ScanResult()
-    if not root.is_dir():
+    try:
+        if not root.is_dir():
+            return result
+        children = sorted(root.iterdir())
+    except OSError:
         return result
-    for sub in sorted(root.iterdir()):
-        if not sub.is_dir():
-            result.skipped.append(SkippedEntry(sub.name, sub, "not a directory"))
+    for sub in children:
+        try:
+            if not sub.is_dir():
+                result.skipped.append(SkippedEntry(sub.name, sub, "not a directory"))
+                continue
+        except OSError:
             continue
         exes, ignored = find_exes(sub)
         if not exes:

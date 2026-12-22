@@ -59,6 +59,7 @@ from .adapters.steam import (
 )
 from .adapters.valorant import load_valorant_state, sync_valorant_matches
 from .backup import BackupError, backup_database
+from .browser_auth import BrowserAuthError, interactive_browser_sign_in
 from .credentials import (
     KNOWN_SECRETS,
     CredentialError,
@@ -80,6 +81,7 @@ from .discovery import (
     reclassify_known_apps,
     register_discovered,
     scan_battlenet,
+    scan_common_game_folders,
     scan_epic,
     scan_folder,
     scan_gog,
@@ -155,6 +157,7 @@ from .unlocks import (
     manual_toggle_achievement_unlock,
     record_imported_achievements,
     record_manual_achievement,
+    sync_derived_platinums,
 )
 from .watchers import (
     BULK_MAP_FORMATS,
@@ -163,6 +166,7 @@ from .watchers import (
     WatcherConfigError,
     auto_discover_appid_directories,
     browse_achievement_file_dialog,
+    browse_folder_dialog,
     find_achievement_files_for_game,
     load_watcher_config,
     save_watcher_config,
@@ -208,6 +212,7 @@ ACTION_ROUTES = frozenset(
         "/api/actions/import-psn",
         "/api/actions/save-account-secret",
         "/api/actions/delete-account-secret",
+        "/api/actions/browser-signin",
         "/api/actions/match-steam-catalog",
         "/api/actions/match-psn-catalog",
         "/api/actions/fetch-psn-catalog",
@@ -243,6 +248,7 @@ ACTION_ROUTES = frozenset(
         "/api/actions/auto-find-appid-dirs",
         "/api/actions/find-game-achievement-file",
         "/api/actions/browse-achievement-file",
+        "/api/actions/browse-folder",
         "/api/actions/set-watcher-options",
         "/api/actions/set-game-category",
         "/api/actions/set-game-hidden",
@@ -2070,34 +2076,25 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
                     discovered = []
                     skipped_count = 0
-                    if do_steam:
-                        r = scan_steam()
-                        discovered.extend(r.games)
-                        skipped_count += len(r.skipped)
-                    if do_epic:
-                        r = scan_epic()
-                        discovered.extend(r.games)
-                        skipped_count += len(r.skipped)
-                    if do_xbox:
-                        r = scan_xbox()
-                        discovered.extend(r.games)
-                        skipped_count += len(r.skipped)
-                    if do_ubisoft:
-                        r = scan_ubisoft()
-                        discovered.extend(r.games)
-                        skipped_count += len(r.skipped)
-                    if do_battlenet:
-                        r = scan_battlenet()
-                        discovered.extend(r.games)
-                        skipped_count += len(r.skipped)
-                    if do_gog:
-                        r = scan_gog()
-                        discovered.extend(r.games)
-                        skipped_count += len(r.skipped)
-                    if do_riot:
-                        r = scan_riot()
-                        discovered.extend(r.games)
-                        skipped_count += len(r.skipped)
+                    scanners: list[tuple[bool, Callable[[], Any]]] = [
+                        (do_steam, scan_steam),
+                        (do_epic, scan_epic),
+                        (do_xbox, scan_xbox),
+                        (do_ubisoft, scan_ubisoft),
+                        (do_battlenet, scan_battlenet),
+                        (do_gog, scan_gog),
+                        (do_riot, scan_riot),
+                        (bool(body.get("common_folders", True)), scan_common_game_folders),
+                    ]
+                    for enabled_sc, fn in scanners:
+                        if not enabled_sc:
+                            continue
+                        try:
+                            r = fn()
+                            discovered.extend(r.games)
+                            skipped_count += len(r.skipped)
+                        except OSError:
+                            continue
                     if folder_raw:
                         folder_path = Path(folder_raw)
                         if not folder_path.is_dir():
@@ -2205,14 +2202,18 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     )
                     icons_dl = 0
                     if cache_icons and enrich.definitions_imported > 0:
-                        ic = cache_icons_for_database(
-                            conn,
-                            cache_dir=self.server.db_path.parent / "cache" / "icons",
-                            game_id=raw_gid if isinstance(raw_gid, int) else None,
-                            platform="steam",
-                            limit=None,
-                        )
-                        icons_dl = ic.downloaded
+                        try:
+                            ic = cache_icons_for_database(
+                                conn,
+                                cache_dir=self.server.db_path.parent / "cache" / "icons",
+                                game_id=raw_gid if isinstance(raw_gid, int) else None,
+                                platform="steam",
+                                limit=None,
+                            )
+                            icons_dl = ic.downloaded
+                        except (OSError, AdapterError):
+                            pass
+                    steam_online_enabled = "steam" in load_enabled_plugins(self.server.db_path.parent)
                     self._send_json(
                         HTTPStatus.OK,
                         {
@@ -2223,6 +2224,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                             "definitions_imported": enrich.definitions_imported,
                             "unmatched": enrich.unmatched,
                             "icons_downloaded": icons_dl,
+                            "steam_online_enabled": steam_online_enabled,
                         },
                     )
                     return
@@ -2688,6 +2690,37 @@ class DashboardHandler(BaseHTTPRequestHandler):
                         },
                     )
                     return
+                if route == "/api/actions/browser-signin":
+                    provider = _body_str(body, "provider").lower()
+                    res = interactive_browser_sign_in(provider)
+                    if res.cancelled or not res.secrets:
+                        self._send_json(
+                            HTTPStatus.OK,
+                            {"ok": True, "provider": provider, "connected": False, "cancelled": True},
+                        )
+                        return
+                    store = (
+                        self.server.credential_store
+                        if self.server.credential_store is not None
+                        else default_credential_store()
+                    )
+                    saved_names: list[str] = []
+                    for sn, sv in res.secrets.items():
+                        if sn in KNOWN_SECRETS and sv.strip():
+                            store.set(sn, sv.strip())
+                            saved_names.append(sn)
+                    set_plugin_enabled(self.server.db_path.parent, provider, True)
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "provider": provider,
+                            "connected": True,
+                            "cancelled": False,
+                            "saved": saved_names,
+                        },
+                    )
+                    return
                 if route == "/api/actions/import-psn":
                     data_dir = self.server.db_path.parent
                     npsso = resolve_secret("psn_npsso", store=self.server.credential_store) or ""
@@ -2884,13 +2917,13 @@ class DashboardHandler(BaseHTTPRequestHandler):
                             + gi.downloaded
                             + gi.from_trophy_fallback
                         )
-                    except OSError:
+                    except (OSError, AdapterError):
                         pass
                     ic_dl = 0
                     try:
                         ic = cache_icons_for_database(conn, cache_dir=icons_dir)
                         ic_dl = ic.downloaded
-                    except OSError:
+                    except (OSError, AdapterError):
                         pass
 
                     sync_derived_platinums(conn, clock=self.server.clock)
@@ -3538,7 +3571,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     do_add = bool(body.get("add", True))
                     do_sync = bool(body.get("sync", True))
                     data_dir = self.server.db_path.parent
-                    found_pairs = auto_discover_appid_directories(conn)
+                    found_pairs = auto_discover_appid_directories(conn, include_unlinked=True)
                     added_dirs: list[str] = []
                     synced_games = 0
                     total_new = 0
@@ -3609,6 +3642,18 @@ class DashboardHandler(BaseHTTPRequestHandler):
                         },
                     )
                     return
+                if route == "/api/actions/browse-folder":
+                    raw_title = _body_opt_str(body, "title") or "Select folder"
+                    picked = browse_folder_dialog(title=raw_title)
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "supported": sys.platform == "win32",
+                            "folder_path": str(picked) if picked is not None else None,
+                        },
+                    )
+                    return
                 if route == "/api/actions/set-game-category":
                     gid = _body_int(body, "game_id")
                     cat = _body_str(body, "category").lower()
@@ -3670,6 +3715,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
         except (
             AdapterError,
+            BrowserAuthError,
             PluginDisabledError,
             TrayError,
             RegistryError,
@@ -3687,6 +3733,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
         except sqlite3.Error:
             self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "database error"})
+        except Exception as exc:
+            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc) or "unexpected server error"})
 
     # -- security & I/O helpers ---------------------------------------------
 

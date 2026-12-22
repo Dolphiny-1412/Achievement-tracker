@@ -1456,6 +1456,18 @@ tr:last-child td { border-bottom: none; }
 .sub-step {
   margin-top: 6px;
 }
+.signin-hero-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 12px 0 8px;
+}
+.manual-key-details {
+  margin-top: 8px;
+}
+.manual-key-details > summary {
+  cursor: pointer;
+}
 .advanced-tools {
   margin-top: 16px;
   border: 1px solid var(--line);

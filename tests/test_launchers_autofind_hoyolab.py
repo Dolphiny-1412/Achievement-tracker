@@ -557,7 +557,41 @@ def test_guided_connected_accounts_save_and_disconnect_secrets_never_leak(tmp_pa
         assert ddoc["enabled"] is False and ddoc["secret_configured"] is False
         assert mem_store.get("hoyolab_ltuid") is None
         assert mem_store.get("hoyolab_ltoken") is None
+
+        # Sync-all, browse-folder, and browser-signin all return clean HTTP 200 on a fresh DB
+        st_sa, sadoc = _post("/api/actions/sync-all", {})
+        assert st_sa == 200 and sadoc["ok"] is True
+        st_bf, bfdoc = _post("/api/actions/browse-folder", {"title": "Pick folder"})
+        assert st_bf == 200 and bfdoc["ok"] is True and bfdoc["folder_path"] is None
+        st_bs, bsdoc = _post("/api/actions/browser-signin", {"provider": "psn"})
+        assert st_bs == 200 and bsdoc["ok"] is True and bsdoc["cancelled"] is True
     finally:
         srv.shutdown()
         srv.server_close()
         t.join(timeout=3)
+
+
+def test_auto_find_works_on_blank_db_and_common_game_folders(tmp_path: Path) -> None:
+    from achievement_tracker.discovery import scan_common_game_folders
+
+    # Blank DB (0 games linked) still discovers structural <appid>/achievements.json when include_unlinked=True
+    db_path = tmp_path / "blank.db"
+    conn = open_database(db_path)
+    try:
+        root = tmp_path / "public_docs"
+        p = root / "Saves" / "1245620"
+        p.mkdir(parents=True)
+        (p / "achievements.json").write_text('{"ACH_1": {"earned": true}}', encoding="utf-8")
+        found = auto_discover_appid_directories(conn, search_roots=[root], include_unlinked=True)
+        assert len(found) == 1
+        assert found[0][0] == (root / "Saves").resolve()
+        assert found[0][1] == 1
+    finally:
+        conn.close()
+
+    # scan_common_game_folders discovers games inside a standard Games directory safely
+    groot = tmp_path / "Games"
+    (groot / "Hollow Knight").mkdir(parents=True)
+    (groot / "Hollow Knight" / "hollow_knight.exe").write_bytes(b"MZ")
+    res = scan_common_game_folders(roots=[groot], pe_reader=lambda _p: {})
+    assert [g.title for g in res.games] == ["Hollow Knight"]

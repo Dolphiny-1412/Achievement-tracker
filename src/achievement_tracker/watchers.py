@@ -922,7 +922,7 @@ _AUTO_SCAN_SKIP_DIRS: frozenset[str] = frozenset(
 def default_achievement_search_roots() -> list[Path]:
     """Return standard OS user-data roots for generic structural achievement folder discovery."""
     cands: list[Path] = []
-    for env_key in ("APPDATA", "LOCALAPPDATA"):
+    for env_key in ("APPDATA", "LOCALAPPDATA", "PROGRAMDATA"):
         val = os.environ.get(env_key)
         if val:
             cands.append(Path(val))
@@ -952,6 +952,7 @@ def _walk_for_appid_parents(
     target_appids: set[str],
     *,
     max_depth: int = 3,
+    allow_any_appid: bool = False,
 ) -> dict[Path, list[tuple[str, Path, str]]]:
     """Generically find parent folders containing ``<appid>/.../achievements.(json|ini|txt)``."""
     found_parents: dict[Path, list[tuple[str, Path, str]]] = {}
@@ -970,7 +971,12 @@ def _walk_for_appid_parents(
             except OSError:
                 continue
             cname = child.name
-            if cname.isdigit() and (not target_appids or cname in target_appids):
+            is_numeric_appid = cname.isdigit() and (
+                (target_appids and cname in target_appids)
+                or (allow_any_appid and 3 <= len(cname) <= 9)
+                or (not target_appids and 3 <= len(cname) <= 9)
+            )
+            if is_numeric_appid:
                 hit = _find_achievement_file_in_dir(child, max_depth=2)
                 if hit is not None:
                     fpath, fmt = hit
@@ -987,12 +993,15 @@ def auto_discover_appid_directories(
     conn: sqlite3.Connection,
     *,
     search_roots: Sequence[Path] | None = None,
+    include_unlinked: bool = False,
 ) -> list[tuple[Path, int]]:
-    """Discover parent folders containing ``<steam_appid>/achievements.(json|ini|txt)`` for library games.
+    """Discover parent folders containing ``<steam_appid>/achievements.(json|ini|txt)``.
 
-    Uses purely structural matching (numeric subfolder matching a registered Steam AppID
-    with a standard ``achievements.json`` / ``.ini`` / ``.txt`` file inside) — zero
-    hardcoded third-party tool names or paths. Returns ``[(parent_dir, matched_game_count)]``.
+    Uses purely structural matching (numeric AppID subfolder with a standard
+    ``achievements.json`` / ``.ini`` / ``.txt`` file inside) — zero hardcoded
+    third-party tool names or paths. When ``include_unlinked=True`` (or when no
+    Steam AppIDs are linked yet), also discovers numeric AppID save folders for
+    games not yet linked to Steam. Returns ``[(parent_dir, matched_game_count)]``.
     """
     target_appids = {
         str(r[0]).strip()
@@ -1001,14 +1010,19 @@ def auto_discover_appid_directories(
         ).fetchall()
         if str(r[0] or "").strip().isdigit()
     }
-    if not target_appids:
+    if not target_appids and not include_unlinked:
         return []
     roots = list(search_roots) if search_roots is not None else default_achievement_search_roots()
     agg: dict[str, tuple[Path, set[str]]] = {}
     for root in roots:
-        if not root.is_dir():
+        try:
+            if not root.is_dir():
+                continue
+        except OSError:
             continue
-        for parent, hits in _walk_for_appid_parents(root, target_appids, max_depth=3).items():
+        for parent, hits in _walk_for_appid_parents(
+            root, target_appids, max_depth=3, allow_any_appid=include_unlinked
+        ).items():
             try:
                 norm_key = str(parent.resolve()).casefold()
             except OSError:
@@ -1126,6 +1140,58 @@ def browse_achievement_file_dialog(
         if picked:
             return Path(picked)
     return None
+
+
+def browse_folder_dialog(*, title: str = "Select folder") -> Path | None:
+    """Open a native Windows folder picker via stdlib ``ctypes`` (``shell32.dll``) — zero deps."""
+    if sys.platform != "win32" or "PYTEST_CURRENT_TEST" in os.environ:
+        return None
+    import ctypes
+    from ctypes import wintypes
+
+    class BROWSEINFOW(ctypes.Structure):
+        _fields_ = [
+            ("hwndOwner", wintypes.HWND),
+            ("pidlRoot", ctypes.c_void_p),
+            ("pszDisplayName", wintypes.LPWSTR),
+            ("lpszTitle", wintypes.LPCWSTR),
+            ("ulFlags", wintypes.UINT),
+            ("lpfn", ctypes.c_void_p),
+            ("lParam", wintypes.LPARAM),
+            ("iImage", ctypes.c_int),
+        ]
+
+    ole32 = ctypes.windll.ole32
+    shell32 = ctypes.windll.shell32
+    shell32.SHBrowseForFolderW.argtypes = [ctypes.POINTER(BROWSEINFOW)]
+    shell32.SHBrowseForFolderW.restype = ctypes.c_void_p
+    shell32.SHGetPathFromIDListW.argtypes = [ctypes.c_void_p, wintypes.LPWSTR]
+    shell32.SHGetPathFromIDListW.restype = wintypes.BOOL
+    ole32.CoTaskMemFree.argtypes = [ctypes.c_void_p]
+    ole32.CoTaskMemFree.restype = None
+
+    ole32.CoInitialize(None)
+    try:
+        disp = ctypes.create_unicode_buffer(1024)
+        bi = BROWSEINFOW()
+        bi.pszDisplayName = ctypes.cast(disp, wintypes.LPWSTR)
+        bi.lpszTitle = title
+        # BIF_RETURNONLYFSDIRS (0x0001) | BIF_NEWDIALOGSTYLE (0x0040)
+        bi.ulFlags = 0x00000041
+        pidl = shell32.SHBrowseForFolderW(ctypes.byref(bi))
+        if not pidl:
+            return None
+        try:
+            path_buf = ctypes.create_unicode_buffer(4096)
+            if shell32.SHGetPathFromIDListW(pidl, path_buf):
+                val = path_buf.value.strip()
+                if val:
+                    return Path(val)
+        finally:
+            ole32.CoTaskMemFree(pidl)
+        return None
+    finally:
+        ole32.CoUninitialize()
 
 
 def sync_install_dir_achievements(
