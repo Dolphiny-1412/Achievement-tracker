@@ -3152,10 +3152,12 @@ function wireEvents() {
         const res = await postAction("/api/actions/sync-game", { game_id: gid });
         const parts = [];
         if (res.newly_unlocked > 0) parts.push(`${res.newly_unlocked} newly unlocked`);
+        if (res.save_files_synced > 0) parts.push(`${res.save_files_synced} save file(s) synced`);
         if (res.steam_definitions > 0) parts.push(`${res.steam_definitions} Steam achievements`);
         if (res.psn_definitions > 0) parts.push(`${res.psn_definitions} PSN trophies`);
         if (res.guides_matched > 0) parts.push(`${res.guides_matched} guides`);
-        if (res.icons_downloaded > 0) parts.push(`${res.icons_downloaded} icons`);
+        if (res.game_icon_updated) parts.push("cover art updated");
+        if (res.icons_downloaded > 0) parts.push(`${res.icons_downloaded} achievement icons`);
         const msg =
           parts.length > 0
             ? `Synced "${res.game_name}": ${parts.join(", ")}.`

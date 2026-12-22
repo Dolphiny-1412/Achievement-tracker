@@ -25,6 +25,7 @@ import sqlite3
 import time
 import unicodedata
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Sequence
 from urllib.parse import quote, urlencode, urlsplit
 
@@ -889,6 +890,7 @@ def _resolve_steam_appid_for_game(
     game_name: str,
     *,
     allow_remote_search: bool = False,
+    data_dir: Path | None = None,
 ) -> str | None:
     row = conn.execute(
         "SELECT external_id FROM game_external_ids WHERE game_id = ? AND platform = 'steam' LIMIT 1",
@@ -904,14 +906,25 @@ def _resolve_steam_appid_for_game(
         if m:
             return m.group(1)
     if allow_remote_search and game_name.strip():
-        try:
-            from .adapters.steam import search_steam_app_by_title
+        resolved_dir = data_dir
+        if resolved_dir is None:
+            try:
+                db_row = conn.execute("PRAGMA database_list").fetchone()
+                db_file = str(db_row[2] or "").strip() if db_row and len(db_row) > 2 else ""
+                if db_file and db_file != ":memory:":
+                    resolved_dir = Path(db_file).parent
+            except sqlite3.Error:
+                resolved_dir = None
+        if resolved_dir is not None:
+            try:
+                from .adapters.steam import search_steam_app_by_title
+                from .plugins import PluginDisabledError
 
-            hit = search_steam_app_by_title(game_name)
-            if hit is not None:
-                return str(hit[0])
-        except AdapterError:
-            return None
+                hit = search_steam_app_by_title(game_name, data_dir=resolved_dir)
+                if hit is not None:
+                    return str(hit.app_id)
+            except (AdapterError, PluginDisabledError, OSError):
+                return None
     return None
 
 
@@ -921,6 +934,7 @@ def sync_how_to_earn_for_game(
     *,
     fetcher: HttpFetcher | None = None,
     prefer_steam_community: bool = False,
+    data_dir: Path | None = None,
 ) -> GuideSyncSummary:
     """Fetch and cache 'How to earn' walkthroughs + missable flags for ``game_id``.
 
@@ -975,7 +989,11 @@ def sync_how_to_earn_for_game(
     need_steam = (not results) or (len(norm_to_rows) > 0 and (len(pp_covered) / len(norm_to_rows)) < 0.75)
     if need_steam:
         steam_appid = _resolve_steam_appid_for_game(
-            conn, game_id, game_name, allow_remote_search=(fetcher is None)
+            conn,
+            game_id,
+            game_name,
+            allow_remote_search=(fetcher is None),
+            data_dir=data_dir,
         )
         if steam_appid:
             try:

@@ -609,9 +609,16 @@ def test_auto_find_works_on_blank_db_and_common_game_folders(tmp_path: Path) -> 
 
 def test_sync_game_endpoint_returns_clean_summary(tmp_path: Path) -> None:
     db_path = tmp_path / "sync_game.db"
+    game_dir = tmp_path / "Cuphead"
+    game_dir.mkdir()
+    (game_dir / "achievements.json").write_text(
+        json.dumps({"BOSS_1": {"earned": True, "earned_time": 1700000000}}),
+        encoding="utf-8",
+    )
     conn = open_database(db_path)
     try:
         gid = add_game(conn, "Cuphead")
+        add_executable(conn, gid, install_dir=str(game_dir))
     finally:
         conn.close()
 
@@ -638,11 +645,13 @@ def test_sync_game_endpoint_returns_clean_summary(tmp_path: Path) -> None:
         )
         r = c.getresponse()
         doc = json.loads(r.read())
-        assert r.status == 200
+        assert r.status == 200, doc
         assert doc["ok"] is True
         assert doc["game_id"] == gid
         assert doc["game_name"] == "Cuphead"
-        assert doc["newly_unlocked"] == 0
+        assert doc["save_files_synced"] == 1
+        assert doc["newly_unlocked"] == 1
+        assert "game_icon_updated" in doc
     finally:
         srv.shutdown()
         srv.server_close()

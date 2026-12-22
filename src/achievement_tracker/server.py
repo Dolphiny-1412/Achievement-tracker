@@ -94,7 +94,7 @@ from .discovery import (
 )
 from .game_icons import cached_icon_aspect, save_custom_game_icon, sync_game_icons
 from .gog_local import GogLocalError, sync_gog_local_achievements
-from .guides import set_achievement_how_to_earn, sync_how_to_earn_for_game
+from .guides import GuideRateLimitError, set_achievement_how_to_earn, sync_how_to_earn_for_game
 from .hints import (
     HintError,
     UnknownAchievementError,
@@ -167,6 +167,7 @@ from .watchers import (
     auto_discover_appid_directories,
     browse_achievement_file_dialog,
     browse_folder_dialog,
+    discover_appid_achievement_files,
     find_achievement_files_for_game,
     load_watcher_config,
     save_watcher_config,
@@ -2988,17 +2989,51 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     enabled_plugins = load_enabled_plugins(data_dir)
 
                     newly_unlocked = 0
+                    save_files_synced = 0
                     steam_defs = 0
+                    steam_newly_linked = False
                     psn_defs = 0
                     guides_matched = 0
+                    game_icon_updated = False
                     icons_dl = 0
 
-                    # 1. Offline Steam local .bin (if Steam AppID is linked)
+                    # 1. Steam catalog / schema sync FIRST so Steam AppID & achievement list exist
+                    try:
+                        enrich = auto_enrich_game_catalogs(
+                            conn,
+                            [gid],
+                            data_dir=data_dir,
+                            api_key=steam_key,
+                            clock=self.server.clock,
+                        )
+                        steam_defs = enrich.definitions_imported
+                        steam_newly_linked = enrich.matched_appids > 0
+                    except (OSError, AdapterError, PluginDisabledError):
+                        pass
+
+                    # 2. PSN trophy list sync (only if PlayStation is connected & enabled)
+                    if npsso and "psn" in enabled_plugins:
+                        try:
+                            _np, _svc, defs_seen = auto_sync_psn_catalog_for_game(
+                                conn,
+                                game_id=gid,
+                                game_name=gname,
+                                npsso=npsso,
+                                data_dir=data_dir,
+                                clock=self.server.clock,
+                            )
+                            psn_defs = defs_seen
+                        except (OSError, AdapterError, PluginDisabledError):
+                            pass
+
+                    # 3. Local Steam .bin + ALL local save files (explicit watchers, watched AppID
+                    #    folders, game install folder, and auto-discovered AppID save files)
                     steam_links = [
                         link.external_id
                         for link in list_external_ids(conn)
                         if link.game_id == gid and link.platform == "steam"
                     ]
+                    steam_link_set = set(steam_links)
                     for aid in steam_links:
                         try:
                             items = read_local_steam_achievements(aid)
@@ -3017,55 +3052,95 @@ class DashboardHandler(BaseHTTPRequestHandler):
                         except (OSError, LocalSteamError):
                             pass
 
-                    # 2. Any watched local save files linked to this game
+                    synced_paths: set[str] = set()
+
+                    def _sync_local_file(fpath: Path, fmt: str, wid: str) -> None:
+                        nonlocal newly_unlocked, save_files_synced
+                        try:
+                            norm = str(fpath.resolve()).casefold()
+                        except OSError:
+                            norm = str(fpath).casefold()
+                        if norm in synced_paths:
+                            return
+                        synced_paths.add(norm)
+                        try:
+                            spec = FileWatchSpec(id=wid, game=gname, file_path=fpath, format=fmt)
+                            synced = sync_file_watch_spec(conn, spec, clock=self.server.clock)
+                            if synced is not None:
+                                _sgid, _sgn, ssum = synced
+                                save_files_synced += 1
+                                newly_unlocked += ssum.newly_unlocked
+                        except (OSError, WatcherConfigError, UnknownGameError):
+                            pass
+
                     try:
                         wcfg = load_watcher_config(data_dir)
                         for fw in wcfg.file_watchers:
                             if fw.game.casefold() == gname.casefold():
-                                wres = sync_file_watch_spec(conn, fw, clock=self.server.clock)
-                                newly_unlocked += wres.newly_unlocked
-                    except (OSError, WatcherConfigError, UnknownGameError):
+                                _sync_local_file(fw.file_path, fw.format, fw.id)
+                        if wcfg.appid_dirs and steam_link_set:
+                            for aid, fpath, fmt in discover_appid_achievement_files(wcfg.appid_dirs):
+                                if aid in steam_link_set:
+                                    _sync_local_file(fpath, fmt, f"appid_{aid}")
+                    except (OSError, WatcherConfigError):
                         pass
 
-                    # 3. Steam catalog / schema sync (offline cache first; web if Steam enabled)
                     try:
-                        enrich = auto_enrich_game_catalogs(
-                            conn,
-                            [gid],
-                            data_dir=data_dir,
-                            api_key=steam_key,
-                            clock=self.server.clock,
-                        )
-                        steam_defs = enrich.definitions_imported
-                    except (OSError, AdapterError, PluginDisabledError):
+                        for idx, (fpath, fmt) in enumerate(find_achievement_files_for_game(conn, gid)):
+                            _sync_local_file(fpath, fmt, f"auto_game_{gid}_{idx}")
+                    except OSError:
                         pass
 
-                    # 4. PSN trophy list sync (only if PlayStation is connected & enabled)
-                    if npsso and "psn" in enabled_plugins:
-                        try:
-                            _np, _svc, defs_seen = auto_sync_psn_catalog_for_game(
-                                conn,
-                                game_id=gid,
-                                game_name=gname,
-                                npsso=npsso,
-                                data_dir=data_dir,
-                                clock=self.server.clock,
-                            )
-                            psn_defs = defs_seen
-                        except (OSError, AdapterError, PluginDisabledError):
-                            pass
-
-                    # 5. Unlock guides & missable flags if this game has achievements missing guides
+                    # 4. Unlock guides & missable flags if this game has achievements missing guides
                     missing_guides = conn.execute(
                         "SELECT 1 FROM achievements WHERE game_id = ? AND coalesce(trim(how_to_earn), '') = '' LIMIT 1",
                         (gid,),
                     ).fetchone()
                     if missing_guides is not None:
                         try:
-                            gs = sync_how_to_earn_for_game(conn, gid)
+                            gs = sync_how_to_earn_for_game(conn, gid, data_dir=data_dir)
                             guides_matched = gs.matched
-                        except (OSError, AdapterError, ValueError):
+                        except (OSError, AdapterError, GuideRateLimitError, ValueError):
                             pass
+
+                    # 5. Game cover art, hero banner, and sidebar shortcut icon
+                    try:
+                        before_art = conn.execute(
+                            "SELECT icon_path, hero_path, sidebar_icon_path FROM games WHERE id = ?",
+                            (gid,),
+                        ).fetchone()
+                        upgrade_art = steam_newly_linked or (
+                            before_art is not None
+                            and before_art["hero_path"] is None
+                            and bool(steam_links)
+                        )
+                        gi = sync_game_icons(
+                            conn,
+                            cache_dir=icons_dir,
+                            game_id=gid,
+                            download_remote=True,
+                            force=upgrade_art,
+                        )
+                        after_art = conn.execute(
+                            "SELECT icon_path, hero_path, sidebar_icon_path FROM games WHERE id = ?",
+                            (gid,),
+                        ).fetchone()
+                        game_icon_updated = (
+                            (
+                                gi.extracted_exe
+                                + gi.from_steam_cache
+                                + gi.downloaded
+                                + gi.from_trophy_fallback
+                            )
+                            > 0
+                            or (
+                                before_art is not None
+                                and after_art is not None
+                                and tuple(before_art) != tuple(after_art)
+                            )
+                        )
+                    except (OSError, AdapterError):
+                        pass
 
                     # 6. Cache missing achievement icons for this game
                     try:
@@ -3087,9 +3162,11 @@ class DashboardHandler(BaseHTTPRequestHandler):
                             "game_id": gid,
                             "game_name": gname,
                             "newly_unlocked": newly_unlocked,
+                            "save_files_synced": save_files_synced,
                             "steam_definitions": steam_defs,
                             "psn_definitions": psn_defs,
                             "guides_matched": guides_matched,
+                            "game_icon_updated": game_icon_updated,
                             "icons_downloaded": icons_dl,
                         },
                     )

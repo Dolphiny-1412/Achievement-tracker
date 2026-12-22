@@ -1073,7 +1073,10 @@ def find_achievement_files_for_game(
     if appids:
         roots = list(search_roots) if search_roots is not None else default_achievement_search_roots()
         for root in roots:
-            if not root.is_dir():
+            try:
+                if not root.is_dir():
+                    continue
+            except OSError:
                 continue
             for _parent, hits in _walk_for_appid_parents(root, appids, max_depth=3).items():
                 for _aid, fpath, fmt in hits:
