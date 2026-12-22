@@ -561,7 +561,8 @@
                     <option value="psn">PlayStation (PSN)</option>
                     <option value="steam">Steam</option>
                   </select>
-                  <input name="hours" id="playtime-hours-input" type="number" min="0" step="0.5" class="input" required placeholder="Hours (e.g. 120.5)">
+                  <input name="hours" id="playtime-hours-input" type="number" min="0" step="1" class="input" placeholder="Hours (e.g. 120)" aria-label="Playtime hours">
+                  <input name="minutes" id="playtime-minutes-input" type="number" min="0" max="59" step="1" class="input" placeholder="Minutes (0–59)" aria-label="Playtime minutes">
                 </div>
                 <button type="submit" class="btn">Save Playtime</button>
               </form>

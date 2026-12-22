@@ -3638,15 +3638,30 @@ function wireEvents() {
   document.getElementById("form-platform-playtime").addEventListener("submit", async (e) => {
     e.preventDefault();
     const fd = new FormData(e.target);
+    const rawH = String(fd.get("hours") ?? "").trim();
+    const rawM = String(fd.get("minutes") ?? "").trim();
+    if (!rawH && !rawM) {
+      showToast("Enter hours and/or minutes first.", false);
+      return;
+    }
+    const hrs = rawH ? Number(rawH) : 0;
+    const mins = rawM ? Number(rawM) : 0;
+    if (!Number.isFinite(hrs) || hrs < 0 || !Number.isFinite(mins) || mins < 0) {
+      showToast("Hours and minutes must be 0 or greater.", false);
+      return;
+    }
     try {
       const res = await postAction("/api/actions/set-platform-playtime", {
         game_id: Number(fd.get("game_id")),
         platform: String(fd.get("platform") || "epic"),
-        hours: Number(fd.get("hours")),
+        hours: hrs,
+        minutes: mins,
       });
       document.getElementById("playtime-hours-input").value = "";
+      document.getElementById("playtime-minutes-input").value = "";
+      const savedSec = res.playtime_seconds !== undefined ? res.playtime_seconds : (hrs * 3600 + mins * 60);
       showToast(
-        `Saved ${res.hours}h ${res.platform.toUpperCase()} playtime for "${res.name}".`,
+        `Saved ${fmtDuration(savedSec)} ${res.platform.toUpperCase()} playtime for "${res.name}".`,
         true
       );
       await refresh();

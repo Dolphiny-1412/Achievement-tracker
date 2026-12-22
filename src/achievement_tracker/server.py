@@ -2625,16 +2625,31 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 if route == "/api/actions/set-platform-playtime":
                     gid = _body_int(body, "game_id")
                     plat = _body_str(body, "platform").lower()
-                    raw_hours = body.get("hours")
+                    raw_hours = body.get("hours", 0)
+                    raw_minutes = body.get("minutes", 0)
+                    if raw_hours is None:
+                        raw_hours = 0
+                    if raw_minutes is None:
+                        raw_minutes = 0
                     if isinstance(raw_hours, bool) or not isinstance(raw_hours, (int, float)) or raw_hours < 0:
                         raise ValueError("hours must be a non-negative number")
+                    if isinstance(raw_minutes, bool) or not isinstance(raw_minutes, (int, float)) or raw_minutes < 0:
+                        raise ValueError("minutes must be a non-negative number")
                     grow = conn.execute("SELECT name FROM games WHERE id = ?", (gid,)).fetchone()
                     if grow is None:
                         raise UnknownGameError(f"no game with id {gid}")
-                    set_game_platform_playtime(conn, gid, plat, float(raw_hours) * 3600.0, clock=self.server.clock)
+                    total_sec = float(raw_hours) * 3600.0 + float(raw_minutes) * 60.0
+                    set_game_platform_playtime(conn, gid, plat, total_sec, clock=self.server.clock)
                     self._send_json(
                         HTTPStatus.OK,
-                        {"ok": True, "game_id": gid, "name": str(grow["name"]), "platform": plat, "hours": float(raw_hours)},
+                        {
+                            "ok": True,
+                            "game_id": gid,
+                            "name": str(grow["name"]),
+                            "platform": plat,
+                            "hours": round(total_sec / 3600.0, 4),
+                            "playtime_seconds": round(total_sec, 1),
+                        },
                     )
                     return
                 if route == "/api/actions/save-settings":
