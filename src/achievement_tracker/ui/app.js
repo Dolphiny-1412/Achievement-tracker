@@ -135,6 +135,7 @@ const state = {
     default_ach_sort: "default",
     notification_mode: "desktop",
     notification_position: "bottom-right",
+    game_folders: [],
   },
   revealedHiddenIds: new Set(),
   rehiddenIds: new Set(),
@@ -2135,6 +2136,7 @@ function switchTab(target) {
     loadPsnLookupConfig().catch(() => {});
     loadValorantStatus().catch(() => {});
     loadHoyolabZzzStatus().catch(() => {});
+    loadUserSettings().catch(() => {});
   }
   if (target === "settings") {
     loadUserSettings().catch(() => {});
@@ -2230,6 +2232,43 @@ function applyUserSettings(s, { applySort = false } = {}) {
   setChk("set-show-progress", state.settings.show_progress_bars !== false);
   setChk("set-sound-enabled", state.settings.sound_enabled !== false);
   setChk("set-combine-playtime", state.settings.combine_platform_playtime !== false);
+  renderSavedGameFolders();
+}
+
+function renderSavedGameFolders() {
+  const wrap = document.getElementById("saved-game-folders");
+  if (!wrap) return;
+  const dirs = Array.isArray(state.settings && state.settings.game_folders)
+    ? state.settings.game_folders
+    : [];
+  if (dirs.length === 0) {
+    wrap.replaceChildren();
+    return;
+  }
+  wrap.replaceChildren(
+    ...dirs.map((dir) => {
+      const row = el("div", null, "plugin-row");
+      const left = el("div", null, "ach-body");
+      left.appendChild(el("div", dir, "muted watcher-path"));
+      row.appendChild(left);
+      const delBtn = el("button", "Remove", "btn small-btn");
+      delBtn.type = "button";
+      delBtn.addEventListener("click", async () => {
+        delBtn.disabled = true;
+        try {
+          const res = await postAction("/api/actions/remove-game-folder", { directory: dir });
+          state.settings.game_folders = res.game_folders || [];
+          renderSavedGameFolders();
+          showToast(`Removed saved folder: ${dir}`, true);
+        } catch (err) {
+          delBtn.disabled = false;
+          showToast(err.message, false);
+        }
+      });
+      row.appendChild(delBtn);
+      return row;
+    })
+  );
 }
 
 async function loadUserSettings({ applySort = false } = {}) {
@@ -3647,7 +3686,12 @@ function wireEvents() {
           })
         );
       }
-      if (doAdd) await refresh({ forceAchievements: true });
+      if (doAdd) {
+        const inp = document.getElementById("scan-custom-folder");
+        if (inp) inp.value = "";
+        await loadUserSettings();
+        await refresh({ forceAchievements: true });
+      }
     } catch (err) {
       info.textContent = err.message;
       showToast(err.message, false);
@@ -4255,7 +4299,25 @@ function wireEvents() {
       }
     });
   };
-  wireBrowseFolder("btn-browse-scan-folder", "scan-custom-folder", "Choose your Games folder");
+  const btnBrowseScan = document.getElementById("btn-browse-scan-folder");
+  if (btnBrowseScan) {
+    btnBrowseScan.addEventListener("click", async () => {
+      btnBrowseScan.disabled = true;
+      try {
+        const res = await postAction("/api/actions/browse-folder", { title: "Choose a Games folder to save" });
+        if (res.folder_path) {
+          const saved = await postAction("/api/actions/add-game-folder", { directory: res.folder_path });
+          state.settings.game_folders = saved.game_folders || [];
+          renderSavedGameFolders();
+          showToast(`Saved game folder: ${res.folder_path}. Click Scan for Games anytime to scan all saved folders.`, true);
+        }
+      } catch (err) {
+        showToast(err.message, false);
+      } finally {
+        btnBrowseScan.disabled = false;
+      }
+    });
+  }
   wireBrowseFolder("btn-browse-appid-folder", "appid-dir-path", "Choose a local achievement saves folder");
 
   const wireBrowserSignIn = (btnId, provider, infoId, label) => {

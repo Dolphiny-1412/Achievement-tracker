@@ -381,12 +381,13 @@
                 <label class="inline-check"><input type="checkbox" name="gog" checked> GOG</label>
                 <label class="inline-check"><input type="checkbox" name="riot" checked> Riot Games</label>
               </div>
-              <label>Custom games folder (optional — common <code>*\Games</code> folders are already scanned automatically)
+              <label>Your custom game folders (remembered automatically for future scans)
                 <div class="filters">
-                  <input name="folder" id="scan-custom-folder" class="input" placeholder="e.g. D:\Games">
-                  <button type="button" id="btn-browse-scan-folder" class="btn">Browse...</button>
+                  <input name="folder" id="scan-custom-folder" class="input" placeholder="e.g. D:\New folder\Games">
+                  <button type="button" id="btn-browse-scan-folder" class="btn">Browse &amp; Add...</button>
                 </div>
               </label>
+              <div id="saved-game-folders" class="stack watcher-list"></div>
               <div class="btn-row">
                 <button type="submit" class="btn primary">Scan for Games</button>
               </div>

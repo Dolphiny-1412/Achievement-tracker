@@ -249,6 +249,8 @@ ACTION_ROUTES = frozenset(
         "/api/actions/find-game-achievement-file",
         "/api/actions/browse-achievement-file",
         "/api/actions/browse-folder",
+        "/api/actions/add-game-folder",
+        "/api/actions/remove-game-folder",
         "/api/actions/set-watcher-options",
         "/api/actions/set-game-category",
         "/api/actions/set-game-hidden",
@@ -2076,6 +2078,16 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
                     discovered = []
                     skipped_count = 0
+                    any_launcher = (
+                        do_steam
+                        or do_epic
+                        or do_xbox
+                        or do_ubisoft
+                        or do_battlenet
+                        or do_gog
+                        or do_riot
+                    )
+                    do_common = bool(body.get("common_folders", any_launcher))
                     scanners: list[tuple[bool, Callable[[], Any]]] = [
                         (do_steam, scan_steam),
                         (do_epic, scan_epic),
@@ -2084,7 +2096,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                         (do_battlenet, scan_battlenet),
                         (do_gog, scan_gog),
                         (do_riot, scan_riot),
-                        (bool(body.get("common_folders", True)), scan_common_game_folders),
+                        (do_common, scan_common_game_folders),
                     ]
                     for enabled_sc, fn in scanners:
                         if not enabled_sc:
@@ -2095,13 +2107,33 @@ class DashboardHandler(BaseHTTPRequestHandler):
                             skipped_count += len(r.skipped)
                         except OSError:
                             continue
+                    data_dir = self.server.db_path.parent
+                    cur_settings = load_user_settings(data_dir)
+                    saved_folders = list(cur_settings.game_folders)
                     if folder_raw:
                         folder_path = Path(folder_raw)
                         if not folder_path.is_dir():
                             raise ValueError(f"folder not found: {folder_raw}")
-                        r = scan_folder(folder_path)
-                        discovered.extend(r.games)
-                        skipped_count += len(r.skipped)
+                        norm_new = str(folder_path.resolve())
+                        if norm_new.casefold() not in {p.casefold() for p in saved_folders}:
+                            saved_folders.append(norm_new)
+                            save_user_settings(data_dir, {"game_folders": saved_folders})
+
+                    seen_folder_scans: set[str] = set()
+                    for sf in saved_folders:
+                        try:
+                            fp = Path(sf)
+                            if not fp.is_dir():
+                                continue
+                            fk = str(fp.resolve()).casefold()
+                            if fk in seen_folder_scans:
+                                continue
+                            seen_folder_scans.add(fk)
+                            r = scan_folder(fp)
+                            discovered.extend(r.games)
+                            skipped_count += len(r.skipped)
+                        except OSError:
+                            continue
 
                     added_count = 0
                     already_count = 0
@@ -3652,6 +3684,36 @@ class DashboardHandler(BaseHTTPRequestHandler):
                             "supported": sys.platform == "win32",
                             "folder_path": str(picked) if picked is not None else None,
                         },
+                    )
+                    return
+                if route == "/api/actions/add-game-folder":
+                    raw_dir = _body_str(body, "directory")
+                    fp = Path(raw_dir).expanduser()
+                    if not fp.is_dir():
+                        raise ValueError(f"folder not found: {raw_dir}")
+                    resolved = str(fp.resolve())
+                    cur = load_user_settings(self.server.db_path.parent)
+                    updated = save_user_settings(
+                        self.server.db_path.parent,
+                        {"game_folders": list(cur.game_folders) + [resolved]},
+                    )
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {"ok": True, "directory": resolved, "game_folders": list(updated.game_folders)},
+                    )
+                    return
+                if route == "/api/actions/remove-game-folder":
+                    raw_dir = _body_str(body, "directory")
+                    cur = load_user_settings(self.server.db_path.parent)
+                    needle = raw_dir.strip().casefold()
+                    kept = [p for p in cur.game_folders if p.strip().casefold() != needle]
+                    updated = save_user_settings(
+                        self.server.db_path.parent,
+                        {"game_folders": kept},
+                    )
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {"ok": True, "game_folders": list(updated.game_folders)},
                     )
                     return
                 if route == "/api/actions/set-game-category":

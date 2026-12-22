@@ -1391,11 +1391,11 @@ def _read_local_steam_appid(game_dir: Path, primary_exe: Path | None = None) -> 
 def scan_common_game_folders(
     roots: Sequence[Path] | None = None, *, pe_reader=read_pe_version_strings
 ) -> ScanResult:
-    """Auto-scan common top-level standalone game directories across mounted Windows drives."""
-    targets = (
-        list(roots)
-        if roots is not None
-        else _mounted_drive_subfolders(
+    """Auto-scan common top-level & depth-2 standalone game directories across mounted Windows drives."""
+    if roots is not None:
+        targets = list(roots)
+    else:
+        targets = _mounted_drive_subfolders(
             "Games",
             "PC Games",
             "My Games",
@@ -1407,7 +1407,42 @@ def scan_common_game_folders(
             "Epic Games",
             "GOG Games",
         )
-    )
+        # Also check 1 level deep (e.g. D:\New folder\Games) on mounted drives (skips OS/system folders)
+        seen_t = {normalize_path(str(p)) for p in targets}
+        skip_top = {
+            "windows",
+            "program files",
+            "program files (x86)",
+            "programdata",
+            "users",
+            "$recycle.bin",
+            "system volume information",
+            "recovery",
+            "perflogs",
+            "msocache",
+        }
+        for ch in "CDEFGHIJKLMNOPQRSTUVWXYZ":
+            drive = Path(f"{ch}:\\")
+            try:
+                if not drive.is_dir():
+                    continue
+                top_dirs = [p for p in drive.iterdir() if p.is_dir()]
+            except OSError:
+                continue
+            for td in top_dirs:
+                if td.name.lower() in skip_top or td.name.startswith((".", "$")):
+                    continue
+                for sub_name in ("Games", "PC Games"):
+                    cand = td / sub_name
+                    try:
+                        if not cand.is_dir():
+                            continue
+                        nk = normalize_path(str(cand.resolve()))
+                    except OSError:
+                        continue
+                    if nk not in seen_t:
+                        seen_t.add(nk)
+                        targets.append(cand)
     combined = ScanResult()
     seen_dirs: set[str] = set()
     for root in targets:

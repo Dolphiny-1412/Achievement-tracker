@@ -42,9 +42,12 @@ class UserSettings:
     default_ach_sort: str = "default"
     notification_mode: str = "desktop"
     notification_position: str = "bottom-right"
+    game_folders: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        d = asdict(self)
+        d["game_folders"] = list(self.game_folders)
+        return d
 
 
 def load_user_settings(data_dir: Path) -> UserSettings:
@@ -115,6 +118,23 @@ def _coerce_settings(updates: Mapping[str, Any], *, base: UserSettings) -> UserS
             raise ValueError(f"notification_position must be one of {sorted(VALID_NOTIFICATION_POSITIONS)}")
         notification_position = v
 
+    game_folders = base.game_folders
+    if "game_folders" in updates:
+        raw_gf = updates["game_folders"]
+        if not isinstance(raw_gf, (list, tuple)):
+            raise ValueError("game_folders must be a list of folder paths")
+        cleaned_gf: list[str] = []
+        seen_gf: set[str] = set()
+        for entry in raw_gf:
+            s_entry = str(entry or "").strip()
+            if not s_entry:
+                continue
+            k_entry = s_entry.casefold()
+            if k_entry not in seen_gf:
+                seen_gf.add(k_entry)
+                cleaned_gf.append(s_entry)
+        game_folders = tuple(cleaned_gf[:30])
+
     return UserSettings(
         profile_name=profile_name,
         theme=theme,
@@ -126,6 +146,7 @@ def _coerce_settings(updates: Mapping[str, Any], *, base: UserSettings) -> UserS
         default_ach_sort=default_ach_sort,
         notification_mode=notification_mode,
         notification_position=notification_position,
+        game_folders=game_folders,
     )
 
 
