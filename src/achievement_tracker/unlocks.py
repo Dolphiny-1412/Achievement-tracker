@@ -533,6 +533,7 @@ def sync_derived_platinums(
         JOIN games g ON g.id = a.game_id
         LEFT JOIN achievement_unlocks u ON u.achievement_id = a.id
         WHERE g.category = 'game'
+          AND g.hidden = 0
           AND lower(coalesce(a.grade, '')) = 'platinum'
           AND u.achievement_id IS NULL
     """

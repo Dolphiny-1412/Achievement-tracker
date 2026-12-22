@@ -123,6 +123,7 @@ from .registry import (
     set_external_id,
     set_game_category,
     set_game_devices,
+    set_game_hidden,
     sort_devices,
 )
 from .rules import compute_rule_progress, load_default_rules
@@ -229,6 +230,7 @@ ACTION_ROUTES = frozenset(
         "/api/actions/browse-achievement-file",
         "/api/actions/set-watcher-options",
         "/api/actions/set-game-category",
+        "/api/actions/set-game-hidden",
         "/api/actions/classify-apps",
         "/api/actions/set-game-devices",
     }
@@ -322,14 +324,16 @@ def build_summary(
     combine_pt = bool(user_settings.combine_platform_playtime) if user_settings is not None else True
     platform_playtime_by_game = load_all_platform_playtime(conn)
 
-    # Separate real games from non-game apps/utilities ('app') so apps like Wallpaper Engine,
-    # Desktop Mate, or launchers never inflate game counts, playtime, or XP.
+    # Separate real visible games from non-game apps ('app') and user-hidden entries ('hidden=1')
+    # so hidden games/apps never appear in counts, playtime, shelves, recap, or XP.
     app_ids = {int(r[0]) for r in conn.execute("SELECT id FROM games WHERE category = 'app'")}
+    hidden_ids = {int(r[0]) for r in conn.execute("SELECT id FROM games WHERE hidden = 1")}
+    excluded_ids = app_ids | hidden_ids
 
     # Deduplicate cross-platform official achievements (e.g., PSN + Steam on the same game)
     # so counts, trophy grades, and profile score never double-count the same achievement.
     all_deduped = load_deduplicated_achievements(conn)
-    deduped = [item for item in all_deduped if item.get("game_id") not in app_ids]
+    deduped = [item for item in all_deduped if item.get("game_id") not in excluded_ids]
     unlock_counts: dict[int | None, int] = {}
     def_counts: dict[int | None, int] = {}
     total_unlocks = 0
@@ -339,17 +343,17 @@ def build_summary(
 
     for item in all_deduped:
         gid = int(item["game_id"]) if item.get("game_id") is not None else None
-        is_app = gid in app_ids
+        is_excluded = gid in excluded_ids
         def_counts[gid] = def_counts.get(gid, 0) + 1
-        if not is_app:
+        if not is_excluded:
             total_definitions += 1
         if item["unlocked"]:
             unlock_counts[gid] = unlock_counts.get(gid, 0) + 1
-            if not is_app:
+            if not is_excluded:
                 total_unlocks += 1
             g_key = str(item["grade"]).lower() if item.get("grade") else ""
             if g_key in trophy_grades:
-                if not is_app:
+                if not is_excluded:
                     trophy_grades[g_key] += 1
                 if gid is not None:
                     bucket = grades_by_game.setdefault(
@@ -503,13 +507,18 @@ def build_summary(
     total = 0.0
     game_count = 0
     app_count = 0
+    hidden_count = 0
     for g in conn.execute(
-        "SELECT id, name, icon_path, hero_path, sidebar_icon_path, status, category, devices FROM games ORDER BY name COLLATE NOCASE"
+        "SELECT id, name, icon_path, hero_path, sidebar_icon_path, status, category, hidden, devices FROM games ORDER BY name COLLATE NOCASE"
     ):
         gid = int(g["id"])
         cat = str(g["category"] or "game")
         is_app = cat == "app"
-        if is_app:
+        is_hidden_game = bool(g["hidden"])
+        is_excluded = is_app or is_hidden_game
+        if is_hidden_game:
+            hidden_count += 1
+        elif is_app:
             app_count += 1
         else:
             game_count += 1
@@ -545,7 +554,7 @@ def build_summary(
             platform_playtime_by_game.get(gid, {}),
             combine=combine_pt,
         )
-        if not is_app:
+        if not is_excluded:
             total += playtime
         open_row = next((r for r in rows if r["ended_at"] is None), None)
         last_played = max(
@@ -561,6 +570,7 @@ def build_summary(
             "hero_icon": hero_route,
             "status": g["status"],
             "category": cat,
+            "hidden": is_hidden_game,
             "playtime_seconds": round(playtime, 3),
             "local_playtime_seconds": round(local_playtime, 3),
             "playtime_breakdown": playtime_breakdown,
@@ -575,11 +585,11 @@ def build_summary(
             "devices": effective_devices,
             "devices_custom": custom_devices is not None,
             "last_played": last_played,
-            "playing_now": bool(open_row) and not stale and not is_app,
+            "playing_now": bool(open_row) and not stale and not is_excluded,
             "open_session_stale": stale,
         }
         games.append(entry)
-        if open_row is not None and not stale and not is_app:
+        if open_row is not None and not stale and not is_excluded:
             playing.append(
                 {
                     "game_id": gid,
@@ -604,6 +614,7 @@ def build_summary(
         }
         for g in games
         if g["category"] != "app"
+        and not g["hidden"]
         and g["achievement_total"] >= 5
         and 0 < g["unlock_count"] < g["achievement_total"]
         and (g["unlock_count"] / g["achievement_total"]) >= 0.25
@@ -621,6 +632,7 @@ def build_summary(
             FROM sessions s
             JOIN games g ON g.id = s.game_id
             WHERE g.category = 'game'
+              AND g.hidden = 0
               AND coalesce(s.ended_at, s.last_seen_at, s.started_at) >= ?
             """,
             (since_iso,),
@@ -678,7 +690,7 @@ def build_summary(
                 "unlocks": unlocks_by_gid.get(gid, 0),
             }
             for gid in involved_gids
-            if gid not in app_ids
+            if gid not in excluded_ids
         ]
         top_games.sort(key=lambda g: (-g["unlocks"], -g["playtime_seconds"], str(g["name"]).casefold()))
         return {
@@ -705,6 +717,7 @@ def build_summary(
         "mode": "portable" if is_portable() else "installed",
         "game_count": game_count,
         "app_count": app_count,
+        "hidden_count": hidden_count,
         "total_playtime_seconds": round(total, 3),
         "total_unlocks": total_unlocks,
         "total_definitions": total_definitions,
@@ -728,7 +741,7 @@ def build_sessions(
         """
         SELECT s.id, s.game_id, g.name, s.started_at, s.ended_at, s.last_seen_at, s.end_reason
         FROM sessions s JOIN games g ON g.id = s.game_id
-        WHERE coalesce(s.ended_at, s.last_seen_at, s.started_at) >= ?
+        WHERE g.hidden = 0 AND coalesce(s.ended_at, s.last_seen_at, s.started_at) >= ?
         ORDER BY s.started_at DESC, s.id DESC
         LIMIT ?
         """,
@@ -777,9 +790,12 @@ def build_achievements(
     limit: int | None = None,
 ) -> dict[str, Any]:
     game_names = {int(r["id"]): r["name"] for r in conn.execute("SELECT id, name FROM games")}
+    hidden_game_ids = {int(r[0]) for r in conn.execute("SELECT id FROM games WHERE hidden = 1")}
     unlocks = list_unlocks(conn, game_id=None if global_only else game_id)
     if global_only:
         unlocks = [u for u in unlocks if u.game_id is None]
+    elif game_id is None and hidden_game_ids:
+        unlocks = [u for u in unlocks if u.game_id is None or u.game_id not in hidden_game_ids]
     unlock_by_aid = {u.achievement_id: u for u in unlocks}
     unlocked_rule_keys = {
         (u.game_id, u.key) for u in unlocks if u.source == "tracker_auto"
@@ -800,6 +816,8 @@ def build_achievements(
     elif game_id is not None:
         where_clauses.append("a.game_id = ?")
         cat_params.append(game_id)
+    else:
+        where_clauses.append("(a.game_id IS NULL OR coalesce(g.hidden, 0) = 0)")
     if source and source != "all":
         where_clauses.append("a.source = ?")
         cat_params.append(source)
@@ -1192,7 +1210,7 @@ def build_achievements(
     elif game_id is not None:
         target_ids = [game_id]
     else:
-        target_ids = sorted(game_names.keys())
+        target_ids = sorted(gid for gid in game_names.keys() if gid not in hidden_game_ids)
     raw_progress = compute_rule_progress(load_default_rules(), facts, game_ids=target_ids)
     progress = []
     for p in raw_progress:
@@ -1276,6 +1294,8 @@ def build_v1_games(
 
     games_out: list[dict[str, Any]] = []
     for g in summary["games"]:
+        if g.get("hidden"):
+            continue
         gid = int(g["id"])
         ext_ids = ext_map.get(gid, {})
         if plat_filter and plat_filter not in ext_ids:
@@ -1340,10 +1360,10 @@ def build_v1_events(
 ) -> dict[str, Any]:
     """Read-only live unlock event feed for real-time toasts & external launchers."""
     params: list[Any] = []
-    where = ""
+    where = " WHERE (a.game_id IS NULL OR coalesce(g.hidden, 0) = 0)"
     if since and since.strip():
         clean_since = to_iso(from_iso(since.strip()))
-        where = " WHERE u.recorded_at > ?"
+        where += " AND u.recorded_at > ?"
         params.append(clean_since)
     params.append(limit)
     rows = conn.execute(
@@ -3236,6 +3256,21 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     self._send_json(
                         HTTPStatus.OK,
                         {"ok": True, "game_id": gid, "name": str(grow["name"]), "category": cat},
+                    )
+                    return
+                if route == "/api/actions/set-game-hidden":
+                    gid = _body_int(body, "game_id")
+                    raw_hidden = body.get("hidden")
+                    if not isinstance(raw_hidden, bool):
+                        raise ValueError("hidden must be a boolean")
+                    grow = conn.execute("SELECT name FROM games WHERE id = ?", (gid,)).fetchone()
+                    if grow is None:
+                        raise UnknownGameError(f"no game with id {gid}")
+                    with transaction(conn):
+                        final_hidden = set_game_hidden(conn, gid, raw_hidden)
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {"ok": True, "game_id": gid, "name": str(grow["name"]), "hidden": final_hidden},
                     )
                     return
                 if route == "/api/actions/classify-apps":

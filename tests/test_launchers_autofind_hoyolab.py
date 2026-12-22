@@ -333,3 +333,152 @@ def test_monthly_and_yearly_recap_and_gdiplus_missing_icon(tmp_path: Path) -> No
         assert year["rarest_unlock"]["rarity_percent"] == 2.1
     finally:
         conn.close()
+
+
+def test_hide_and_unhide_game_excludes_from_profile_achievements_and_restores(tmp_path: Path) -> None:
+    from datetime import datetime, timezone
+
+    from achievement_tracker.plugins import ImportedAchievement
+    from achievement_tracker.processes import ProcessInfo
+    from achievement_tracker.registry import load_matcher
+    from achievement_tracker.server import (
+        build_achievements,
+        build_sessions,
+        build_summary,
+        build_v1_events,
+        build_v1_games,
+    )
+    from achievement_tracker.unlocks import record_imported_achievements
+
+    db_path = tmp_path / "hide_test.db"
+    conn = open_database(db_path)
+    try:
+        pr = add_game(conn, "THE PLAYROOM")
+        bb = add_game(conn, "Bloodborne")
+        add_executable(conn, pr, process_name="playroom.exe")
+        add_executable(conn, bb, process_name="bloodborne.exe")
+
+        fixed_now = datetime(2026, 6, 15, 12, 0, tzinfo=timezone.utc)
+        for gid, key, title, grade, rarity in [
+            (pr, "pr_1", "AR Bots", "gold", 8.0),
+            (bb, "bb_1", "Father Gascoigne", "bronze", 45.0),
+        ]:
+            record_imported_achievements(
+                conn,
+                game_id=gid,
+                items=[
+                    ImportedAchievement(
+                        key=key,
+                        title=title,
+                        description=f"Desc for {title}",
+                        achieved=True,
+                        unlocked_at=datetime(2026, 6, 10, 12, 0, tzinfo=timezone.utc),
+                        platform="psn",
+                        grade=grade,
+                        rarity_percent=rarity,
+                    )
+                ],
+                source="platform_import",
+                origin="platform_import",
+                verification_level="platform_verified",
+                adapter_id="psn",
+                clock=lambda: fixed_now,
+            )
+            conn.execute(
+                "INSERT INTO sessions (game_id, started_at, ended_at, last_seen_at, end_reason) "
+                "VALUES (?, '2026-06-10T10:00:00.000Z', '2026-06-10T11:00:00.000Z', '2026-06-10T11:00:00.000Z', 'process_exit')",
+                (gid,),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+    srv = make_server(db_path, port=0, clock=lambda: fixed_now)
+    t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    t.start()
+    try:
+        port = srv.server_address[1]
+        host = f"127.0.0.1:{port}"
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        c.request("GET", "/api/csrf", headers={"Host": host})
+        csrf = json.loads(c.getresponse().read())["csrf_token"]
+
+        def _post_hide(gid: int, hidden: bool) -> dict:
+            body = json.dumps({"game_id": gid, "hidden": hidden}).encode("utf-8")
+            c.request(
+                "POST",
+                "/api/actions/set-game-hidden",
+                body=body,
+                headers={
+                    "Host": host,
+                    "Origin": f"http://{host}",
+                    "Content-Type": "application/json",
+                    "X-CSRF-Token": csrf,
+                    "Content-Length": str(len(body)),
+                },
+            )
+            r = c.getresponse()
+            assert r.status == 200
+            return json.loads(r.read())
+
+        # 1. Hide THE PLAYROOM via HTTP action
+        res_hide = _post_hide(pr, True)
+        assert res_hide["ok"] is True and res_hide["hidden"] is True
+
+        conn2 = open_database(db_path)
+        try:
+            s = build_summary(conn2, clock=lambda: fixed_now)
+            assert s["game_count"] == 1
+            assert s["hidden_count"] == 1
+            assert s["total_unlocks"] == 1
+            assert s["total_definitions"] == 1
+            assert s["total_playtime_seconds"] == 3600.0
+            assert s["trophy_grades"]["gold"] == 0
+            assert s["trophy_grades"]["bronze"] == 1
+            assert s["profile_score"]["total_unlocks"] == 1
+            assert [u["title"] for u in s["recent_unlocks"]] == ["Father Gascoigne"]
+            assert [u["title"] for u in s["rarest_unlocks"]] == ["Father Gascoigne"]
+            assert s["recap"]["month"]["unlocks_count"] == 1
+            assert s["recap"]["month"]["playtime_seconds"] == 3600.0
+
+            # Hidden game excluded from global Achievements, sessions, v1 games, v1 events, and matcher
+            all_ach = build_achievements(conn2)
+            assert [a["title"] for a in all_ach["catalog"]] == ["Father Gascoigne"]
+            # Still inspectable when explicitly opened by game_id (so user can inspect before unhiding)
+            pr_ach = build_achievements(conn2, game_id=pr)
+            assert [a["title"] for a in pr_ach["catalog"]] == ["AR Bots"]
+
+            sess = build_sessions(conn2, days=30, limit=50, clock=lambda: fixed_now)
+            assert [x["name"] for x in sess["sessions"]] == ["Bloodborne"]
+            v1g = build_v1_games(conn2, clock=lambda: fixed_now)
+            assert [g["name"] for g in v1g["games"]] == ["Bloodborne"]
+            v1e = build_v1_events(conn2, clock=lambda: fixed_now)
+            assert [e["title"] for e in v1e["events"]] == ["Father Gascoigne"]
+
+            m = load_matcher(conn2)
+            assert m.match(ProcessInfo(1, "playroom.exe", None, 1.0)) == set()
+            assert m.match(ProcessInfo(2, "bloodborne.exe", None, 1.0)) == {bb}
+        finally:
+            conn2.close()
+
+        # 2. Unhide THE PLAYROOM -> everything reappears with zero data loss!
+        res_unhide = _post_hide(pr, False)
+        assert res_unhide["ok"] is True and res_unhide["hidden"] is False
+
+        conn3 = open_database(db_path)
+        try:
+            s2 = build_summary(conn3, clock=lambda: fixed_now)
+            assert s2["game_count"] == 2
+            assert s2["hidden_count"] == 0
+            assert s2["total_unlocks"] == 2
+            assert s2["total_playtime_seconds"] == 7200.0
+            assert s2["trophy_grades"]["gold"] == 1
+            assert s2["profile_score"]["total_unlocks"] == 2
+            assert len(build_achievements(conn3)["catalog"]) == 2
+            assert load_matcher(conn3).match(ProcessInfo(1, "playroom.exe", None, 1.0)) == {pr}
+        finally:
+            conn3.close()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        t.join(timeout=3)

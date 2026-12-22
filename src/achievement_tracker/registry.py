@@ -148,6 +148,15 @@ def set_game_category(conn: sqlite3.Connection, game_id: int, category: str) -> 
         raise RegistryError(f"no game with id {game_id}")
 
 
+def set_game_hidden(conn: sqlite3.Connection, game_id: int, hidden: bool) -> bool:
+    """Hide or unhide a registered game/app from the profile, library, and global achievements."""
+    flag = 1 if hidden else 0
+    cur = conn.execute("UPDATE games SET hidden = ? WHERE id = ?", (flag, game_id))
+    if cur.rowcount == 0:
+        raise RegistryError(f"no game with id {game_id}")
+    return bool(flag)
+
+
 def add_executable(
     conn: sqlite3.Connection,
     game_id: int,
@@ -621,13 +630,13 @@ class Matcher:
 
 
 def load_matcher(conn: sqlite3.Connection) -> Matcher:
-    """Build a Matcher for active games only (entries marked ``category = 'app'`` are ignored)."""
+    """Build a Matcher for active visible games only (``category = 'app'`` or ``hidden = 1`` are ignored)."""
     rows = conn.execute(
         """
         SELECT ge.game_id, ge.process_name, ge.exe_path, ge.install_dir, ge.excluded
         FROM game_executables ge
         JOIN games g ON g.id = ge.game_id
-        WHERE g.category = 'game'
+        WHERE g.category = 'game' AND g.hidden = 0
         ORDER BY ge.id
         """
     ).fetchall()

@@ -257,9 +257,11 @@ def compute_profile_score(
 def load_profile_score(
     conn: sqlite3.Connection, *, sources: Sequence[str] | None = None
 ) -> ProfileScore:
-    """Query deduplicated unlocks from SQLite (excluding non-game apps) and compute :class:`ProfileScore`."""
-    app_ids = {int(r[0]) for r in conn.execute("SELECT id FROM games WHERE category = 'app'")}
-    deduped = [r for r in load_deduplicated_achievements(conn) if r.get("game_id") not in app_ids]
+    """Query deduplicated unlocks from SQLite (excluding non-game apps & hidden games) and compute :class:`ProfileScore`."""
+    excluded_ids = {
+        int(r[0]) for r in conn.execute("SELECT id FROM games WHERE category = 'app' OR hidden = 1")
+    }
+    deduped = [r for r in load_deduplicated_achievements(conn) if r.get("game_id") not in excluded_ids]
     allowed = set(sources) if sources is not None else None
 
     # Count per-game official/emulator completion for the 100% Mastery Bonus.

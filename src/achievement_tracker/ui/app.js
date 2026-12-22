@@ -667,13 +667,25 @@ function renderSidebarLibrary() {
   const summary = state.summary;
   if (!summary) return;
 
+  const hiddenChip = document.getElementById("chip-lib-hidden");
+  if (hiddenChip) {
+    const hCount = summary.hidden_count || 0;
+    hiddenChip.textContent = hCount > 0 ? `Hidden (${hCount})` : "Hidden";
+  }
+
   const needle = state.gameSearch.trim().toLowerCase();
   const filtered = summary.games.filter((g) => {
+    const isHidden = Boolean(g.hidden);
     const isApp = (g.category || "game") === "app";
-    if (state.libFilter === "apps") {
-      if (!isApp) return false;
-    } else if (isApp) {
-      return false;
+    if (state.libFilter === "hidden") {
+      if (!isHidden) return false;
+    } else {
+      if (isHidden) return false;
+      if (state.libFilter === "apps") {
+        if (!isApp) return false;
+      } else if (isApp) {
+        return false;
+      }
     }
     if (needle && !g.name.toLowerCase().includes(needle)) return false;
     if (state.libDeviceFilter !== "all") {
@@ -722,7 +734,11 @@ function renderSidebarLibrary() {
 
   const listWrap = document.getElementById("sidebar-games");
   if (shown.length === 0) {
-    listWrap.replaceChildren(el("p", "No matching games.", "muted small"));
+    const emptyMsg =
+      state.libFilter === "hidden"
+        ? "No hidden games. Open any game and click Hide Game to tuck it away here."
+        : "No matching games.";
+    listWrap.replaceChildren(el("p", emptyMsg, "muted small"));
   } else {
     listWrap.replaceChildren(
       ...shown.map((g) => {
@@ -759,6 +775,27 @@ function renderSidebarLibrary() {
         btn.appendChild(body);
 
         btn.addEventListener("click", () => openGameAchievements(g.id));
+        if (state.libFilter === "hidden") {
+          const wrap = el("div", null, "lib-item-row");
+          wrap.appendChild(btn);
+          const unhideBtn = el("button", "Unhide", "btn lib-unhide-btn");
+          unhideBtn.type = "button";
+          unhideBtn.title = `Restore "${g.name}" to your profile`;
+          unhideBtn.addEventListener("click", async () => {
+            try {
+              const res = await postAction("/api/actions/set-game-hidden", {
+                game_id: g.id,
+                hidden: false,
+              });
+              showToast(`Restored "${res.name}" back to your profile.`, true);
+              await refresh({ forceAchievements: true });
+            } catch (err) {
+              showToast(err.message, false);
+            }
+          });
+          wrap.appendChild(unhideBtn);
+          return wrap;
+        }
         return btn;
       })
     );
@@ -810,7 +847,11 @@ function renderOverview() {
   const appNote = document.getElementById("app-count-note");
   if (appNote) {
     const aCount = summary.app_count || 0;
-    appNote.textContent = aCount > 0 ? `${aCount} non-game app${aCount === 1 ? "" : "s"} separated` : "";
+    const hCount = summary.hidden_count || 0;
+    const noteParts = [];
+    if (aCount > 0) noteParts.push(`${aCount} non-game app${aCount === 1 ? "" : "s"} separated`);
+    if (hCount > 0) noteParts.push(`${hCount} hidden`);
+    appNote.textContent = noteParts.join(" · ");
   }
   const totalDefs = summary.total_definitions || 0;
   document.getElementById("unlock-count").textContent =
@@ -1028,6 +1069,9 @@ function renderGameHero() {
   if (game.category === "app") {
     platNodes.unshift(el("span", "App / Utility", "badge muted"));
   }
+  if (game.hidden) {
+    platNodes.unshift(el("span", "Hidden from profile", "badge muted"));
+  }
   if (game.playing_now) platNodes.unshift(el("span", "Playing Now", "pill live"));
   platWrap.replaceChildren(...platNodes);
   const statusSel = document.getElementById("game-hero-status");
@@ -1036,6 +1080,13 @@ function renderGameHero() {
   if (catBtn) {
     catBtn.textContent = game.category === "app" ? "Move to Games" : "Mark as App";
     catBtn.dataset.nextCategory = game.category === "app" ? "game" : "app";
+  }
+  const hideBtn = document.getElementById("btn-hero-hide");
+  if (hideBtn) {
+    const isHid = Boolean(game.hidden);
+    hideBtn.textContent = isHid ? "Unhide Game" : "Hide Game";
+    hideBtn.classList.toggle("primary", isHid);
+    hideBtn.dataset.nextHidden = isHid ? "false" : "true";
   }
 
   const statsWrap = document.getElementById("game-hero-stats");
@@ -1140,7 +1191,8 @@ function syncGameSelects() {
       opts.push(o);
     }
     for (const g of games) {
-      const o = el("option", g.name);
+      if (g.hidden && String(g.id) !== state.achGameFilter) continue;
+      const o = el("option", g.hidden ? `${g.name} (Hidden)` : g.name);
       o.value = String(g.id);
       opts.push(o);
     }
@@ -3155,6 +3207,35 @@ function wireEvents() {
       showToast(err.message, false);
     }
   });
+  const heroHideBtn = document.getElementById("btn-hero-hide");
+  if (heroHideBtn) {
+    heroHideBtn.addEventListener("click", async (e) => {
+      if (!/^\d+$/.test(state.achGameFilter)) return;
+      const gid = Number(state.achGameFilter);
+      const nextHidden = e.currentTarget.dataset.nextHidden === "true";
+      try {
+        const res = await postAction("/api/actions/set-game-hidden", {
+          game_id: gid,
+          hidden: nextHidden,
+        });
+        if (nextHidden) {
+          showToast(
+            `Hid "${res.name}" from your profile & achievements. Restore it anytime under Library → Hidden.`,
+            true
+          );
+          state.achGameFilter = "all";
+          const sel = document.getElementById("ach-game-filter");
+          if (sel) sel.value = "all";
+          switchTab("overview");
+        } else {
+          showToast(`Restored "${res.name}" back to your profile.`, true);
+        }
+        await refresh({ forceAchievements: true });
+      } catch (err) {
+        showToast(err.message, false);
+      }
+    });
+  }
   document.getElementById("btn-classify-apps").addEventListener("click", async () => {
     try {
       const res = await postAction("/api/actions/classify-apps", {});
