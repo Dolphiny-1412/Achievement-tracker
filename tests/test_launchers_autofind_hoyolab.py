@@ -770,6 +770,13 @@ def test_nested_local_appid_detection_and_offline_save_sync(tmp_path: Path) -> N
     )
     assert _read_local_steam_appid(g3_dir) == "268910"
 
+    # Unreal Engine Engine/Binaries/ThirdParty/Steamworks/Steamv*/Win64/steam_settings/steam_appid.txt
+    g4_dir = tmp_path / "Drunken Goddess Reflux"
+    sw_dir = g4_dir / "PUKEY_GODDESS_SHOT_TRICK" / "Engine" / "Binaries" / "ThirdParty" / "Steamworks" / "Steamv164" / "Win64" / "steam_settings"
+    sw_dir.mkdir(parents=True)
+    (sw_dir / "steam_appid.txt").write_text("3100550\n", encoding="utf-8")
+    assert _read_local_steam_appid(g4_dir) == "3100550"
+
     g_spacewar = tmp_path / "SpacewarMod"
     g_spacewar.mkdir()
     (g_spacewar / "steam_appid.txt").write_text("480\n", encoding="utf-8")

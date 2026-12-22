@@ -1473,6 +1473,20 @@ def _read_local_steam_appid(game_dir: Path, primary_exe: Path | None = None) -> 
     for sub in ("Game", "bin", "Bin", "x64", "Win64", "Retail", "Binaries/Win64", "Engine/Binaries/Win64"):
         _add_dir(game_dir / sub)
 
+    def _add_ue_steamworks(base: Path) -> None:
+        sw = base / "Engine" / "Binaries" / "ThirdParty" / "Steamworks"
+        try:
+            if not sw.is_dir():
+                return
+            for ver in sorted(sw.iterdir(), key=lambda p: p.name.lower())[:10]:
+                if ver.is_dir():
+                    _add_dir(ver / "Win64")
+                    _add_dir(ver / "Win32")
+        except OSError:
+            pass
+
+    _add_ue_steamworks(game_dir)
+
     # Depth-1 child folders (catches Games/<Title>/<Title>/, Unity *_Data/Plugins, Unreal <Project>/Binaries/Win64)
     child_dirs: list[Path] = []
     try:
@@ -1484,6 +1498,7 @@ def _read_local_steam_appid(game_dir: Path, primary_exe: Path | None = None) -> 
     for child in child_dirs:
         _add_dir(child)
         _add_dir(child / "Binaries" / "Win64")
+        _add_ue_steamworks(child)
         if child.name.lower().endswith("_data"):
             _add_dir(child / "Plugins")
             _add_dir(child / "Plugins" / "x86_64")
