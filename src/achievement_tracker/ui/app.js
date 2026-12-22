@@ -1975,7 +1975,7 @@ function renderAchievementModal() {
     fillEl.style.width = `${localPct}%`;
     fillEl.className = `progress-fill${isUnlocked ? " done" : ""}`;
     noteEl.textContent =
-      "No global unlock percentage synced yet. Use \"Update Global Unlock Rates (%)\" in Manage & Sync.";
+      "No global unlock percentage synced yet. Click \"Sync Everything\" in Manage & Sync.";
   }
 
   // Metadata details grid
@@ -2129,10 +2129,10 @@ function switchTab(target) {
     loadPsnLookupConfig().catch(() => {});
     loadValorantStatus().catch(() => {});
     loadHoyolabZzzStatus().catch(() => {});
-    loadStartupStatus().catch(() => {});
   }
   if (target === "settings") {
     loadUserSettings().catch(() => {});
+    loadStartupStatus().catch(() => {});
   }
 }
 
@@ -3052,9 +3052,18 @@ function wireEvents() {
     state.gamesShown = GAMES_PAGE_SIZE;
     renderSidebarLibrary();
   });
-  document.getElementById("theme-select").addEventListener("change", (e) => {
-    applyTheme(e.target.value);
-  });
+  const themeSel = document.getElementById("theme-select");
+  if (themeSel) {
+    themeSel.addEventListener("change", (e) => {
+      applyTheme(e.target.value);
+    });
+  }
+  const setThemeSel = document.getElementById("set-theme");
+  if (setThemeSel) {
+    setThemeSel.addEventListener("change", (e) => {
+      applyTheme(e.target.value);
+    });
+  }
   document.getElementById("btn-export-card").addEventListener("click", exportTrophyCardPng);
   document.getElementById("btn-hero-sync-psn").addEventListener("click", async (e) => {
     if (!/^\d+$/.test(state.achGameFilter)) return;
@@ -3637,100 +3646,58 @@ function wireEvents() {
     runLibraryScan(true);
   });
 
-  document.getElementById("btn-steam-local").addEventListener("click", async (e) => {
-    const btn = e.currentTarget;
-    const info = document.getElementById("sync-info");
-    btn.disabled = true;
-    info.textContent = "Reading local Steam appcache/stats files offline...";
-    try {
-      const res = await postAction("/api/actions/import-steam-local", {});
-      const msg = `Local Steam sync: ${res.synced_games} game(s), ${res.definitions} achievements, ${res.newly_unlocked} newly unlocked (${res.already_unlocked} already unlocked).`;
-      info.textContent = msg;
-      showToast(msg, true);
-      await refresh({ forceAchievements: true });
-    } catch (err) {
-      info.textContent = err.message;
-      showToast(err.message, false);
-    } finally {
-      btn.disabled = false;
-    }
-  });
+  const btnSyncAll = document.getElementById("btn-sync-all");
+  if (btnSyncAll) {
+    btnSyncAll.addEventListener("click", async (e) => {
+      const btn = e.currentTarget;
+      const info = document.getElementById("sync-info");
+      btn.disabled = true;
+      btn.textContent = "Syncing Library...";
+      info.textContent = "Updating Steam offline achievements, playtime, rarity, descriptions, and missing art...";
+      try {
+        const res = await postAction("/api/actions/sync-all", {});
+        const parts = [];
+        if (res.steam_local_new > 0) parts.push(`${res.steam_local_new} new Steam unlock(s)`);
+        if (res.playtime_steam_hours > 0 || res.playtime_psn_hours > 0) {
+          parts.push(`playtime synced`);
+        }
+        if (res.rarity_updated > 0) parts.push(`${res.rarity_updated} unlock rates`);
+        if (res.metadata_updated > 0) parts.push(`${res.metadata_updated} descriptions/DLC groups`);
+        const artCount = (res.game_icons_new || 0) + (res.icons_downloaded || 0);
+        if (artCount > 0) parts.push(`${artCount} new icon(s)/covers`);
+        const msg =
+          parts.length > 0
+            ? `Sync complete: ${parts.join(", ")}.`
+            : "Sync complete — everything is already up to date.";
+        info.textContent = msg;
+        showToast(msg, true);
+        await refresh({ forceAchievements: true });
+      } catch (err) {
+        info.textContent = err.message;
+        showToast(err.message, false);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Sync Everything";
+      }
+    });
+  }
 
   document.getElementById("btn-match-catalog").addEventListener("click", async (e) => {
     const btn = e.currentTarget;
     const info = document.getElementById("sync-info");
     btn.disabled = true;
-    info.textContent = "Matching ALL games without Steam achievement catalogs (this may take a moment)...";
+    info.textContent = "Finding missing Steam achievement lists across your library...";
     try {
       const res = await postAction("/api/actions/match-steam-catalog", {
         cache_icons: true,
       });
       const msg =
         `Catalog match: checked ${res.checked} game(s), linked ${res.matched_appids}, ` +
-        `imported ${res.definitions_imported} achievement definitions, ` +
+        `imported ${res.definitions_imported} achievements, ` +
         `${res.icons_downloaded} icons cached (${res.unmatched} unmatched).`;
       info.textContent = msg;
       showToast(msg, true);
       await refresh({ forceAchievements: true });
-    } catch (err) {
-      info.textContent = err.message;
-      showToast(err.message, false);
-    } finally {
-      btn.disabled = false;
-    }
-  });
-
-  document.getElementById("btn-sync-rarity").addEventListener("click", async (e) => {
-    const btn = e.currentTarget;
-    const info = document.getElementById("sync-info");
-    btn.disabled = true;
-    info.textContent = "Fetching global Steam & PSN unlock percentages...";
-    try {
-      const res = await postAction("/api/actions/sync-rarity", {});
-      const msg = `Global rarity synced: ${res.games_updated} game(s), ${res.achievements_updated} achievement(s) updated.`;
-      info.textContent = msg;
-      showToast(msg, true);
-      await refresh({ forceAchievements: true });
-    } catch (err) {
-      info.textContent = err.message;
-      showToast(err.message, false);
-    } finally {
-      btn.disabled = false;
-    }
-  });
-
-  document.getElementById("btn-sync-metadata").addEventListener("click", async (e) => {
-    const btn = e.currentTarget;
-    const info = document.getElementById("sync-info");
-    btn.disabled = true;
-    info.textContent = "Syncing Steam & PSN hidden flags and descriptions...";
-    try {
-      const res = await postAction("/api/actions/sync-metadata", {});
-      const msg = `Hidden flags & descriptions synced: ${res.games_updated} game(s), ${res.achievements_updated} achievement(s) updated.`;
-      info.textContent = msg;
-      showToast(msg, true);
-      await refresh({ forceAchievements: true });
-    } catch (err) {
-      info.textContent = err.message;
-      showToast(err.message, false);
-    } finally {
-      btn.disabled = false;
-    }
-  });
-
-  document.getElementById("btn-sync-playtime").addEventListener("click", async (e) => {
-    const btn = e.currentTarget;
-    const info = document.getElementById("sync-info");
-    btn.disabled = true;
-    info.textContent = "Syncing Steam & PSN playtime across your accounts...";
-    try {
-      const res = await postAction("/api/actions/sync-playtime", {});
-      const msg =
-        `Combined playtime synced: Steam ${res.steam_games} game(s) (${res.steam_hours}h), ` +
-        `PSN ${res.psn_games} game(s) (${res.psn_hours}h).`;
-      info.textContent = msg;
-      showToast(msg, true);
-      await refresh();
     } catch (err) {
       info.textContent = err.message;
       showToast(err.message, false);
@@ -3796,49 +3763,6 @@ function wireEvents() {
     } catch (err) {
       if (info) info.textContent = err.message;
       showToast(err.message, false);
-    }
-  });
-
-  document.getElementById("btn-sync-game-icons").addEventListener("click", async (e) => {
-    const btn = e.currentTarget;
-    const info = document.getElementById("sync-info");
-    btn.disabled = true;
-    info.textContent = "Extracting & caching game icons...";
-    try {
-      const res = await postAction("/api/actions/sync-game-icons", { offline: false });
-      const totalNew =
-        (res.extracted_exe || 0) +
-        (res.from_steam_cache || 0) +
-        (res.downloaded || 0) +
-        (res.from_trophy_fallback || 0);
-      const msg = `Game icons synced: ${totalNew} new (${res.already_set} already set, ${res.failed} missing).`;
-      info.textContent = msg;
-      showToast(msg, true);
-      await refresh();
-    } catch (err) {
-      info.textContent = err.message;
-      showToast(err.message, false);
-    } finally {
-      btn.disabled = false;
-    }
-  });
-
-  document.getElementById("btn-sync-icons").addEventListener("click", async (e) => {
-    const btn = e.currentTarget;
-    const info = document.getElementById("sync-info");
-    btn.disabled = true;
-    info.textContent = "Caching all missing achievement icons (this may take a moment)...";
-    try {
-      const res = await postAction("/api/actions/sync-icons", {});
-      const msg = `Icons cached: ${res.downloaded} downloaded, ${res.already_cached} already cached, ${res.failed} failed.`;
-      info.textContent = msg;
-      showToast(msg, true);
-      await refresh({ forceAchievements: true });
-    } catch (err) {
-      info.textContent = err.message;
-      showToast(err.message, false);
-    } finally {
-      btn.disabled = false;
     }
   });
 

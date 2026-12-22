@@ -203,6 +203,7 @@ ACTION_ROUTES = frozenset(
         "/api/actions/backup",
         "/api/actions/scan-library",
         "/api/actions/import-steam-local",
+        "/api/actions/sync-all",
         "/api/actions/import-steam",
         "/api/actions/import-psn",
         "/api/actions/save-account-secret",
@@ -2794,6 +2795,117 @@ class DashboardHandler(BaseHTTPRequestHandler):
                             "definitions": total_defs,
                             "newly_unlocked": total_new,
                             "already_unlocked": total_already,
+                        },
+                    )
+                    return
+                if route == "/api/actions/sync-all":
+                    data_dir = self.server.db_path.parent
+                    icons_dir = data_dir / "cache" / "icons"
+                    store = self.server.credential_store
+                    steam_key = resolve_secret("steam_api_key", store=store)
+                    npsso = resolve_secret("psn_npsso", store=store) or ""
+
+                    # 1. Offline local Steam achievements (keyless)
+                    steam_local_new = 0
+                    steam_local_games = 0
+                    names_by_id = {g.id: g.name for g in list_games(conn)}
+                    for link in list_external_ids(conn):
+                        if link.platform != "steam" or link.game_id not in names_by_id:
+                            continue
+                        try:
+                            items = read_local_steam_achievements(link.external_id)
+                        except (LocalSteamError, ValueError, OSError):
+                            continue
+                        if not items:
+                            continue
+                        s = record_imported_achievements(
+                            conn,
+                            game_id=link.game_id,
+                            items=items,
+                            source="platform_import",
+                            origin="platform_import",
+                            verification_level="platform_verified",
+                            adapter_id="steam",
+                            clock=self.server.clock,
+                        )
+                        steam_local_games += 1
+                        steam_local_new += s.newly_unlocked
+
+                    # 2. Combined Steam + PSN playtime
+                    pt_steam = sync_steam_playtime(
+                        conn, api_key=steam_key, data_dir=data_dir, clock=self.server.clock
+                    )
+                    pt_psn_hours = 0.0
+                    if npsso:
+                        try:
+                            pt_psn = sync_psn_playtime(
+                                conn, npsso=npsso, data_dir=data_dir, clock=self.server.clock
+                            )
+                            pt_psn_hours = pt_psn.total_hours_synced
+                        except (AdapterError, PluginDisabledError):
+                            pass
+
+                    # 3. Global unlock rates (%) + hidden descriptions & DLC groups (best-effort)
+                    rarity_upd = 0
+                    meta_upd = 0
+                    try:
+                        _, sr = sync_steam_rarity_for_database(conn, data_dir=data_dir)
+                        rarity_upd += sr
+                    except (AdapterError, PluginDisabledError):
+                        pass
+                    try:
+                        _, sm = sync_steam_descriptions_and_hidden(
+                            conn, data_dir=data_dir, api_key=steam_key
+                        )
+                        meta_upd += sm
+                    except (AdapterError, PluginDisabledError):
+                        pass
+                    if npsso:
+                        try:
+                            _, pr = sync_psn_rarity_for_database(conn, npsso=npsso, data_dir=data_dir)
+                            rarity_upd += pr
+                        except (AdapterError, PluginDisabledError):
+                            pass
+                        try:
+                            _, pm = sync_psn_hidden_and_descriptions(conn, npsso=npsso, data_dir=data_dir)
+                            meta_upd += pm
+                            _, pg = sync_psn_trophy_groups_for_database(conn, npsso=npsso, data_dir=data_dir)
+                            meta_upd += pg
+                        except (AdapterError, PluginDisabledError):
+                            pass
+
+                    # 4. Missing cover art + achievement icons
+                    gi_new = 0
+                    try:
+                        gi = sync_game_icons(conn, cache_dir=icons_dir, download_remote=True)
+                        gi_new = (
+                            gi.extracted_exe
+                            + gi.from_steam_cache
+                            + gi.downloaded
+                            + gi.from_trophy_fallback
+                        )
+                    except OSError:
+                        pass
+                    ic_dl = 0
+                    try:
+                        ic = cache_icons_for_database(conn, cache_dir=icons_dir)
+                        ic_dl = ic.downloaded
+                    except OSError:
+                        pass
+
+                    sync_derived_platinums(conn, clock=self.server.clock)
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "steam_local_games": steam_local_games,
+                            "steam_local_new": steam_local_new,
+                            "playtime_steam_hours": round(pt_steam.total_hours_synced, 1),
+                            "playtime_psn_hours": round(pt_psn_hours, 1),
+                            "rarity_updated": rarity_upd,
+                            "metadata_updated": meta_upd,
+                            "game_icons_new": gi_new,
+                            "icons_downloaded": ic_dl,
                         },
                     )
                     return

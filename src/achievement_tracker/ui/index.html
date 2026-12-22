@@ -22,17 +22,6 @@
             </div>
           </div>
         </div>
-        <div class="theme-switcher-row">
-          <label class="small muted" for="theme-select">Theme</label>
-          <select id="theme-select" class="input compact-select theme-select" aria-label="Dashboard theme">
-            <option value="dark-modern">Dark Modern</option>
-            <option value="modern-minimalist">Modern Minimalist</option>
-            <option value="collectors-edition">Collector's Edition</option>
-            <option value="retro-archive">Retro Archive</option>
-            <option value="cozy-workspace">Cozy Workspace</option>
-            <option value="subtle-futurism">Subtle Futurism</option>
-          </select>
-        </div>
       </div>
 
       <nav class="side-nav" aria-label="Primary views">
@@ -412,16 +401,11 @@
           </section>
 
           <section class="panel">
-            <h2>Sync Achievements &amp; Artwork</h2>
-            <p class="muted small">Import your Steam achievements offline (works even on private profiles) and keep icons, rarity, and playtime up to date.</p>
+            <h2>Sync Library</h2>
+            <p class="muted small">One click updates offline Steam achievements, combined playtime, global unlock rates, hidden descriptions, DLC groups, cover art, and missing icons.</p>
             <div class="stack">
-              <button type="button" id="btn-steam-local" class="btn primary">Import Steam Achievements (Offline)</button>
-              <button type="button" id="btn-match-catalog" class="btn">Find Missing Steam Lists</button>
-              <button type="button" id="btn-sync-rarity" class="btn">Update Global Unlock Rates (%)</button>
-              <button type="button" id="btn-sync-metadata" class="btn">Refresh Descriptions &amp; DLC Groups</button>
-              <button type="button" id="btn-sync-playtime" class="btn">Sync Steam &amp; PSN Playtime</button>
-              <button type="button" id="btn-sync-game-icons" class="btn">Refresh Game Cover Art</button>
-              <button type="button" id="btn-sync-icons" class="btn">Download Missing Icons</button>
+              <button type="button" id="btn-sync-all" class="btn primary">Sync Everything</button>
+              <button type="button" id="btn-match-catalog" class="btn">Find Missing Achievement Lists</button>
               <p id="sync-info" class="muted small"></p>
             </div>
           </section>
@@ -656,13 +640,11 @@
           </section>
 
           <section class="panel">
-            <h2>Backup &amp; Startup</h2>
-            <p class="muted small">Save a backup of your profile, separate non-game apps, or run silently in the Windows system tray at startup.</p>
+            <h2>Backup &amp; Cleanup</h2>
+            <p class="muted small">Save a safe backup copy of your profile or automatically move non-game launchers into Apps.</p>
             <div class="stack">
               <button type="button" id="btn-backup" class="btn primary">Back Up My Data</button>
               <button type="button" id="btn-classify-apps" class="btn">Separate Launchers &amp; Apps</button>
-              <button type="button" id="btn-toggle-startup" class="btn">Start with Windows (System Tray)</button>
-              <p id="startup-status-info" class="muted small"></p>
               <p id="backup-info" class="muted small"></p>
             </div>
           </section>
@@ -849,36 +831,40 @@
             </div>
 
             <div class="settings-card">
-              <h3>Spoilers, Progress &amp; Playtime</h3>
+              <h3>Behavior &amp; Startup</h3>
               <div class="stack">
                 <label class="setting-toggle">
                   <input type="checkbox" id="set-keep-spoilers" name="keep_revealed_spoilers" checked>
                   <span>
-                    <strong>Keep revealed hidden achievements open</strong>
-                    <span class="small muted setting-desc">When unchecked, closing a hidden achievement card automatically hides its spoiler again.</span>
+                    <strong>Keep revealed spoilers open</strong>
+                    <span class="small muted setting-desc">When off, hidden achievements re-hide as soon as you close the card.</span>
                   </span>
                 </label>
                 <label class="setting-toggle">
                   <input type="checkbox" id="set-show-progress" name="show_progress_bars" checked>
                   <span>
-                    <strong>Show progress bars on all achievements</strong>
-                    <span class="small muted setting-desc">Displays completion bars (and live stat counters like VALORANT headshots/damage &amp; Steam progress).</span>
+                    <strong>Show progress bars</strong>
+                    <span class="small muted setting-desc">Displays completion bars and live stat counters on achievements.</span>
                   </span>
                 </label>
                 <label class="setting-toggle">
                   <input type="checkbox" id="set-sound-enabled" name="sound_enabled" checked>
                   <span>
-                    <strong>Play trophy &amp; achievement unlock sounds</strong>
-                    <span class="small muted setting-desc">Plays tiered Bronze, Silver, Gold, and Platinum fanfares when achievements unlock live.</span>
+                    <strong>Play unlock sounds</strong>
+                    <span class="small muted setting-desc">Plays Bronze, Silver, Gold, and Platinum chimes on live unlocks.</span>
                   </span>
                 </label>
                 <label class="setting-toggle">
                   <input type="checkbox" id="set-combine-playtime" name="combine_platform_playtime" checked>
                   <span>
-                    <strong>Combine playtime across all linked accounts</strong>
-                    <span class="small muted setting-desc">Sums PC sessions with synced PlayStation (PSN), Steam, Epic, and Xbox playtime without double-counting Steam PC sessions.</span>
+                    <strong>Combine playtime across accounts</strong>
+                    <span class="small muted setting-desc">Combines PC sessions with synced PlayStation, Steam, Epic, and Xbox hours.</span>
                   </span>
                 </label>
+                <div class="stack sub-form">
+                  <button type="button" id="btn-toggle-startup" class="btn">Start with Windows (System Tray)</button>
+                  <p id="startup-status-info" class="muted small"></p>
+                </div>
               </div>
             </div>
 
