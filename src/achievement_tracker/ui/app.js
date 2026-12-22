@@ -1132,6 +1132,13 @@ function renderGameHero() {
     hideBtn.classList.toggle("menu-item-danger", !isHid);
     hideBtn.dataset.nextHidden = isHid ? "false" : "true";
   }
+  const unlinkBtn = document.getElementById("btn-hero-unlink-match");
+  if (unlinkBtn) {
+    const hasStoreMatch = (game.platforms || []).some((p) =>
+      ["steam", "psn", "xbox", "epic", "gog", "retroachievements"].includes(String(p).toLowerCase())
+    );
+    unlinkBtn.classList.toggle("hidden", !hasStoreMatch);
+  }
 
   const statsWrap = document.getElementById("game-hero-stats");
   const statItem = (label, val) => {
@@ -3457,6 +3464,32 @@ function wireEvents() {
       showToast(err.message, false);
     }
   });
+  const btnHeroUnlink = document.getElementById("btn-hero-unlink-match");
+  if (btnHeroUnlink) {
+    btnHeroUnlink.addEventListener("click", async () => {
+      if (!/^\d+$/.test(state.achGameFilter)) return;
+      const gid = Number(state.achGameFilter);
+      const game = state.summary && state.summary.games.find((g) => g.id === gid);
+      const label = game ? game.name : `Game #${gid}`;
+      const ok = window.confirm(
+        `Unlink Steam/PSN store data from "${label}"?\n\nThis removes the mismatched store achievements and cover art (your playtime and sessions are kept) and stops future scans from auto-matching the wrong store game.`
+      );
+      if (!ok) return;
+      try {
+        const res = await postAction("/api/actions/unlink-platform-match", {
+          game_id: gid,
+          disable_auto_match: true,
+        });
+        showToast(
+          `Unlinked store match from "${res.name}" (${res.achievements_removed} mismatched achievements cleared).`,
+          true
+        );
+        await refresh({ forceAchievements: true });
+      } catch (err) {
+        showToast(err.message, false);
+      }
+    });
+  }
   const heroHideBtn = document.getElementById("btn-hero-hide");
   if (heroHideBtn) {
     heroHideBtn.addEventListener("click", async (e) => {

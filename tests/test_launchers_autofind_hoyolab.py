@@ -657,3 +657,91 @@ def test_sync_game_endpoint_returns_clean_summary(tmp_path: Path) -> None:
         srv.server_close()
         t.join(timeout=3)
 
+
+def test_unlink_wrong_store_match_clears_data_and_prevents_rematch(tmp_path: Path) -> None:
+    from achievement_tracker.adapters.steam import SteamStoreMatch, auto_enrich_game_catalogs
+    from achievement_tracker.plugins import ImportedAchievement, set_plugin_enabled
+    from achievement_tracker.registry import list_external_ids, set_external_id
+    from achievement_tracker.unlocks import record_imported_achievements
+
+    db_path = tmp_path / "unlink_test.db"
+    set_plugin_enabled(tmp_path, "steam", True)
+    conn = open_database(db_path)
+    try:
+        gid = add_game(conn, "Another Chance")
+        set_external_id(conn, gid, "steam", "999999")
+        record_imported_achievements(
+            conn,
+            game_id=gid,
+            items=[
+                ImportedAchievement("wrong_1", "Wrong Steam Ach", "Wrong game", False, platform="steam"),
+            ],
+            source="platform_import",
+            origin="platform_import",
+            verification_level="platform_verified",
+            adapter_id="steam",
+        )
+        # Keep a real PC session to verify playtime is preserved
+        conn.execute(
+            "INSERT INTO sessions (game_id, started_at, ended_at, last_seen_at, end_reason) "
+            "VALUES (?, '2026-06-10T10:00:00.000Z', '2026-06-10T11:00:00.000Z', '2026-06-10T11:00:00.000Z', 'process_exit')",
+            (gid,),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    srv = make_server(db_path, port=0)
+    t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    t.start()
+    try:
+        host = f"127.0.0.1:{srv.server_address[1]}"
+        c = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=10)
+        c.request("GET", "/api/csrf", headers={"Host": host})
+        tok = json.loads(c.getresponse().read())["csrf_token"]
+
+        body = json.dumps({"game_id": gid}).encode()
+        c.request(
+            "POST",
+            "/api/actions/unlink-platform-match",
+            body=body,
+            headers={
+                "Host": host,
+                "Content-Type": "application/json",
+                "Content-Length": str(len(body)),
+                "X-CSRF-Token": tok,
+            },
+        )
+        r = c.getresponse()
+        doc = json.loads(r.read())
+        assert r.status == 200, doc
+        assert doc["external_ids_removed"] == 1
+        assert doc["achievements_removed"] == 1
+        assert doc["disable_auto_match"] is True
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        t.join(timeout=3)
+
+    # Verify DB state: store link & wrong achievements gone, PC session preserved, auto-match stays blocked!
+    conn = open_database(db_path)
+    try:
+        assert list_external_ids(conn, game_id=gid) == []
+        assert conn.execute("SELECT count(*) FROM achievements WHERE game_id = ?", (gid,)).fetchone()[0] == 0
+        assert conn.execute("SELECT count(*) FROM sessions WHERE game_id = ?", (gid,)).fetchone()[0] == 1
+        assert conn.execute("SELECT disable_auto_match FROM games WHERE id = ?", (gid,)).fetchone()[0] == 1
+
+        called = []
+
+        def fake_search(title, *, data_dir):
+            called.append(title)
+            return SteamStoreMatch(app_id="999999", name="Another Chance")
+
+        enrich = auto_enrich_game_catalogs(conn, [gid], data_dir=tmp_path, search_fn=fake_search)
+        assert enrich.matched_appids == 0
+        assert called == []
+        assert list_external_ids(conn, game_id=gid) == []
+    finally:
+        conn.close()
+
+

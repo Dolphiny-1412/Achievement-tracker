@@ -434,6 +434,101 @@ class ExternalId:
     extra: dict[str, Any]
 
 
+@dataclass(frozen=True)
+class UnlinkSummary:
+    game_id: int
+    name: str
+    external_ids_removed: int
+    achievements_removed: int
+    disable_auto_match: bool
+
+
+def set_game_auto_match(conn: sqlite3.Connection, game_id: int, *, disabled: bool) -> str:
+    """Enable or disable automatic Steam/PSN title matching for ``game_id``."""
+    with transaction(conn):
+        row = conn.execute("SELECT name FROM games WHERE id = ?", (game_id,)).fetchone()
+        if row is None:
+            raise RegistryError(f"no game with id {game_id}")
+        conn.execute(
+            "UPDATE games SET disable_auto_match = ? WHERE id = ?",
+            (1 if disabled else 0, game_id),
+        )
+        return str(row["name"])
+
+
+def unlink_game_platform_match(
+    conn: sqlite3.Connection,
+    game_id: int,
+    *,
+    platform: str | None = None,
+    disable_auto_match: bool = True,
+) -> UnlinkSummary:
+    """Remove a wrong store match (Steam/PSN/etc.) from ``game_id`` without losing PC sessions or saves.
+
+    Deletes the mismatched ``game_external_ids``, ``platform_import`` achievements
+    (cascading unlocks/hints), store ``game_platform_playtime``, and stale store
+    cover/banner art, then sets ``disable_auto_match = 1`` so future scans never
+    re-attach the same unrelated store title.
+    """
+    plat = platform.strip().lower() if platform else None
+    if plat is not None and plat not in VALID_EXTERNAL_PLATFORMS:
+        raise RegistryError(f"unsupported platform {platform!r}")
+
+    with transaction(conn):
+        row = conn.execute("SELECT name FROM games WHERE id = ?", (game_id,)).fetchone()
+        if row is None:
+            raise RegistryError(f"no game with id {game_id}")
+        gname = str(row["name"])
+
+        if plat is not None:
+            ext_cur = conn.execute(
+                "DELETE FROM game_external_ids WHERE game_id = ? AND lower(platform) = ?",
+                (game_id, plat),
+            )
+            ach_cur = conn.execute(
+                "DELETE FROM achievements WHERE game_id = ? AND source = 'platform_import' AND lower(coalesce(platform, '')) = ?",
+                (game_id, plat),
+            )
+            conn.execute(
+                "DELETE FROM game_platform_playtime WHERE game_id = ? AND lower(platform) = ?",
+                (game_id, plat),
+            )
+        else:
+            ext_cur = conn.execute(
+                "DELETE FROM game_external_ids WHERE game_id = ?",
+                (game_id,),
+            )
+            ach_cur = conn.execute(
+                "DELETE FROM achievements WHERE game_id = ? AND source = 'platform_import'",
+                (game_id,),
+            )
+            conn.execute(
+                "DELETE FROM game_platform_playtime WHERE game_id = ?",
+                (game_id,),
+            )
+
+        conn.execute(
+            """
+            UPDATE games
+            SET icon_url = NULL,
+                icon_path = NULL,
+                hero_path = NULL,
+                sidebar_icon_path = NULL,
+                disable_auto_match = CASE WHEN ? = 1 THEN 1 ELSE disable_auto_match END
+            WHERE id = ?
+            """,
+            (1 if disable_auto_match else 0, game_id),
+        )
+
+    return UnlinkSummary(
+        game_id=game_id,
+        name=gname,
+        external_ids_removed=ext_cur.rowcount,
+        achievements_removed=ach_cur.rowcount,
+        disable_auto_match=disable_auto_match,
+    )
+
+
 def set_external_id(
     conn: sqlite3.Connection,
     game_id: int,

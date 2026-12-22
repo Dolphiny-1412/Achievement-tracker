@@ -923,6 +923,11 @@ def auto_sync_psn_catalog_for_game(
     resolved_svc = np_service_name
     resolved_plat = psn_platform
     if resolved_np is None:
+        flag_row = conn.execute(
+            "SELECT disable_auto_match FROM games WHERE id = ?", (game_id,)
+        ).fetchone()
+        if flag_row is not None and int(flag_row["disable_auto_match"] or 0) == 1:
+            return None, None, 0
         hit = resolve_np_communication_id_for_title(
             token, game_name, data_dir=data_dir, transport=http
         )
@@ -1002,7 +1007,10 @@ def auto_match_psn_catalogs(
             "AND lower(coalesce(platform, '')) = 'psn'"
         )
     }
-    real_game_ids = {int(r[0]) for r in conn.execute("SELECT id FROM games WHERE category = 'game'")}
+    real_game_ids = {
+        int(r[0])
+        for r in conn.execute("SELECT id FROM games WHERE category = 'game' AND disable_auto_match = 0")
+    }
     played_ids: set[int] | None = None
     if played_only:
         played_ids = {

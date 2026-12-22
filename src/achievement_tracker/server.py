@@ -133,10 +133,12 @@ from .registry import (
     merge_games,
     rename_game,
     set_external_id,
+    set_game_auto_match,
     set_game_category,
     set_game_devices,
     set_game_hidden,
     sort_devices,
+    unlink_game_platform_match,
 )
 from .rules import compute_rule_progress, load_default_rules
 from .rpcs3 import RPCS3Error, discover_rpcs3_trophy_dirs, sync_rpcs3_trophy_dir
@@ -256,6 +258,7 @@ ACTION_ROUTES = frozenset(
         "/api/actions/set-watcher-options",
         "/api/actions/set-game-category",
         "/api/actions/set-game-hidden",
+        "/api/actions/unlink-platform-match",
         "/api/actions/classify-apps",
         "/api/actions/set-game-devices",
     }
@@ -550,7 +553,7 @@ def build_summary(
     app_count = 0
     hidden_count = 0
     for g in conn.execute(
-        "SELECT id, name, icon_path, hero_path, sidebar_icon_path, status, category, hidden, devices FROM games ORDER BY name COLLATE NOCASE"
+        "SELECT id, name, icon_path, hero_path, sidebar_icon_path, status, category, hidden, devices, disable_auto_match FROM games ORDER BY name COLLATE NOCASE"
     ):
         gid = int(g["id"])
         cat = str(g["category"] or "game")
@@ -612,6 +615,7 @@ def build_summary(
             "status": g["status"],
             "category": cat,
             "hidden": is_hidden_game,
+            "disable_auto_match": bool(g["disable_auto_match"]),
             "playtime_seconds": round(playtime, 3),
             "local_playtime_seconds": round(local_playtime, 3),
             "playtime_breakdown": playtime_breakdown,
@@ -2208,11 +2212,12 @@ class DashboardHandler(BaseHTTPRequestHandler):
                         if raw_steam_id:
                             if not raw_steam_id.isdigit():
                                 raise ValueError("steam_app_id must be numeric")
+                            set_game_auto_match(conn, raw_gid, disabled=False)
                             set_external_id(conn, raw_gid, "steam", raw_steam_id, clock=self.server.clock)
                         target_ids = [raw_gid]
                     else:
                         game_rows = conn.execute(
-                            "SELECT id FROM games WHERE category = 'game' ORDER BY name COLLATE NOCASE"
+                            "SELECT id FROM games WHERE category = 'game' AND disable_auto_match = 0 ORDER BY name COLLATE NOCASE"
                         ).fetchall()
                         # Target all real games without Steam achievement definitions yet.
                         have_steam_defs = {
@@ -2271,6 +2276,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     grow = conn.execute("SELECT id, name FROM games WHERE id = ?", (raw_gid,)).fetchone()
                     if grow is None:
                         raise UnknownGameError(f"no game with id {raw_gid}")
+                    if np_comm_id:
+                        set_game_auto_match(conn, raw_gid, disabled=False)
                     npsso = resolve_secret("psn_npsso") or ""
                     np_id, svc, defs_seen = auto_sync_psn_catalog_for_game(
                         conn,
@@ -2976,12 +2983,48 @@ class DashboardHandler(BaseHTTPRequestHandler):
                         },
                     )
                     return
+                if route == "/api/actions/unlink-platform-match":
+                    gid = _body_int(body, "game_id")
+                    plat = _body_opt_str(body, "platform")
+                    disable_auto = bool(body.get("disable_auto_match", True))
+                    res = unlink_game_platform_match(
+                        conn,
+                        gid,
+                        platform=plat,
+                        disable_auto_match=disable_auto,
+                    )
+                    # Re-extract local .exe icon immediately (offline, no store lookup)
+                    try:
+                        sync_game_icons(
+                            conn,
+                            cache_dir=self.server.db_path.parent / "cache" / "icons",
+                            game_id=gid,
+                            download_remote=False,
+                        )
+                    except (OSError, AdapterError):
+                        pass
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "game_id": res.game_id,
+                            "name": res.name,
+                            "external_ids_removed": res.external_ids_removed,
+                            "achievements_removed": res.achievements_removed,
+                            "disable_auto_match": res.disable_auto_match,
+                        },
+                    )
+                    return
                 if route == "/api/actions/sync-game":
                     gid = _body_int(body, "game_id")
-                    grow = conn.execute("SELECT id, name FROM games WHERE id = ?", (gid,)).fetchone()
+                    grow = conn.execute(
+                        "SELECT id, name, disable_auto_match FROM games WHERE id = ?",
+                        (gid,),
+                    ).fetchone()
                     if grow is None:
                         raise UnknownGameError(f"no game with id {gid}")
                     gname = str(grow["name"])
+                    auto_match_disabled = bool(grow["disable_auto_match"])
                     data_dir = self.server.db_path.parent
                     icons_dir = data_dir / "cache" / "icons"
                     steam_key = resolve_secret("steam_api_key")
@@ -2997,22 +3040,23 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     game_icon_updated = False
                     icons_dl = 0
 
-                    # 1. Steam catalog / schema sync FIRST so Steam AppID & achievement list exist
-                    try:
-                        enrich = auto_enrich_game_catalogs(
-                            conn,
-                            [gid],
-                            data_dir=data_dir,
-                            api_key=steam_key,
-                            clock=self.server.clock,
-                        )
-                        steam_defs = enrich.definitions_imported
-                        steam_newly_linked = enrich.matched_appids > 0
-                    except (OSError, AdapterError, PluginDisabledError):
-                        pass
+                    # 1. Steam catalog / schema sync FIRST (skipped if user unlinked a wrong store match)
+                    if not auto_match_disabled:
+                        try:
+                            enrich = auto_enrich_game_catalogs(
+                                conn,
+                                [gid],
+                                data_dir=data_dir,
+                                api_key=steam_key,
+                                clock=self.server.clock,
+                            )
+                            steam_defs = enrich.definitions_imported
+                            steam_newly_linked = enrich.matched_appids > 0
+                        except (OSError, AdapterError, PluginDisabledError):
+                            pass
 
-                    # 2. PSN trophy list sync (only if PlayStation is connected & enabled)
-                    if npsso and "psn" in enabled_plugins:
+                    # 2. PSN trophy list sync (only if PlayStation is connected & auto-match allowed)
+                    if not auto_match_disabled and npsso and "psn" in enabled_plugins:
                         try:
                             _np, _svc, defs_seen = auto_sync_psn_catalog_for_game(
                                 conn,

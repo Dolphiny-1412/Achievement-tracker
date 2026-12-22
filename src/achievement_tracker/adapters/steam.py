@@ -249,7 +249,10 @@ def auto_enrich_game_catalogs(
     do_local = local_reader or read_local_steam_achievements
 
     games_by_id = {g.id: g for g in list_games(conn)}
-    app_ids = {int(r[0]) for r in conn.execute("SELECT id FROM games WHERE category = 'app'")}
+    app_ids = {
+        int(r[0])
+        for r in conn.execute("SELECT id FROM games WHERE category = 'app' OR disable_auto_match = 1")
+    }
     steam_enabled = "steam" in load_enabled_plugins(data_dir)
     matched_appids = 0
     schemas_synced = 0
