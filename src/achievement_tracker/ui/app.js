@@ -3499,7 +3499,9 @@ function wireEvents() {
     const form = document.getElementById("form-scan-library");
     const fd = new FormData(form);
     const info = document.getElementById("scan-info");
-    info.textContent = doAdd ? "Scanning and registering games..." : "Scanning...";
+    const newWrap = document.getElementById("scan-new-games");
+    info.textContent = doAdd ? "Scanning for games..." : "Scanning...";
+    if (newWrap) newWrap.replaceChildren();
     try {
       const res = await postAction("/api/actions/scan-library", {
         steam: fd.get("steam") !== null,
@@ -3513,15 +3515,43 @@ function wireEvents() {
         add: doAdd,
         by_folder: true,
       });
+      const addedList = Array.isArray(res.added_games) ? res.added_games : [];
       const extraDef =
         doAdd && res.definitions_imported > 0
-          ? ` Auto-loaded ${res.definitions_imported} achievement definitions.`
+          ? ` Auto-loaded ${res.definitions_imported} achievements.`
           : "";
-      const msg = doAdd
-        ? `Found ${res.found} game(s): registered ${res.added} new, ${res.already_registered} already tracked.${extraDef}`
-        : `Preview found ${res.found} game(s) (${res.skipped} skipped). Click "Scan & Register" to add them.`;
+      let msg;
+      if (!doAdd) {
+        msg = `Found ${res.found} game(s) (${res.skipped} skipped).`;
+      } else if (addedList.length > 0) {
+        const previewNames = addedList.slice(0, 5).map((g) => g.name).join(", ");
+        const moreSuffix = addedList.length > 5 ? ` + ${addedList.length - 5} more` : "";
+        msg = `Added ${addedList.length} new game${addedList.length === 1 ? "" : "s"}: ${previewNames}${moreSuffix} (${res.already_registered} already in library).${extraDef}`;
+      } else {
+        msg = `Scan complete — no new games found (${res.already_registered} already in library).`;
+      }
       info.textContent = msg;
       showToast(msg, true);
+      if (newWrap && addedList.length > 0) {
+        newWrap.replaceChildren(
+          ...addedList.map((g) => {
+            const btn = el("button", null, "lib-item");
+            btn.type = "button";
+            const body = el("div", null, "lib-item-body");
+            body.appendChild(el("div", g.name, "lib-item-name"));
+            const sub = el("div", null, "lib-item-sub");
+            sub.appendChild(el("span", "New", "badge src-platform_import"));
+            if (g.launcher) {
+              sub.appendChild(el("span", g.launcher, "badge muted"));
+            }
+            sub.appendChild(el("span", "Click to open", "muted"));
+            body.appendChild(sub);
+            btn.appendChild(body);
+            btn.addEventListener("click", () => openGameAchievements(g.game_id));
+            return btn;
+          })
+        );
+      }
       if (doAdd) await refresh({ forceAchievements: true });
     } catch (err) {
       info.textContent = err.message;

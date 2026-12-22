@@ -2071,13 +2071,25 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     already_count = 0
                     definitions_imported = 0
                     matched_appids = 0
+                    added_games: list[dict[str, Any]] = []
                     if do_add and discovered:
+                        launcher_by_title = {
+                            g.title.casefold(): g.launcher for g in discovered if g.title
+                        }
                         reg = register_discovered(
                             conn, discovered, by_folder=by_folder, clock=self.server.clock
                         )
                         added_count = len(reg.added)
                         already_count = len(reg.already_registered)
                         skipped_count += len(reg.skipped)
+                        added_games = [
+                            {
+                                "game_id": gid,
+                                "name": title,
+                                "launcher": launcher_by_title.get(title.casefold()),
+                            }
+                            for gid, title in reg.added
+                        ]
                         if reg.added:
                             enrich = auto_enrich_game_catalogs(
                                 conn,
@@ -2095,6 +2107,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                             "ok": True,
                             "found": len(discovered),
                             "added": added_count,
+                            "added_games": added_games,
                             "already_registered": already_count,
                             "skipped": skipped_count,
                             "matched_appids": matched_appids,
