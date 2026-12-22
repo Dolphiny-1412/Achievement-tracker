@@ -13,7 +13,11 @@ Security & anti-cheat safety:
 
 from __future__ import annotations
 
+import hashlib
 import json
+import random
+import string
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -25,13 +29,22 @@ from . import AdapterError, HttpFetcher, UrllibFetcher, parse_json_body
 
 HOYOLAB_ALLOWED_HOSTS = frozenset(
     {
-        "api-account-os.hoyolab.com",
-        "sg-public-api.hoyoverse.com",
+        "bbs-api-os.hoyolab.com",
+        "sg-public-api.hoyolab.com",
     }
 )
-_ROLES_URL = "https://api-account-os.hoyolab.com/binding/api/getUserGameRolesByCookieToken"
-_ZZZ_INDEX_URL = "https://sg-public-api.hoyoverse.com/event/game_record_zzz/api/zzz/index"
+_CARD_URL = "https://bbs-api-os.hoyolab.com/game_record/card/wapi/getGameRecordCard"
+_ZZZ_INDEX_URL = "https://sg-public-api.hoyolab.com/event/game_record_zzz/api/zzz/index"
+_HOYOLAB_OS_SALT = "6s25k4kxs0p5owphg5vr512fdabbux4v"
 STATE_FILENAME = "hoyolab_zzz.json"
+
+
+def _generate_os_ds() -> str:
+    """Generate the standard HoYoLAB OS web Dynamic Secret (DS) request header."""
+    t = int(time.time())
+    r = "".join(random.choices(string.ascii_letters + string.digits, k=6))
+    digest = hashlib.md5(f"salt={_HOYOLAB_OS_SALT}&t={t}&r={r}".encode("utf-8")).hexdigest()
+    return f"{t},{r},{digest}"
 
 
 @dataclass(frozen=True)
@@ -138,14 +151,19 @@ def sync_hoyolab_zzz_summary(
             "and 'achievement-tracker secret set hoyolab_ltoken'"
         )
 
-    cookie_hdr = f"ltuid_v2={clean_uid_cookie}; ltoken_v2={clean_tok_cookie}; ltuid={clean_uid_cookie}; ltoken={clean_tok_cookie}"
+    if clean_tok_cookie.startswith("v2_"):
+        cookie_hdr = f"ltuid_v2={clean_uid_cookie}; ltoken_v2={clean_tok_cookie}"
+    else:
+        cookie_hdr = f"ltuid={clean_uid_cookie}; ltoken={clean_tok_cookie}"
     http = fetcher or UrllibFetcher(
         allowed_hosts=HOYOLAB_ALLOWED_HOSTS,
         extra_headers={
             "Cookie": cookie_hdr,
+            "DS": _generate_os_ds(),
             "x-rpc-language": "en-us",
             "x-rpc-app_version": "1.5.0",
             "x-rpc-client_type": "5",
+            "Origin": "https://act.hoyolab.com",
             "Referer": "https://act.hoyolab.com/",
         },
     )
@@ -156,24 +174,33 @@ def sync_hoyolab_zzz_summary(
     ik_level = 0
 
     if not resolved_uid or not resolved_server:
-        roles_url = f"{_ROLES_URL}?{urlencode({'game_biz': 'nap_global'})}"
-        roles_data = _hoyo_get(roles_url, http)
-        role_list = roles_data.get("list")
-        if not isinstance(role_list, list) or not role_list:
-            raise AdapterError("No Zenless Zone Zero account linked to these HoYoLAB cookies.")
-        best = max(
-            (r for r in role_list if isinstance(r, dict)),
-            key=lambda r: int(r.get("level") or 0),
-            default=None,
-        )
-        if best is None:
-            raise AdapterError("No Zenless Zone Zero account linked to these HoYoLAB cookies.")
-        resolved_uid = resolved_uid or str(best.get("game_uid") or "").strip()
+        card_url = f"{_CARD_URL}?{urlencode({'uid': clean_uid_cookie})}"
+        card_data = _hoyo_get(card_url, http)
+        card_list = card_data.get("list")
+        if not isinstance(card_list, list) or not card_list:
+            raise AdapterError("No games found on this HoYoLAB Battle Chronicle account.")
+        zzz_cards = [
+            c
+            for c in card_list
+            if isinstance(c, dict)
+            and (
+                int(c.get("game_id") or 0) == 8
+                or "zenless" in str(c.get("game_name") or "").lower()
+                or "nap" in str(c.get("region") or "").lower()
+            )
+        ]
+        if not zzz_cards:
+            raise AdapterError(
+                "No Zenless Zone Zero Battle Chronicle found on this HoYoLAB account "
+                "(open ZZZ Battle Chronicle once on hoyolab.com to initialize it)."
+            )
+        best = max(zzz_cards, key=lambda r: int(r.get("level") or 0))
+        resolved_uid = resolved_uid or str(best.get("game_role_id") or best.get("game_uid") or "").strip()
         resolved_server = resolved_server or str(best.get("region") or "").strip()
         nickname = str(best.get("nickname") or "").strip()
         ik_level = int(best.get("level") or 0)
 
-    idx_url = f"{_ZZZ_INDEX_URL}?{urlencode({'role_id': resolved_uid, 'server': resolved_server})}"
+    idx_url = f"{_ZZZ_INDEX_URL}?{urlencode({'role_id': resolved_uid, 'server': resolved_server, 'lang': 'en-us'})}"
     idx_data = _hoyo_get(idx_url, http)
     stats = idx_data.get("stats") if isinstance(idx_data.get("stats"), dict) else {}
     cur_role = idx_data.get("cur_head_icon_url")

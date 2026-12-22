@@ -109,7 +109,7 @@ def test_hoyolab_zzz_summary_disabled_by_default_and_sync(tmp_path: Path) -> Non
 
     class FakeHoyoFetcher:
         def get(self, url: str, *, timeout: float = 15.0) -> HttpResponse:
-            if "getUserGameRolesByCookieToken" in url:
+            if "getGameRecordCard" in url:
                 return HttpResponse(
                     200,
                     json.dumps(
@@ -118,7 +118,9 @@ def test_hoyolab_zzz_summary_disabled_by_default_and_sync(tmp_path: Path) -> Non
                             "data": {
                                 "list": [
                                     {
-                                        "game_uid": "1500123456",
+                                        "game_id": 8,
+                                        "game_name": "Zenless Zone Zero",
+                                        "game_role_id": "1500123456",
                                         "region": "prod_gf_eu",
                                         "nickname": "ProxyOne",
                                         "level": 58,
