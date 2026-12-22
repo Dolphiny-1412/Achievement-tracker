@@ -688,8 +688,13 @@
             </section>
             <section class="panel">
               <h2>Merge Duplicate Games</h2>
-              <p class="muted small">Combine two entries for the same game (for example PC + PlayStation) without losing sessions or achievements.</p>
-              <form id="form-merge-games" class="stack">
+              <p class="muted small">Duplicates with the same title, install folder, or achievements merge automatically during scans &amp; syncs — or run it anytime below. A safety backup is saved before every merge.</p>
+              <div class="row-gap">
+                <button type="button" id="btn-auto-merge-dupes" class="btn primary">Auto-Merge Duplicates</button>
+                <button type="button" id="btn-undo-last-merge" class="btn">Undo Last Merge</button>
+              </div>
+              <p id="merge-info" class="muted small"></p>
+              <form id="form-merge-games" class="stack sub-form">
                 <label>Duplicate game to merge FROM (will be removed)
                   <select name="source_id" id="merge-source-select" class="input" required></select>
                 </label>

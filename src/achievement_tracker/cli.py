@@ -100,6 +100,8 @@ from .registry import (
     add_alias,
     add_executable,
     add_game,
+    auto_merge_duplicate_games,
+    find_auto_merge_groups,
     find_duplicate_candidates,
     find_game,
     list_external_ids,
@@ -191,6 +193,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("new_name", help="new display name")
 
     sub.add_parser("find-duplicates", help="find registered games with matching titles across platforms/folders")
+    sub.add_parser("auto-merge-duplicates", help="automatically merge high-confidence duplicate games safely")
 
     p = sub.add_parser("merge-games", help="merge a duplicate game entry into a target game without losing history")
     p.add_argument("source", help="duplicate game name, alias, or numeric ID to merge FROM (will be removed)")
@@ -560,16 +563,31 @@ def _resolve_game_arg(conn: sqlite3.Connection, ref: str) -> tuple[int, str]:
 def _cmd_find_duplicates(_args, db_path: Path, _factory) -> int:
     conn = open_database(db_path)
     try:
-        groups = find_duplicate_candidates(conn)
+        groups = find_auto_merge_groups(conn)
     finally:
         conn.close()
     if not groups:
-        print("no duplicate game titles found")
+        print("no duplicate games found")
         return 0
     for grp in groups:
         parts = ", ".join(f"[{g.id}] {g.name}" for g in grp)
         print(f"duplicate group: {parts}")
-    print(f"-- {len(groups)} group(s) found (use: achievement-tracker merge-games <source_id> <target_id>)")
+    print(f"-- {len(groups)} group(s) found (use: achievement-tracker auto-merge-duplicates)")
+    return 0
+
+
+def _cmd_auto_merge_duplicates(_args, db_path: Path, _factory) -> int:
+    conn = open_database(db_path)
+    try:
+        res = auto_merge_duplicate_games(conn)
+    finally:
+        conn.close()
+    if res.games_removed == 0:
+        print("no duplicate games found")
+        return 0
+    for src_name, dst_name in res.merged_pairs:
+        print(f"merged {src_name!r} -> {dst_name!r}")
+    print(f"-- merged {res.games_removed} duplicate(s) across {res.groups_merged} group(s)")
     return 0
 
 
@@ -2460,6 +2478,7 @@ _COMMANDS = {
     "add-rule": _cmd_add_rule,
     "rename-game": _cmd_rename_game,
     "find-duplicates": _cmd_find_duplicates,
+    "auto-merge-duplicates": _cmd_auto_merge_duplicates,
     "merge-games": _cmd_merge_games,
     "list-games": _cmd_list_games,
     "scan": _cmd_scan,

@@ -4148,15 +4148,19 @@ function wireEvents() {
         doAdd && res.definitions_imported > 0
           ? ` Auto-loaded ${res.definitions_imported} achievements.`
           : "";
+      const extraMerged =
+        doAdd && res.duplicates_merged > 0
+          ? ` Auto-merged ${res.duplicates_merged} duplicate${res.duplicates_merged === 1 ? "" : "s"}.`
+          : "";
       let msg;
       if (!doAdd) {
         msg = `Found ${res.found} game(s) (${res.skipped} skipped).`;
       } else if (addedList.length > 0) {
         const previewNames = addedList.slice(0, 5).map((g) => g.name).join(", ");
         const moreSuffix = addedList.length > 5 ? ` + ${addedList.length - 5} more` : "";
-        msg = `Added ${addedList.length} new game${addedList.length === 1 ? "" : "s"}: ${previewNames}${moreSuffix} (${res.already_registered} already in library).${extraDef}`;
+        msg = `Added ${addedList.length} new game${addedList.length === 1 ? "" : "s"}: ${previewNames}${moreSuffix} (${res.already_registered} already in library).${extraDef}${extraMerged}`;
       } else {
-        msg = `Scan complete — no new games found (${res.already_registered} already in library).`;
+        msg = `Scan complete — no new games found (${res.already_registered} already in library).${extraMerged}`;
       }
       info.textContent = msg;
       showToast(msg, true);
@@ -4216,6 +4220,9 @@ function wireEvents() {
         if (res.metadata_updated > 0) parts.push(`${res.metadata_updated} descriptions/DLC groups`);
         const artCount = (res.game_icons_new || 0) + (res.icons_downloaded || 0);
         if (artCount > 0) parts.push(`${artCount} new icon(s)/covers`);
+        if (res.duplicates_merged > 0) {
+          parts.push(`${res.duplicates_merged} duplicate(s) merged`);
+        }
         const msg =
           parts.length > 0
             ? `Sync complete: ${parts.join(", ")}.`
@@ -4414,20 +4421,78 @@ function wireEvents() {
     }
   });
 
+  const btnAutoMerge = document.getElementById("btn-auto-merge-dupes");
+  if (btnAutoMerge) {
+    btnAutoMerge.addEventListener("click", async () => {
+      const info = document.getElementById("merge-info");
+      btnAutoMerge.disabled = true;
+      if (info) info.textContent = "Scanning library for duplicate games...";
+      try {
+        const res = await postAction("/api/actions/auto-merge-duplicates", {});
+        let msg;
+        if (res.games_removed > 0) {
+          const preview = (res.merged_pairs || [])
+            .slice(0, 4)
+            .map((p) => `${p.source} → ${p.target}`)
+            .join(", ");
+          const more = (res.merged_pairs || []).length > 4 ? ` + ${res.merged_pairs.length - 4} more` : "";
+          msg = `Auto-merged ${res.games_removed} duplicate game${res.games_removed === 1 ? "" : "s"}: ${preview}${more}.`;
+        } else {
+          msg = "No duplicate games found — your library is already clean.";
+        }
+        if (info) info.textContent = msg;
+        showToast(msg, true);
+        if (res.games_removed > 0) {
+          await refresh({ forceAchievements: true });
+        }
+      } catch (err) {
+        if (info) info.textContent = err.message;
+        showToast(err.message, false);
+      } finally {
+        btnAutoMerge.disabled = false;
+      }
+    });
+  }
+
+  const btnUndoMerge = document.getElementById("btn-undo-last-merge");
+  if (btnUndoMerge) {
+    btnUndoMerge.addEventListener("click", async () => {
+      const ok = window.confirm(
+        "Restore your library to right before your last merge? Any edits made after that merge will be reverted."
+      );
+      if (!ok) return;
+      const info = document.getElementById("merge-info");
+      btnUndoMerge.disabled = true;
+      try {
+        await postAction("/api/actions/undo-last-merge", {});
+        const msg = "Undid the last merge and restored your library.";
+        if (info) info.textContent = msg;
+        showToast(msg, true);
+        await refresh({ forceAchievements: true });
+      } catch (err) {
+        if (info) info.textContent = err.message;
+        showToast(err.message, false);
+      } finally {
+        btnUndoMerge.disabled = false;
+      }
+    });
+  }
+
   document.getElementById("form-merge-games").addEventListener("submit", async (e) => {
     e.preventDefault();
     const fd = new FormData(e.target);
+    const info = document.getElementById("merge-info");
     try {
       const res = await postAction("/api/actions/merge-games", {
         source_id: Number(fd.get("source_id")),
         target_id: Number(fd.get("target_id")),
       });
-      showToast(
-        `Merged "${res.source_name}" into "${res.target_name}" (${res.sessions_moved} sessions, ${res.achievements_moved} achievements moved).`,
-        true
-      );
+      const msg = `Merged "${res.source_name}" into "${res.target_name}" (${res.sessions_moved} sessions, ${res.achievements_moved} achievements moved).${res.can_undo ? " You can click Undo Last Merge if needed." : ""}`;
+      if (info) info.textContent = msg;
+      showToast(msg, true);
       await refresh({ forceAchievements: true });
     } catch (err) {
+      if (info) info.textContent = err.message;
       showToast(err.message, false);
     }
   });

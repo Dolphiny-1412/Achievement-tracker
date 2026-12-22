@@ -40,6 +40,7 @@ from .registry import (
     add_game,
     find_game,
     find_game_by_external_id,
+    find_game_loose,
     load_matcher,
     normalize_path,
     set_external_id,
@@ -1851,7 +1852,7 @@ def register_discovered(
 
     with transaction(conn):
         for g in games:
-            existing = find_game(conn, g.title)
+            existing = find_game_loose(conn, g.title)
             matched_alt = False
             if existing is None and g.steam_appid:
                 existing = find_game_by_external_id(conn, "steam", g.steam_appid)

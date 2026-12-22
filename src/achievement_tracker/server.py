@@ -61,7 +61,7 @@ from .adapters.steam import (
     sync_steam_rarity_for_database,
 )
 from .adapters.valorant import load_valorant_state, sync_valorant_matches
-from .backup import BackupError, backup_database
+from .backup import BackupError, backup_database, restore_database
 from .browser_auth import BrowserAuthError, interactive_browser_sign_in
 from .credentials import (
     KNOWN_SECRETS,
@@ -134,6 +134,8 @@ from .registry import (
     add_alias,
     add_executable,
     add_game,
+    auto_merge_duplicate_games,
+    find_auto_merge_groups,
     list_external_ids,
     list_games,
     merge_games,
@@ -252,6 +254,8 @@ ACTION_ROUTES = frozenset(
         "/api/actions/set-startup",
         "/api/actions/toggle-plugin",
         "/api/actions/merge-games",
+        "/api/actions/auto-merge-duplicates",
+        "/api/actions/undo-last-merge",
         "/api/actions/set-hint",
         "/api/actions/import-hints",
         "/api/actions/fetch-game-guides",
@@ -2112,6 +2116,30 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 )
                 return
 
+            if route == "/api/actions/undo-last-merge":
+                snap = self.server.db_path.parent / "backups" / "pre-merge-latest.db"
+                if not snap.is_file():
+                    raise ValueError("No recent merge backup available to undo.")
+                res = restore_database(
+                    snap,
+                    self.server.db_path,
+                    safety_backup=False,
+                    clock=self.server.clock,
+                )
+                try:
+                    snap.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "ok": True,
+                        "restored_from": snap.name,
+                        "schema_version": res.schema_version,
+                    },
+                )
+                return
+
             conn = open_database(self.server.db_path)
             try:
                 if route == "/api/actions/add-game":
@@ -2327,6 +2355,11 @@ class DashboardHandler(BaseHTTPRequestHandler):
                             definitions_imported = enrich.definitions_imported
                             matched_appids = enrich.matched_appids
 
+                    duplicates_merged = 0
+                    if do_add:
+                        am = auto_merge_duplicate_games(conn, clock=self.server.clock)
+                        duplicates_merged = am.games_removed
+
                     self._send_json(
                         HTTPStatus.OK,
                         {
@@ -2338,6 +2371,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                             "skipped": skipped_count,
                             "matched_appids": matched_appids,
                             "definitions_imported": definitions_imported,
+                            "duplicates_merged": duplicates_merged,
                             "sample": [
                                 {"title": g.title, "launcher": g.launcher}
                                 for g in discovered[:20]
@@ -2666,6 +2700,13 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 if route == "/api/actions/merge-games":
                     src_id = _body_int(body, "source_id")
                     dst_id = _body_int(body, "target_id")
+                    can_undo = False
+                    try:
+                        snap = self.server.db_path.parent / "backups" / "pre-merge-latest.db"
+                        backup_database(self.server.db_path, snap)
+                        can_undo = True
+                    except (BackupError, OSError):
+                        pass
                     res = merge_games(conn, src_id, dst_id)
                     self._send_json(
                         HTTPStatus.OK,
@@ -2678,6 +2719,33 @@ class DashboardHandler(BaseHTTPRequestHandler):
                             "sessions_moved": res.sessions_moved,
                             "achievements_moved": res.achievements_moved,
                             "achievements_deduped": res.achievements_deduped,
+                            "can_undo": can_undo,
+                        },
+                    )
+                    return
+                if route == "/api/actions/auto-merge-duplicates":
+                    pending_groups = find_auto_merge_groups(conn)
+                    can_undo = False
+                    if pending_groups:
+                        try:
+                            snap = self.server.db_path.parent / "backups" / "pre-merge-latest.db"
+                            backup_database(self.server.db_path, snap)
+                            can_undo = True
+                        except (BackupError, OSError):
+                            pass
+                    am = auto_merge_duplicate_games(conn, clock=self.server.clock)
+                    if am.games_removed > 0:
+                        sync_derived_platinums(conn, clock=self.server.clock)
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "groups_merged": am.groups_merged,
+                            "games_removed": am.games_removed,
+                            "merged_pairs": [
+                                {"source": s, "target": t} for s, t in am.merged_pairs
+                            ],
+                            "can_undo": can_undo and am.games_removed > 0,
                         },
                     )
                     return
@@ -2978,6 +3046,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                             sync_game_icons(conn, cache_dir=icons_dir, download_remote=True)
                         except OSError:
                             pass
+                    am_psn = auto_merge_duplicate_games(conn, clock=self.server.clock)
                     sync_derived_platinums(conn, clock=self.server.clock)
                     self._send_json(
                         HTTPStatus.OK,
@@ -2990,6 +3059,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                             "newly_unlocked": summary.newly_unlocked,
                             "already_unlocked": summary.already_unlocked,
                             "icons_downloaded": icons_dl,
+                            "duplicates_merged": am_psn.games_removed,
                         },
                     )
                     return
@@ -3051,6 +3121,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                         cache_icons_for_database(
                             conn, cache_dir=data_dir / "cache" / "icons", platform="steam"
                         )
+                    am_steam = auto_merge_duplicate_games(conn, clock=self.server.clock)
                     sync_derived_platinums(conn, clock=self.server.clock)
                     self._send_json(
                         HTTPStatus.OK,
@@ -3061,6 +3132,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                             "definitions": total_defs,
                             "newly_unlocked": total_new,
                             "already_unlocked": total_already,
+                            "duplicates_merged": am_steam.games_removed,
                         },
                     )
                     return
@@ -3220,6 +3292,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     except (OSError, AdapterError):
                         pass
 
+                    am_all = auto_merge_duplicate_games(conn, clock=self.server.clock)
                     sync_derived_platinums(conn, clock=self.server.clock)
                     self._send_json(
                         HTTPStatus.OK,
@@ -3235,6 +3308,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                             "metadata_updated": meta_upd,
                             "game_icons_new": gi_new,
                             "icons_downloaded": ic_dl,
+                            "duplicates_merged": am_all.games_removed,
                         },
                     )
                     return

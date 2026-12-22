@@ -1000,6 +1000,164 @@ def test_replay_runs_reunlock_without_touching_permanent_progress(tmp_path: Path
         conn.close()
 
 
+def test_auto_merge_duplicates_and_undo_last_merge(tmp_path: Path) -> None:
+    """Auto-merge unifies true duplicates safely, preserves playtime/runs, guards reboots/sequels, and supports 1-click Undo."""
+    import http.client
+    import threading
+    from datetime import datetime, timezone
+
+    from achievement_tracker.db import open_database, transaction
+    from achievement_tracker.playtime import set_game_platform_playtime
+    from achievement_tracker.plugins import ImportedAchievement
+    from achievement_tracker.registry import add_executable, add_game, list_games, set_external_id
+    from achievement_tracker.runs import list_game_runs, start_game_run
+    from achievement_tracker.server import make_server
+    from achievement_tracker.unlocks import record_imported_achievements
+
+    t0 = datetime(2026, 6, 10, 12, 0, tzinfo=timezone.utc)
+    db_path = tmp_path / "tracker.db"
+    conn = open_database(db_path)
+    try:
+        with transaction(conn):
+            # 1. Same title with 'Trophies' suffix + same achievements (should merge -> keep FIFA 22)
+            fifa_a = add_game(conn, "FIFA 22", clock=lambda: t0)
+            fifa_b = add_game(conn, "FIFA 22 Trophies", clock=lambda: t0)
+            set_external_id(conn, fifa_a, "steam", "1506830", clock=lambda: t0)
+            set_external_id(conn, fifa_b, "psn", "NPWR25179_00", clock=lambda: t0)
+
+            # 2. Same 9 achievements + edition suffix (should merge -> keep Horizon Zero Dawn)
+            hzd_a = add_game(conn, "Horizon Zero Dawn", clock=lambda: t0)
+            hzd_b = add_game(conn, "Horizon Zero Dawn™ Complete Edition", clock=lambda: t0)
+
+            # 3. Identical install_dir (should merge -> keep Avatar: Frontiers of Pandora)
+            av_a = add_game(conn, "Avatar: Frontiers of Pandora", clock=lambda: t0)
+            av_b = add_game(conn, "AFOP", clock=lambda: t0)
+            add_executable(conn, av_a, install_dir=r"F:\Games\AFOP", clock=lambda: t0)
+            add_executable(conn, av_b, install_dir=r"F:\Games\AFOP", clock=lambda: t0)
+
+            # 4. GUARD: Reboot with same base title + 'Trophies' but 0% trophy overlap (MUST NOT merge!)
+            gow_2018 = add_game(conn, "God of War", clock=lambda: t0)
+            gow_2005 = add_game(conn, "God of War® Trophies", clock=lambda: t0)
+
+            # 5. GUARD: Annual sequels sharing 9 achievement titles (MUST NOT merge!)
+            nba_21 = add_game(conn, "NBA 2K21", clock=lambda: t0)
+            nba_22 = add_game(conn, "NBA 2K22", clock=lambda: t0)
+
+        def _add_items(gid: int, plat: str, titles: list[str], unlocked: int = 0) -> None:
+            items = [
+                ImportedAchievement(
+                    key=f"{plat}_{i}",
+                    title=ttl,
+                    description="",
+                    achieved=(i < unlocked),
+                    unlocked_at=(t0 if i < unlocked else None),
+                    platform=plat,
+                )
+                for i, ttl in enumerate(titles)
+            ]
+            record_imported_achievements(
+                conn,
+                game_id=gid,
+                items=items,
+                source="platform_import",
+                origin="platform_import",
+                verification_level="platform_verified",
+                adapter_id=plat,
+                clock=lambda: t0,
+            )
+
+        fifa_titles = [f"FIFA Goal Milestone {i}" for i in range(10)]
+        _add_items(fifa_a, "steam", fifa_titles, unlocked=4)
+        _add_items(fifa_b, "psn", fifa_titles, unlocked=2)
+        set_game_platform_playtime(conn, fifa_b, "psn", 18000.0, clock=lambda: t0)  # 5h on PSN
+        start_game_run(conn, fifa_b, name="PSN Replay", clock=lambda: t0)
+
+        hzd_titles = [f"Machine Hunter Trophy {i}" for i in range(10)]
+        _add_items(hzd_a, "psn", hzd_titles, unlocked=3)
+        _add_items(hzd_b, "steam", hzd_titles, unlocked=1)
+
+        _add_items(av_a, "steam", [f"Pandora Explorer {i}" for i in range(6)], unlocked=1)
+
+        _add_items(gow_2018, "psn", [f"Norse Realm Trophy {i}" for i in range(6)], unlocked=2)
+        _add_items(gow_2005, "psn", [f"Olympus Blades Trophy {i}" for i in range(6)], unlocked=1)
+
+        nba_titles = [f"Triple Double Career {i}" for i in range(9)]
+        _add_items(nba_21, "psn", nba_titles, unlocked=1)
+        _add_items(nba_22, "psn", nba_titles, unlocked=1)
+    finally:
+        conn.close()
+
+    srv = make_server(db_path, port=0, clock=lambda: t0)
+    t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    t.start()
+    try:
+        port = srv.server_address[1]
+        host = f"127.0.0.1:{port}"
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        c.request("GET", "/api/csrf", headers={"Host": host})
+        csrf = json.loads(c.getresponse().read())["csrf_token"]
+
+        def _post(path: str, payload: dict) -> tuple[int, dict]:
+            c.request(
+                "POST",
+                path,
+                body=json.dumps(payload).encode("utf-8"),
+                headers={
+                    "Host": host,
+                    "Origin": f"http://{host}",
+                    "Content-Type": "application/json",
+                    "X-CSRF-Token": csrf,
+                },
+            )
+            r = c.getresponse()
+            return r.status, json.loads(r.read())
+
+        st, data = _post("/api/actions/auto-merge-duplicates", {})
+        assert st == 200 and data["ok"] is True
+        assert data["groups_merged"] == 3
+        assert data["games_removed"] == 3
+        assert data["can_undo"] is True
+
+        # Verify merged state + preserved PSN playtime & Replay Run + guarded games untouched!
+        conn = open_database(db_path)
+        try:
+            names = {g.name for g in list_games(conn)}
+            assert "FIFA 22" in names and "FIFA 22 Trophies" not in names
+            assert "Horizon Zero Dawn" in names and "Horizon Zero Dawn™ Complete Edition" not in names
+            assert "Avatar: Frontiers of Pandora" in names and "AFOP" not in names
+            # Guards: must NOT have merged God of War 2018/2005 or NBA 2K21/2K22
+            assert "God of War" in names and "God of War® Trophies" in names
+            assert "NBA 2K21" in names and "NBA 2K22" in names
+
+            # Check FIFA 22 preserved source's 5h PSN playtime and Replay Run!
+            pt_row = conn.execute(
+                "SELECT playtime_seconds FROM game_platform_playtime WHERE game_id = ? AND platform = 'psn'",
+                (fifa_a,),
+            ).fetchone()
+            assert pt_row is not None and float(pt_row["playtime_seconds"]) == 18000.0
+            runs = list_game_runs(conn, fifa_a)
+            assert len(runs) == 1 and runs[0].name == "PSN Replay"
+        finally:
+            conn.close()
+
+        # Undo Last Merge restores all 10 original games!
+        st_u, du = _post("/api/actions/undo-last-merge", {})
+        assert st_u == 200 and du["ok"] is True
+        conn = open_database(db_path)
+        try:
+            names_after_undo = {g.name for g in list_games(conn)}
+            assert len(names_after_undo) == 10
+            assert "FIFA 22 Trophies" in names_after_undo
+            assert "AFOP" in names_after_undo
+        finally:
+            conn.close()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        t.join(timeout=3)
+
+
+
 
 
 

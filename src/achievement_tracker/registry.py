@@ -323,7 +323,7 @@ def merge_games(conn: sqlite3.Connection, source_id: int, target_id: int) -> Mer
         )
         external_ids_moved = ext_cur.rowcount
 
-        # 4. Sessions & events
+        # 4. Sessions, events, platform playtime & Replay Runs
         sess_cur = conn.execute(
             "UPDATE sessions SET game_id = ? WHERE game_id = ?", (target_id, source_id)
         )
@@ -331,6 +331,35 @@ def merge_games(conn: sqlite3.Connection, source_id: int, target_id: int) -> Mer
         conn.execute(
             "UPDATE achievement_events SET game_id = ? WHERE game_id = ?", (target_id, source_id)
         )
+        # Preserve external/save platform playtime (keeping max seconds per platform)
+        try:
+            src_pts = conn.execute(
+                "SELECT platform, playtime_seconds, synced_at FROM game_platform_playtime WHERE game_id = ?",
+                (source_id,),
+            ).fetchall()
+            for pt in src_pts:
+                conn.execute(
+                    """
+                    INSERT INTO game_platform_playtime (game_id, platform, playtime_seconds, synced_at)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(game_id, platform) DO UPDATE SET
+                        playtime_seconds = MAX(game_platform_playtime.playtime_seconds, excluded.playtime_seconds),
+                        synced_at = CASE
+                            WHEN excluded.playtime_seconds > game_platform_playtime.playtime_seconds
+                            THEN excluded.synced_at
+                            ELSE game_platform_playtime.synced_at
+                        END
+                    """,
+                    (target_id, pt["platform"], float(pt["playtime_seconds"]), pt["synced_at"]),
+                )
+            conn.execute("DELETE FROM game_platform_playtime WHERE game_id = ?", (source_id,))
+        except sqlite3.OperationalError:
+            pass
+        # Preserve Replay Runs (schema v19+)
+        try:
+            conn.execute("UPDATE game_runs SET game_id = ? WHERE game_id = ?", (target_id, source_id))
+        except sqlite3.OperationalError:
+            pass
 
         # 5. Achievements & unlocks (handle (source, key) collisions cleanly)
         ach_moved = 0
@@ -338,7 +367,11 @@ def merge_games(conn: sqlite3.Connection, source_id: int, target_id: int) -> Mer
         src_achs = conn.execute(
             """
             SELECT id, source, key, description, platform, grade,
-                   icon_url, icon_path, icon_locked_url, icon_locked_path
+                   icon_url, icon_path, icon_locked_url, icon_locked_path,
+                   is_hidden, missable, rarity_percent, pinned, pinned_at,
+                   how_to_earn, how_to_earn_source,
+                   progress_current, progress_target, progress_unit,
+                   group_id, group_name, is_dlc
             FROM achievements WHERE game_id = ?
             """,
             (source_id,),
@@ -360,13 +393,30 @@ def merge_games(conn: sqlite3.Connection, source_id: int, target_id: int) -> Mer
             conn.execute(
                 """
                 UPDATE achievements
-                SET description      = coalesce(description, ?),
-                    platform         = coalesce(platform, ?),
-                    grade            = coalesce(grade, ?),
-                    icon_url         = coalesce(icon_url, ?),
-                    icon_path        = coalesce(icon_path, ?),
-                    icon_locked_url  = coalesce(icon_locked_url, ?),
-                    icon_locked_path = coalesce(icon_locked_path, ?)
+                SET description        = coalesce(description, ?),
+                    platform           = coalesce(platform, ?),
+                    grade              = coalesce(grade, ?),
+                    icon_url           = coalesce(icon_url, ?),
+                    icon_path          = coalesce(icon_path, ?),
+                    icon_locked_url    = coalesce(icon_locked_url, ?),
+                    icon_locked_path   = coalesce(icon_locked_path, ?),
+                    is_hidden          = MAX(coalesce(is_hidden, 0), coalesce(?, 0)),
+                    missable           = MAX(coalesce(missable, 0), coalesce(?, 0)),
+                    rarity_percent     = coalesce(rarity_percent, ?),
+                    pinned             = MAX(coalesce(pinned, 0), coalesce(?, 0)),
+                    pinned_at          = coalesce(pinned_at, ?),
+                    how_to_earn        = coalesce(how_to_earn, ?),
+                    how_to_earn_source = coalesce(how_to_earn_source, ?),
+                    progress_current   = CASE
+                        WHEN progress_current IS NULL THEN ?
+                        WHEN ? IS NOT NULL AND ? > progress_current THEN ?
+                        ELSE progress_current
+                    END,
+                    progress_target    = coalesce(progress_target, ?),
+                    progress_unit      = coalesce(progress_unit, ?),
+                    group_id           = coalesce(group_id, ?),
+                    group_name         = coalesce(group_name, ?),
+                    is_dlc             = MAX(coalesce(is_dlc, 0), coalesce(?, 0))
                 WHERE id = ?
                 """,
                 (
@@ -377,9 +427,48 @@ def merge_games(conn: sqlite3.Connection, source_id: int, target_id: int) -> Mer
                     a["icon_path"],
                     a["icon_locked_url"],
                     a["icon_locked_path"],
+                    a["is_hidden"],
+                    a["missable"],
+                    a["rarity_percent"],
+                    a["pinned"],
+                    a["pinned_at"],
+                    a["how_to_earn"],
+                    a["how_to_earn_source"],
+                    a["progress_current"],
+                    a["progress_current"],
+                    a["progress_current"],
+                    a["progress_current"],
+                    a["progress_target"],
+                    a["progress_unit"],
+                    a["group_id"],
+                    a["group_name"],
+                    a["is_dlc"],
                     dst_aid,
                 ),
             )
+            # Move hints and replay-run unlocks before deleting src_aid
+            try:
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO achievement_hints (achievement_id, tier, text, source, updated_at)
+                    SELECT ?, tier, text, source, updated_at
+                    FROM achievement_hints WHERE achievement_id = ?
+                    """,
+                    (dst_aid, src_aid),
+                )
+            except sqlite3.OperationalError:
+                pass
+            try:
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO game_run_unlocks (run_id, achievement_id, unlocked_at)
+                    SELECT run_id, ?, unlocked_at
+                    FROM game_run_unlocks WHERE achievement_id = ?
+                    """,
+                    (dst_aid, src_aid),
+                )
+            except sqlite3.OperationalError:
+                pass
             src_u = conn.execute(
                 "SELECT unlocked_at, verification_level, origin, event_id, recorded_at "
                 "FROM achievement_unlocks WHERE achievement_id = ?",
@@ -405,6 +494,36 @@ def merge_games(conn: sqlite3.Connection, source_id: int, target_id: int) -> Mer
             conn.execute("DELETE FROM achievements WHERE id = ?", (src_aid,))
             ach_deduped += 1
 
+        # 5b. Preserve missing artwork/status on target from source
+        try:
+            src_meta = conn.execute(
+                "SELECT icon_url, icon_path, hero_path, sidebar_icon_path, status FROM games WHERE id = ?",
+                (source_id,),
+            ).fetchone()
+            if src_meta is not None:
+                conn.execute(
+                    """
+                    UPDATE games
+                    SET icon_url          = coalesce(icon_url, ?),
+                        icon_path         = coalesce(icon_path, ?),
+                        hero_path         = coalesce(hero_path, ?),
+                        sidebar_icon_path = coalesce(sidebar_icon_path, ?),
+                        status            = CASE WHEN status = 'none' AND ? != 'none' THEN ? ELSE status END
+                    WHERE id = ?
+                    """,
+                    (
+                        src_meta["icon_url"],
+                        src_meta["icon_path"],
+                        src_meta["hero_path"],
+                        src_meta["sidebar_icon_path"],
+                        src_meta["status"],
+                        src_meta["status"],
+                        target_id,
+                    ),
+                )
+        except sqlite3.OperationalError:
+            pass
+
         # 6. Delete source game row, then add its old name as an alias of target if distinct
         conn.execute("DELETE FROM games WHERE id = ?", (source_id,))
         if src_name.casefold() != dst_name.casefold():
@@ -423,6 +542,313 @@ def merge_games(conn: sqlite3.Connection, source_id: int, target_id: int) -> Mer
         achievements_deduped=ach_deduped,
         rules_moved=rules_moved,
         external_ids_moved=external_ids_moved,
+    )
+
+
+@dataclass(frozen=True)
+class AutoMergeSummary:
+    groups_merged: int
+    games_removed: int
+    merged_pairs: tuple[tuple[str, str], ...] = ()
+
+
+_DUP_SUFFIX_RE = re.compile(
+    r"(?:\b(?:trophies|trophy\s+set|trophy|ps5|ps4|ps3|ps\s*vita|pc\s+version|steam\s+edition|"
+    r"v\d+(?:\.\d+)+|build\s*\d+|r18)\b)+",
+    re.IGNORECASE,
+)
+_DUP_NUM_TOKEN_RE = re.compile(
+    r"(?:\b(?:ii|iii|iv|v|vi|vii|viii|ix|x|xi|xii)\b|\d+)",
+    re.IGNORECASE,
+)
+_DUP_STOPWORDS = frozenset(
+    {
+        "the",
+        "and",
+        "for",
+        "with",
+        "from",
+        "edition",
+        "complete",
+        "remastered",
+        "definitive",
+        "deluxe",
+        "ultimate",
+        "special",
+        "game",
+        "year",
+        "goty",
+        "trophies",
+        "trophy",
+        "set",
+        "ps4",
+        "ps5",
+        "ps3",
+        "directors",
+        "cut",
+    }
+)
+
+
+def _duplicate_title_key(name: str) -> str:
+    """Normalized title key stripping trademarks, punctuation, and trailing platform/trophy tags."""
+    base = canonical_title_key(name)
+    if not base:
+        return ""
+    stripped = _DUP_SUFFIX_RE.sub(" ", base)
+    return _NON_ALNUM_RE.sub(" ", stripped).strip() or base
+
+
+def _sequel_numbers(name: str) -> tuple[str, ...]:
+    """Extract sequel / year tokens so NBA 2K21 vs 2K22 or FIFA 21 vs 22 are never merged."""
+    base = _duplicate_title_key(name)
+    out: list[str] = []
+    for tok in _DUP_NUM_TOKEN_RE.findall(base):
+        t = tok.lower()
+        # Ignore standalone '1' only if needed? No — keep all explicit numbers except Roman 'i' (not in regex).
+        out.append(t)
+    return tuple(out)
+
+
+def _significant_words(name: str) -> set[str]:
+    base = _duplicate_title_key(name)
+    return {w for w in base.split() if len(w) >= 3 and w not in _DUP_STOPWORDS}
+
+
+def _title_penalty(name: str) -> int:
+    """Lower penalty = cleaner display title to keep as the surviving merged game."""
+    pen = 0
+    low = name.strip().lower()
+    if re.search(r"\b(trophies|trophy\s+set|trophy)\b", low):
+        pen += 30
+    if re.search(r"\b(ps4|ps5|ps3|ps\s*vita|v\d+\.\d+|build\s*\d+)\b", low):
+        pen += 20
+    if name.strip().isupper() and len(name.strip()) <= 8:
+        pen += 15
+    if re.search(r"[™®©]", name):
+        pen += 2
+    return pen
+
+
+def find_auto_merge_groups(conn: sqlite3.Connection) -> list[list[Game]]:
+    """Find high-confidence duplicate game groups safe for automatic merging.
+
+    Matches games that represent the exact same title across launchers/platforms:
+    1. Same canonical / platform-suffix-stripped title (e.g. ``FIFA 22`` + ``FIFA 22 Trophies``),
+       guarded against reboots that have distinct trophy lists (e.g. God of War 2005 vs 2018).
+    2. Identical non-excluded ``install_dir`` or ``exe_path`` on disk.
+    3. Virtually identical achievement catalog (>= 8 matching titles, >= 85% of smaller and
+       >= 80% of larger) with matching sequel/year numbers and shared title words.
+    """
+    rows = conn.execute(
+        "SELECT id, name, coalesce(category, 'game') AS category FROM games ORDER BY id"
+    ).fetchall()
+    if len(rows) < 2:
+        return []
+
+    games_by_id: dict[int, Game] = {int(r["id"]): Game(int(r["id"]), str(r["name"])) for r in rows}
+    cat_by_id: dict[int, str] = {int(r["id"]): str(r["category"]) for r in rows}
+
+    # Skip games that currently have an active open session
+    open_session_ids: set[int] = {
+        int(r["game_id"])
+        for r in conn.execute("SELECT DISTINCT game_id FROM sessions WHERE ended_at IS NULL")
+    }
+
+    # Normalized achievement title sets per game
+    ach_sets: dict[int, set[str]] = {}
+    for r in conn.execute("SELECT game_id, title FROM achievements"):
+        gid = int(r["game_id"])
+        t = _NON_ALNUM_RE.sub("", str(r["title"] or "").lower())
+        if len(t) >= 4:
+            ach_sets.setdefault(gid, set()).add(t)
+
+    def _ach_overlap_ratio(g1: int, g2: int) -> tuple[int, float, float]:
+        s1 = ach_sets.get(g1)
+        s2 = ach_sets.get(g2)
+        if not s1 or not s2:
+            return (0, 0.0, 0.0)
+        inter = len(s1 & s2)
+        return (inter, inter / min(len(s1), len(s2)), inter / max(len(s1), len(s2)))
+
+    # Union-Find over game IDs
+    parent: dict[int, int] = {gid: gid for gid in games_by_id}
+
+    def _find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def _union(a: int, b: int) -> None:
+        if a == b:
+            return
+        if a in open_session_ids and b in open_session_ids:
+            return
+        if cat_by_id.get(a) != cat_by_id.get(b):
+            return
+        ra, rb = _find(a), _find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    # Rule 1: Identical canonical or trophy/platform-suffix-stripped title (with reboot guard)
+    by_title_key: dict[str, list[int]] = {}
+    for gid, g in games_by_id.items():
+        k = _duplicate_title_key(g.name)
+        if k:
+            by_title_key.setdefault(k, []).append(gid)
+    for gids in by_title_key.values():
+        if len(gids) < 2:
+            continue
+        for i in range(len(gids)):
+            for j in range(i + 1, len(gids)):
+                a, b = gids[i], gids[j]
+                s1, s2 = ach_sets.get(a, set()), ach_sets.get(b, set())
+                # Reboot safety guard: if both already have >= 5 achievements and < 25% overlap,
+                # they are distinct games sharing a title (e.g. God of War PS3 vs God of War 2018).
+                if len(s1) >= 5 and len(s2) >= 5:
+                    _inter, min_ratio, _max_ratio = _ach_overlap_ratio(a, b)
+                    if min_ratio < 0.25:
+                        continue
+                _union(a, b)
+
+    # Rule 2: Identical non-excluded install_dir or exe_path on disk
+    by_dir: dict[str, list[int]] = {}
+    by_exe: dict[str, list[int]] = {}
+    for r in conn.execute(
+        "SELECT game_id, install_dir, exe_path FROM game_executables WHERE excluded = 0"
+    ):
+        gid = int(r["game_id"])
+        if r["install_dir"]:
+            nd = normalize_path(str(r["install_dir"]))
+            if nd:
+                by_dir.setdefault(nd, []).append(gid)
+        if r["exe_path"]:
+            ne = normalize_path(str(r["exe_path"]))
+            if ne:
+                by_exe.setdefault(ne, []).append(gid)
+    for bucket in (by_dir, by_exe):
+        for gids in bucket.values():
+            uniq = sorted(set(gids))
+            for other in uniq[1:]:
+                _union(uniq[0], other)
+
+    # Rule 3: Virtually identical achievement catalog + same sequel/year numbers + shared title word
+    ach_game_ids = [gid for gid, s in ach_sets.items() if len(s) >= 8]
+    # Inverted index by achievement title to avoid O(N^2) work on huge libraries
+    pair_hits: dict[tuple[int, int], int] = {}
+    inv_ach: dict[str, list[int]] = {}
+    for gid in ach_game_ids:
+        for t in ach_sets[gid]:
+            inv_ach.setdefault(t, []).append(gid)
+    for gids in inv_ach.values():
+        if len(gids) < 2 or len(gids) > 12:
+            continue
+        for i in range(len(gids)):
+            for j in range(i + 1, len(gids)):
+                a, b = (gids[i], gids[j]) if gids[i] < gids[j] else (gids[j], gids[i])
+                pair_hits[(a, b)] = pair_hits.get((a, b), 0) + 1
+
+    for (a, b), inter in pair_hits.items():
+        if inter < 8:
+            continue
+        s1, s2 = ach_sets[a], ach_sets[b]
+        if (inter / min(len(s1), len(s2))) < 0.85 or (inter / max(len(s1), len(s2))) < 0.80:
+            continue
+        na, nb = games_by_id[a].name, games_by_id[b].name
+        if _sequel_numbers(na) != _sequel_numbers(nb):
+            continue
+        wa, wb = _significant_words(na), _significant_words(nb)
+        ka, kb = _duplicate_title_key(na), _duplicate_title_key(nb)
+        if not (wa & wb) and not (ka and kb and (ka in kb or kb in ka)):
+            continue
+        _union(a, b)
+
+    clusters: dict[int, list[Game]] = {}
+    for gid in sorted(games_by_id):
+        root = _find(gid)
+        clusters.setdefault(root, []).append(games_by_id[gid])
+
+    return [grp for grp in clusters.values() if len(grp) > 1]
+
+
+def _pick_auto_merge_target(conn: sqlite3.Connection, group: list[Game]) -> Game:
+    """Choose the best surviving game entry in a duplicate group."""
+    # Prefer: open session > unlocked count > total achievements > playtime/sessions > clean title > visible > oldest ID
+    open_ids = {
+        int(r["game_id"])
+        for r in conn.execute("SELECT DISTINCT game_id FROM sessions WHERE ended_at IS NULL")
+    }
+    scored: list[tuple[tuple[int, int, int, int, int, int, int], Game]] = []
+    for g in group:
+        unl = int(
+            conn.execute(
+                "SELECT COUNT(*) FROM achievement_unlocks u JOIN achievements a ON a.id = u.achievement_id WHERE a.game_id = ?",
+                (g.id,),
+            ).fetchone()[0]
+        )
+        tot = int(
+            conn.execute("SELECT COUNT(*) FROM achievements WHERE game_id = ?", (g.id,)).fetchone()[0]
+        )
+        sess = int(
+            conn.execute("SELECT COUNT(*) FROM sessions WHERE game_id = ?", (g.id,)).fetchone()[0]
+        )
+        try:
+            pt_row = conn.execute(
+                "SELECT coalesce(MAX(playtime_seconds), 0) FROM game_platform_playtime WHERE game_id = ?",
+                (g.id,),
+            ).fetchone()
+            pt_sec = int(float(pt_row[0] or 0))
+        except sqlite3.OperationalError:
+            pt_sec = 0
+        hid_row = conn.execute("SELECT coalesce(hidden, 0) FROM games WHERE id = ?", (g.id,)).fetchone()
+        not_hidden = 0 if (hid_row and int(hid_row[0])) else 1
+        key = (
+            1 if g.id in open_ids else 0,
+            unl,
+            1 if tot > 0 else 0,
+            -_title_penalty(g.name),
+            tot,
+            sess + (1 if pt_sec > 0 else 0),
+            not_hidden * 100000 - g.id,
+        )
+        scored.append((key, g))
+    scored.sort(key=lambda item: item[0], reverse=True)
+    return scored[0][1]
+
+
+def auto_merge_duplicate_games(
+    conn: sqlite3.Connection,
+    *,
+    clock: Clock = utc_now,
+) -> AutoMergeSummary:
+    """Automatically merge high-confidence duplicate games without losing any history."""
+    del clock
+    groups = find_auto_merge_groups(conn)
+    if not groups:
+        return AutoMergeSummary(groups_merged=0, games_removed=0, merged_pairs=())
+
+    merged_pairs: list[tuple[str, str]] = []
+    groups_merged = 0
+    for grp in groups:
+        target = _pick_auto_merge_target(conn, grp)
+        did_group = False
+        for g in grp:
+            if g.id == target.id:
+                continue
+            try:
+                res = merge_games(conn, g.id, target.id)
+                merged_pairs.append((res.source_name, res.target_name))
+                did_group = True
+            except RegistryError:
+                continue
+        if did_group:
+            groups_merged += 1
+
+    return AutoMergeSummary(
+        groups_merged=groups_merged,
+        games_removed=len(merged_pairs),
+        merged_pairs=tuple(merged_pairs),
     )
 
 
