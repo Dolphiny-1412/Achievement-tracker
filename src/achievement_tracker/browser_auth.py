@@ -49,6 +49,7 @@ class BrowserSignInResult:
     provider: str
     secrets: dict[str, str]
     cancelled: bool = False
+    account_label: str | None = None
 
 
 def find_chromium_browser() -> Path | None:
@@ -343,9 +344,14 @@ def interactive_browser_sign_in(
                 ltuid = cookies.get("ltuid_v2") or cookies.get("ltuid") or ""
                 ltoken = cookies.get("ltoken_v2") or cookies.get("ltoken") or ""
                 if ltuid.isdigit() and len(ltoken) >= 16:
+                    hoyo_name = _eval_js_str(
+                        cdp,
+                        "(document.querySelector('.mhy-account-center-header__name, .user-name, [class*=\"nickname\"]') || {}).textContent || ''",
+                    ).strip()[:60]
                     return BrowserSignInResult(
                         provider="hoyolab",
                         secrets={"hoyolab_ltuid": ltuid, "hoyolab_ltoken": ltoken},
+                        account_label=hoyo_name or None,
                     )
 
             elif clean_provider == "steam":
@@ -357,9 +363,14 @@ def interactive_browser_sign_in(
                     )
                     m = _STEAM_KEY_RE.search(body_txt) or _STEAM_HEX32_RE.search(body_txt)
                     if m:
+                        steam_name = _eval_js_str(
+                            cdp,
+                            "(document.getElementById('account_pulldown') || {}).innerText || ''",
+                        ).strip()[:60]
                         return BrowserSignInResult(
                             provider="steam",
                             secrets={"steam_api_key": m.group(1)},
+                            account_label=steam_name or None,
                         )
 
             time.sleep(0.8)

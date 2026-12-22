@@ -813,6 +813,37 @@ def resolve_psn_online_id(
     return None
 
 
+def fetch_psn_my_online_id(
+    npsso: str,
+    *,
+    transport: PsnTransport | None = None,
+) -> str | None:
+    """Resolve the signed-in PSN user's public Online ID using their NPSSO token (best-effort)."""
+    if not npsso or not npsso.strip():
+        return None
+    http = transport or UrllibPsnTransport()
+    try:
+        token = exchange_npsso_for_access_token(npsso, transport=http)
+    except AdapterError:
+        return None
+    hdrs = {"Authorization": f"Bearer {token}", "Accept-Language": "en-US"}
+    for url in (
+        f"https://{PSN_TROPHY_HOST}/api/userProfile/v1/internal/users/me/profiles",
+        f"https://{PSN_TROPHY_HOST}/api/account/v1/my/accounts/me",
+    ):
+        try:
+            resp = http.request("GET", url, headers=hdrs)
+            if resp.status != 200:
+                continue
+            data = _json_obj(resp)
+            oid = str(data.get("onlineId") or "").strip()
+            if oid:
+                return oid
+        except AdapterError:
+            continue
+    return None
+
+
 def resolve_np_communication_id_for_title(
     access_token: str,
     title: str,

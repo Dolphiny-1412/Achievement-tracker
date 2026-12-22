@@ -2419,18 +2419,23 @@ async function loadPluginsStatus() {
   for (const p of plugins) {
     const badge = document.getElementById(`acct-badge-${p.id}`);
     const connected = Boolean(p.enabled && p.secret_configured);
+    const who = p.account_label ? String(p.account_label).trim() : "";
     if (badge) {
       if (connected) {
-        badge.textContent = "Connected ✓";
+        badge.textContent = who ? `Connected · ${who} ✓` : "Connected ✓";
+        badge.title = who ? `Signed in as ${who}` : "Connected";
         badge.className = "badge src-platform_import";
       } else if (p.id === "steam" && p.enabled) {
         badge.textContent = "Public Lists ✓";
+        badge.title = "Steam Public Catalog enabled (no login needed)";
         badge.className = "badge src-platform_import";
       } else if (p.secret_configured) {
-        badge.textContent = "Key saved (paused)";
+        badge.textContent = who ? `${who} (paused)` : "Key saved (paused)";
+        badge.title = who ? `Saved account: ${who}` : "Key saved";
         badge.className = "badge muted";
       } else {
         badge.textContent = "Not connected";
+        badge.title = "";
         badge.className = "badge muted";
       }
     }
@@ -4420,8 +4425,9 @@ function wireEvents() {
             enable_plugin: true,
           });
           e.target.reset();
+          const whoSuffix = res.account_label ? ` as "${res.account_label}"` : "";
           const msg = res.secret_configured
-            ? `${label} connected! Your key is saved encrypted in Windows Credential Manager — continue to Step 3 below.`
+            ? `Signed in to ${label}${whoSuffix}! Your key is saved encrypted in Windows Credential Manager.`
             : `Saved partial ${label} credentials. Fill in the remaining field to finish connecting.`;
           if (info) info.textContent = msg;
           showToast(msg, true);
@@ -4528,7 +4534,8 @@ function wireEvents() {
           if (info) info.textContent = `${label} sign-in was closed before finishing.`;
           return;
         }
-        const msg = `${label} connected! Your session is saved encrypted in Windows Credential Manager — click Sync next.`;
+        const whoSuffix = res.account_label ? ` as "${res.account_label}"` : "";
+        const msg = `Signed in to ${label}${whoSuffix}! Your session is saved encrypted in Windows Credential Manager — click Sync next.`;
         if (info) info.textContent = msg;
         showToast(msg, true);
         await loadPluginsStatus();

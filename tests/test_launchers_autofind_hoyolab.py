@@ -520,12 +520,13 @@ def test_guided_connected_accounts_save_and_disconnect_secrets_never_leak(tmp_pa
             r = c.getresponse()
             return r.status, json.loads(r.read())
 
-        # Save both HoYoLAB secrets in one click + auto-enable plugin
+        # Save both HoYoLAB secrets in one click + auto-enable plugin + store public display label
         st, doc = _post(
             "/api/actions/save-account-secret",
             {
                 "plugin_id": "hoyolab",
                 "secrets": {"hoyolab_ltuid": "998877", "hoyolab_ltoken": "v2_super_secret_val"},
+                "account_label": "ProxyPlayer",
                 "enable_plugin": True,
             },
         )
@@ -533,16 +534,18 @@ def test_guided_connected_accounts_save_and_disconnect_secrets_never_leak(tmp_pa
         assert doc["ok"] is True
         assert doc["enabled"] is True
         assert doc["secret_configured"] is True
+        assert doc["account_label"] == "ProxyPlayer"
         assert "v2_super_secret_val" not in json.dumps(doc)
         assert mem_store.get("hoyolab_ltuid") == "998877"
         assert mem_store.get("hoyolab_ltoken") == "v2_super_secret_val"
 
-        # /api/plugins-status reflects Connected without leaking any secret
+        # /api/plugins-status reflects Connected + account_label without leaking any secret
         c.request("GET", "/api/plugins-status", headers={"Host": host})
         pdoc = json.loads(c.getresponse().read())
         assert "v2_super_secret_val" not in json.dumps(pdoc)
         hoyo = next(p for p in pdoc["plugins"] if p["id"] == "hoyolab")
         assert hoyo["enabled"] is True and hoyo["secret_configured"] is True
+        assert hoyo["account_label"] == "ProxyPlayer"
 
         # Unknown secret rejected
         st_bad, _ = _post(

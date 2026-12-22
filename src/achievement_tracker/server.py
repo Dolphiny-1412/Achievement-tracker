@@ -42,6 +42,7 @@ from .adapters.hoyolab import load_hoyolab_zzz_state, sync_hoyolab_zzz_summary
 from .adapters.psn import (
     auto_match_psn_catalogs,
     auto_sync_psn_catalog_for_game,
+    fetch_psn_my_online_id,
     load_psn_lookup_handles,
     refresh_psn_game_icon_urls,
     save_psn_lookup_handles,
@@ -79,6 +80,7 @@ from .discovery import (
     DEFAULT_FOLDER_EXCLUDED_PROCESSES,
     _read_local_steam_appid,
     find_local_steam_id,
+    find_steam_root,
     reclassify_known_apps,
     register_discovered,
     scan_battlenet,
@@ -286,6 +288,112 @@ _PLUGIN_ALL_SECRETS: dict[str, tuple[str, ...]] = {
     "hoyolab": ("hoyolab_ltuid", "hoyolab_ltoken"),
 }
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
+_ACCOUNT_PROFILES_FILE = "account_profiles.json"
+_VDF_LOGINUSER_RE = re.compile(r'"(\d{17})"\s*\{([^}]*)\}', re.S)
+_VDF_PERSONA_RE = re.compile(r'"PersonaName"\s*"([^"]+)"', re.I)
+_VDF_MOSTRECENT_RE = re.compile(r'"MostRecent"\s*"1"', re.I)
+
+
+def _load_account_profiles(data_dir: Path) -> dict[str, str]:
+    path = data_dir / _ACCOUNT_PROFILES_FILE
+    if not path.is_file():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    return {
+        str(k).strip().lower(): str(v).strip()[:80]
+        for k, v in raw.items()
+        if isinstance(k, str) and isinstance(v, str) and v.strip()
+    }
+
+
+def _save_account_profile(data_dir: Path, provider: str, label: str | None) -> None:
+    key = provider.strip().lower()
+    profiles = _load_account_profiles(data_dir)
+    if label and label.strip():
+        profiles[key] = label.strip()[:80]
+    else:
+        profiles.pop(key, None)
+    path = data_dir / _ACCOUNT_PROFILES_FILE
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(profiles, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def _read_local_steam_persona() -> str | None:
+    root = find_steam_root()
+    if root is None:
+        return None
+    vdf = root / "config" / "loginusers.vdf"
+    try:
+        if not vdf.is_file() or vdf.stat().st_size > 1024 * 1024:
+            return None
+        text = vdf.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return None
+    fallback: str | None = None
+    for _sid, block in _VDF_LOGINUSER_RE.findall(text):
+        pm = _VDF_PERSONA_RE.search(block)
+        if not pm:
+            continue
+        name = pm.group(1).strip()
+        if not name:
+            continue
+        if _VDF_MOSTRECENT_RE.search(block):
+            return name
+        if fallback is None:
+            fallback = name
+    return fallback
+
+
+def _resolve_account_label(
+    provider: str,
+    data_dir: Path,
+    store: CredentialStore | None,
+    *,
+    captured_label: str | None = None,
+    allow_network: bool = True,
+) -> str | None:
+    pid = provider.strip().lower()
+    if captured_label and captured_label.strip():
+        return captured_label.strip()[:80]
+    in_pytest = "PYTEST_CURRENT_TEST" in os.environ
+    if pid == "psn":
+        if allow_network and not in_pytest:
+            npsso = resolve_secret("psn_npsso", store=store) or ""
+            if npsso:
+                oid = fetch_psn_my_online_id(npsso)
+                if oid:
+                    return oid
+    elif pid == "steam":
+        if not in_pytest:
+            return _read_local_steam_persona()
+    elif pid == "hoyolab":
+        hstate = load_hoyolab_zzz_state(data_dir)
+        nick = str(hstate.get("nickname") or "").strip()
+        if nick:
+            return nick
+        if allow_network and not in_pytest:
+            ltuid = resolve_secret("hoyolab_ltuid", store=store) or ""
+            ltoken = resolve_secret("hoyolab_ltoken", store=store) or ""
+            if ltuid and ltoken:
+                try:
+                    hres = sync_hoyolab_zzz_summary(data_dir=data_dir, ltuid=ltuid, ltoken=ltoken)
+                    if hres.nickname:
+                        return hres.nickname
+                except (AdapterError, PluginDisabledError, OSError):
+                    pass
+    elif pid == "valorant":
+        vstate = load_valorant_state(data_dir)
+        vname = str(vstate.get("name") or "").strip()
+        vtag = str(vstate.get("tag") or "").strip()
+        if vname and vtag:
+            vreg = str(vstate.get("region") or "").strip().upper()
+            return f"{vname}#{vtag}" + (f" ({vreg})" if vreg else "")
+    return None
 
 
 class DashboardServer(ThreadingHTTPServer):
@@ -1757,6 +1865,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             data_dir = self.server.db_path.parent
             enabled_set = load_enabled_plugins(data_dir)
             store = self.server.credential_store
+            saved_profiles = _load_account_profiles(data_dir)
             items = []
             for pid, manifest in sorted(BUILTIN_MANIFESTS.items()):
                 sec_name = _PLUGIN_SECRETS.get(pid)
@@ -1767,6 +1876,11 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     if sn
                 }
                 sec_ok = bool(secrets_status) and all(secrets_status.values())
+                acct_label = saved_profiles.get(pid)
+                if not acct_label and sec_ok:
+                    acct_label = _resolve_account_label(
+                        pid, data_dir, store, allow_network=False
+                    )
                 items.append(
                     {
                         "id": pid,
@@ -1777,6 +1891,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                         "secret_env": KNOWN_SECRETS.get(sec_name) if sec_name else None,
                         "secret_configured": sec_ok,
                         "secrets_status": secrets_status,
+                        "account_label": acct_label if sec_ok else None,
                     }
                 )
             self._send_json(HTTPStatus.OK, {"plugins": items})
@@ -2703,6 +2818,17 @@ class DashboardHandler(BaseHTTPRequestHandler):
                         resolve_secret(sn, store=store) is not None
                         for sn in _PLUGIN_ALL_SECRETS.get(plugin_id, ())
                     )
+                    acct_label: str | None = None
+                    if all_ok:
+                        acct_label = _resolve_account_label(
+                            plugin_id,
+                            self.server.db_path.parent,
+                            store,
+                            captured_label=_body_opt_str(body, "account_label"),
+                            allow_network=True,
+                        )
+                        if acct_label:
+                            _save_account_profile(self.server.db_path.parent, plugin_id, acct_label)
                     self._send_json(
                         HTTPStatus.OK,
                         {
@@ -2711,6 +2837,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                             "saved": saved_names,
                             "enabled": enabled_now,
                             "secret_configured": all_ok,
+                            "account_label": acct_label,
                         },
                     )
                     return
@@ -2732,6 +2859,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                             pass
                     if bool(body.get("disable_plugin", True)):
                         set_plugin_enabled(self.server.db_path.parent, plugin_id, False)
+                    _save_account_profile(self.server.db_path.parent, plugin_id, None)
                     self._send_json(
                         HTTPStatus.OK,
                         {
@@ -2763,6 +2891,15 @@ class DashboardHandler(BaseHTTPRequestHandler):
                             store.set(sn, sv.strip())
                             saved_names.append(sn)
                     set_plugin_enabled(self.server.db_path.parent, provider, True)
+                    acct_label = _resolve_account_label(
+                        provider,
+                        self.server.db_path.parent,
+                        store,
+                        captured_label=res.account_label,
+                        allow_network=True,
+                    )
+                    if acct_label:
+                        _save_account_profile(self.server.db_path.parent, provider, acct_label)
                     self._send_json(
                         HTTPStatus.OK,
                         {
@@ -2771,6 +2908,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                             "connected": True,
                             "cancelled": False,
                             "saved": saved_names,
+                            "account_label": acct_label,
                         },
                     )
                     return
@@ -2785,6 +2923,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
                         data_dir=data_dir,
                         clock=self.server.clock,
                     )
+                    if "PYTEST_CURRENT_TEST" not in os.environ:
+                        oid = fetch_psn_my_online_id(npsso)
+                        if oid:
+                            _save_account_profile(data_dir, "psn", oid)
                     try:
                         sync_psn_playtime(conn, npsso=npsso, data_dir=data_dir, clock=self.server.clock)
                     except (AdapterError, PluginDisabledError):
@@ -3315,6 +3457,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
                         server=raw_srv,
                         clock=self.server.clock,
                     )
+                    if hres.nickname:
+                        _save_account_profile(self.server.db_path.parent, "hoyolab", hres.nickname)
                     self._send_json(
                         HTTPStatus.OK,
                         {
