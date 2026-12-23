@@ -3259,6 +3259,15 @@ class DashboardHandler(BaseHTTPRequestHandler):
                                 pass
                     except (OSError, WatcherConfigError):
                         pass
+                    if "PYTEST_CURRENT_TEST" not in os.environ:
+                        try:
+                            from .elden_ring_save import sync_elden_ring_saves
+
+                            er_res = sync_elden_ring_saves(conn, clock=self.server.clock)
+                            if er_res is not None:
+                                local_saves_new += er_res.newly_unlocked
+                        except (OSError, sqlite3.Error):
+                            pass
 
                     # 1. Offline local Steam achievements (keyless)
                     steam_local_new = 0
@@ -3537,6 +3546,18 @@ class DashboardHandler(BaseHTTPRequestHandler):
                             _sync_local_file(fpath, fmt, f"auto_game_{gid}_{idx}")
                     except OSError:
                         pass
+
+                    if "PYTEST_CURRENT_TEST" not in os.environ:
+                        try:
+                            from .elden_ring_save import find_elden_ring_game_id, sync_elden_ring_saves
+
+                            if find_elden_ring_game_id(conn) == gid:
+                                er_res = sync_elden_ring_saves(conn, game_id=gid, clock=self.server.clock)
+                                if er_res is not None and er_res.files_scanned > 0:
+                                    save_files_synced += er_res.files_scanned
+                                    newly_unlocked += er_res.newly_unlocked
+                        except (OSError, sqlite3.Error):
+                            pass
 
                     # 3.5. Monotonic save-file playtime check for this game (starts at save counter, never drops)
                     save_playtime_updated = False

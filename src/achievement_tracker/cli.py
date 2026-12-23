@@ -871,6 +871,21 @@ def _sync_ended_games_extras(
             )
         except OSError:
             pass
+        # 2b. Elden Ring .sl2/.co2 save reader (boss/milestone/legendary flags + playtime)
+        if "PYTEST_CURRENT_TEST" not in os.environ:
+            try:
+                from .elden_ring_save import find_elden_ring_game_id, sync_elden_ring_saves
+
+                if find_elden_ring_game_id(conn) == gid:
+                    er_res = sync_elden_ring_saves(conn, game_id=gid)
+                    if er_res is not None and er_res.newly_unlocked > 0:
+                        total_new += er_res.newly_unlocked
+                        print(
+                            f"synced Elden Ring save for {gname}: {er_res.newly_unlocked} new achievement(s)",
+                            flush=True,
+                        )
+            except (OSError, sqlite3.Error):
+                pass
         # 3. Online Steam check for this 1 exited game (catches cloud-first unlocks when API key is saved)
         if "PYTEST_CURRENT_TEST" not in os.environ:
             try:
@@ -967,6 +982,12 @@ def _background_auto_sync_worker(db_path: Path, stop: threading.Event) -> None:
                         verification_level="platform_verified",
                         adapter_id="steam",
                     )
+            try:
+                from .elden_ring_save import sync_elden_ring_saves
+
+                sync_elden_ring_saves(conn)
+            except (OSError, sqlite3.Error):
+                pass
             sync_derived_platinums(conn)
         finally:
             conn.close()

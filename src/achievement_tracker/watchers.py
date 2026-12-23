@@ -1678,7 +1678,57 @@ class LiveWatcherManager:
         hits.extend(self._poll_appid_dirs(conn, forced_game_ids=forced, clock=clock))
         hits.extend(self._poll_install_dirs(conn, forced_game_ids=forced, clock=clock))
         hits.extend(self._poll_file_watchers(conn, forced_game_ids=forced, clock=clock))
+        hits.extend(self._poll_elden_ring(conn, forced_game_ids=forced, clock=clock))
         return hits
+
+    def _poll_elden_ring(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        forced_game_ids: set[int] | None = None,
+        clock: Clock,
+    ) -> list[LiveWatchHit]:
+        if "PYTEST_CURRENT_TEST" in os.environ:
+            return []
+        from .elden_ring_save import (
+            discover_elden_ring_save_files,
+            find_elden_ring_game_id,
+            sync_elden_ring_saves,
+        )
+
+        er_gid = find_elden_ring_game_id(conn)
+        if er_gid is None:
+            return []
+        save_files = discover_elden_ring_save_files()
+        if not save_files:
+            return []
+        forced = bool(forced_game_ids and er_gid in forced_game_ids)
+        changed = False
+        for sf in save_files:
+            try:
+                key = f"elden_ring:{str(sf.resolve()).casefold()}"
+            except OSError:
+                key = f"elden_ring:{str(sf).casefold()}"
+            if self._has_changed(key, sf, force=forced):
+                changed = True
+        if not changed:
+            return []
+        try:
+            res = sync_elden_ring_saves(conn, save_files=save_files, game_id=er_gid, clock=clock)
+        except (OSError, sqlite3.Error):
+            return []
+        if res is not None and res.newly_unlocked > 0:
+            row = conn.execute("SELECT name FROM games WHERE id = ?", (er_gid,)).fetchone()
+            gname = str(row["name"]) if row else "ELDEN RING"
+            return [
+                LiveWatchHit(
+                    source="elden_ring_save",
+                    game_id=er_gid,
+                    game_name=gname,
+                    newly_unlocked=res.newly_unlocked,
+                )
+            ]
+        return []
 
     def _poll_active_steam(
         self,
