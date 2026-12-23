@@ -2501,11 +2501,24 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
             if route == "/api/actions/preview-sound":
                 grade = _body_opt_str(body, "grade") or "gold"
-                pack = _body_opt_str(body, "sound_pack") or load_user_settings(self.server.db_path.parent).sound_pack
+                cur_s = load_user_settings(self.server.db_path.parent)
+                pack = _body_opt_str(body, "sound_pack") or cur_s.sound_pack
+                raw_vol = body.get("sound_volume")
+                if raw_vol is None:
+                    vol = cur_s.sound_volume
+                elif isinstance(raw_vol, bool) or not isinstance(raw_vol, (int, float)):
+                    raise ValueError("sound_volume must be a number between 0 and 100")
+                else:
+                    vol = max(0, min(100, int(round(float(raw_vol)))))
                 from .notifications import play_trophy_chime
 
-                played = play_trophy_chime(grade, sound_enabled=True, sound_pack=pack)
-                self._send_json(HTTPStatus.OK, {"ok": True, "played": played, "sound_pack": pack})
+                played = play_trophy_chime(
+                    grade, sound_enabled=True, sound_pack=pack, sound_volume=vol
+                )
+                self._send_json(
+                    HTTPStatus.OK,
+                    {"ok": True, "played": played, "sound_pack": pack, "sound_volume": vol},
+                )
                 return
 
             conn = open_database(self.server.db_path)

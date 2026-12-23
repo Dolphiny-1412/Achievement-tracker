@@ -139,6 +139,7 @@ const state = {
     show_progress_bars: true,
     sound_enabled: true,
     sound_pack: "classic",
+    sound_volume: 75,
     date_format: "dd/mm/yyyy",
     combine_platform_playtime: true,
     default_ach_sort: "default",
@@ -225,8 +226,15 @@ function showToast(message, ok) {
   }, 6000);
 }
 
-function playUnlockSound(grade, packOverride) {
+function playUnlockSound(grade, packOverride, volOverride) {
   if (!packOverride && state.settings && state.settings.sound_enabled === false) return;
+  const rawVol =
+    typeof volOverride === "number"
+      ? volOverride
+      : (state.settings && typeof state.settings.sound_volume === "number" ? state.settings.sound_volume : 75);
+  const clampedVol = Math.max(0, Math.min(100, rawVol));
+  if (clampedVol <= 0) return;
+  const masterGain = Math.pow(clampedVol / 100, 1.4);
   try {
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
     if (!AudioCtx) return;
@@ -248,7 +256,7 @@ function playUnlockSound(grade, packOverride) {
       const gain = ctx.createGain();
       osc.type = prof.wave || type;
       osc.frequency.setValueAtTime(freq * prof.pitch, now + start);
-      const scaledVol = Math.max(0.0002, vol * prof.vol);
+      const scaledVol = Math.max(0.0002, vol * prof.vol * masterGain);
       gain.gain.setValueAtTime(0.0001, now + start);
       gain.gain.exponentialRampToValueAtTime(scaledVol, now + start + attack);
       gain.gain.exponentialRampToValueAtTime(0.0001, now + start + dur);
@@ -2898,6 +2906,10 @@ function applyUserSettings(s, { applySort = false } = {}) {
   setVal("set-notification-mode", state.settings.notification_mode || "desktop");
   setVal("set-notification-position", state.settings.notification_position || "bottom-right");
   setVal("set-sound-pack", state.settings.sound_pack || "classic");
+  const svol = typeof state.settings.sound_volume === "number" ? state.settings.sound_volume : 75;
+  setVal("set-sound-volume", String(svol));
+  const svolLbl = document.getElementById("set-sound-volume-val");
+  if (svolLbl) svolLbl.textContent = `${svol}%`;
   setVal("set-discord-app-id", state.settings.discord_app_id || "");
   setChk("set-keep-spoilers", state.settings.keep_revealed_spoilers !== false);
   setChk("set-show-progress", state.settings.show_progress_bars !== false);
@@ -5214,6 +5226,7 @@ function wireEvents() {
       show_progress_bars: Boolean(document.getElementById("set-show-progress").checked),
       sound_enabled: Boolean(document.getElementById("set-sound-enabled").checked),
       sound_pack: String((document.getElementById("set-sound-pack") && document.getElementById("set-sound-pack").value) || "classic"),
+      sound_volume: Number((document.getElementById("set-sound-volume") && document.getElementById("set-sound-volume").value) ?? 75),
       combine_platform_playtime: Boolean(document.getElementById("set-combine-playtime").checked),
       discord_rpc_enabled: Boolean(document.getElementById("set-discord-rpc-enabled") && document.getElementById("set-discord-rpc-enabled").checked),
       discord_app_id: String((document.getElementById("set-discord-app-id") && document.getElementById("set-discord-app-id").value) || "").trim(),
@@ -5230,19 +5243,31 @@ function wireEvents() {
     }
   });
 
+  const soundVolInp = document.getElementById("set-sound-volume");
+  const soundVolLbl = document.getElementById("set-sound-volume-val");
+  if (soundVolInp && soundVolLbl) {
+    soundVolInp.addEventListener("input", () => {
+      soundVolLbl.textContent = `${soundVolInp.value}%`;
+    });
+  }
   const btnPreviewSound = document.getElementById("btn-preview-sound-pack");
   if (btnPreviewSound) {
     btnPreviewSound.addEventListener("click", async () => {
       const sel = document.getElementById("set-sound-pack");
       const pack = String((sel && sel.value) || "classic");
+      const vol = Number((soundVolInp && soundVolInp.value) ?? 75);
       const mode = String((document.getElementById("set-notification-mode") && document.getElementById("set-notification-mode").value) || "desktop");
       if (mode === "web") {
-        playUnlockSound("gold", pack);
+        playUnlockSound("gold", pack, vol);
       } else {
         try {
-          await postAction("/api/actions/preview-sound", { grade: "gold", sound_pack: pack });
+          await postAction("/api/actions/preview-sound", {
+            grade: "gold",
+            sound_pack: pack,
+            sound_volume: vol,
+          });
         } catch {
-          playUnlockSound("gold", pack);
+          playUnlockSound("gold", pack, vol);
         }
       }
     });

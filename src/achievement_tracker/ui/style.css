@@ -2263,3 +2263,18 @@ tr:last-child td { border-bottom: none; }
   padding: 1px;
   cursor: pointer;
 }
+.volume-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.volume-slider {
+  flex: 1;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+.volume-val {
+  min-width: 38px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}

@@ -206,12 +206,16 @@ _PACK_PATTERNS: dict[str, dict[str, tuple[tuple[float, float, float, float], ...
 }
 
 
-@lru_cache(maxsize=40)
-def synthesize_trophy_chime_wav(grade: str | None, pack: str = "classic") -> bytes:
-    """Synthesize a clean 16-bit mono PCM WAV chime for the given trophy grade & sound pack."""
+@lru_cache(maxsize=64)
+def synthesize_trophy_chime_wav(
+    grade: str | None, pack: str = "classic", volume: int = 75
+) -> bytes:
+    """Synthesize a clean 16-bit mono PCM WAV chime for the given trophy grade, pack & volume (0-100)."""
     pack_key = (pack or "classic").strip().lower()
     if pack_key not in _PACK_PATTERNS:
         pack_key = "classic"
+    clamped_vol = max(0, min(100, int(volume)))
+    gain_scale = (clamped_vol / 100.0) ** 1.4 if clamped_vol > 0 else 0.0
     patterns = _PACK_PATTERNS[pack_key]
     wave_mode = _PACK_WAVEFORM.get(pack_key, "bell")
     key = (grade or "").strip().lower()
@@ -246,7 +250,7 @@ def synthesize_trophy_chime_wav(grade: str | None, pack: str = "classic") -> byt
                 sig = math.sin(two_pi * freq * t)
             else:
                 sig = math.sin(two_pi * freq * t) + 0.25 * math.sin(two_pi * freq * 2.0 * t)
-            mix[idx] += sig * vol * env
+            mix[idx] += sig * vol * env * gain_scale
 
     buf = io.BytesIO()
     with wave.open(buf, "wb") as wf:
@@ -266,6 +270,7 @@ def play_trophy_chime(
     *,
     sound_enabled: bool = True,
     sound_pack: str = "classic",
+    sound_volume: int = 75,
     blocking: bool = False,
 ) -> bool:
     """Play the native tiered trophy chime on Windows via stdlib ``winsound``.
@@ -274,12 +279,13 @@ def play_trophy_chime(
     so non-blocking playback runs ``winsound.PlaySound(wav, SND_MEMORY)`` on a
     tiny daemon thread.
     """
-    if not sound_enabled or sys.platform != "win32" or "PYTEST_CURRENT_TEST" in os.environ:
+    vol = max(0, min(100, int(sound_volume)))
+    if not sound_enabled or vol <= 0 or sys.platform != "win32" or "PYTEST_CURRENT_TEST" in os.environ:
         return False
     try:
         import winsound  # type: ignore[import-not-found]
 
-        wav_data = synthesize_trophy_chime_wav(grade, pack=sound_pack)
+        wav_data = synthesize_trophy_chime_wav(grade, pack=sound_pack, volume=vol)
         if blocking:
             winsound.PlaySound(wav_data, winsound.SND_MEMORY)
             return True
@@ -508,6 +514,7 @@ def _show_win32_overlay_popup(
     *,
     play_chime: bool = True,
     sound_pack: str = "classic",
+    sound_volume: int = 75,
     hold_ms: int | None = None,
     position: str = "bottom-right",
 ) -> bool:
@@ -806,7 +813,9 @@ def _show_win32_overlay_popup(
         user32.ShowWindow(hwnd, SW_SHOWNOACTIVATE)
         user32.UpdateWindow(hwnd)
         if play_chime:
-            play_trophy_chime(grade, sound_enabled=True, sound_pack=sound_pack)
+            play_trophy_chime(
+                grade, sound_enabled=True, sound_pack=sound_pack, sound_volume=sound_volume
+            )
         user32.SetTimer(hwnd, 1, tick_ms, None)
         msg = wintypes.MSG()
         while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
@@ -842,9 +851,9 @@ class WindowsOverlayNotifier:
         self._worker_lock = threading.Lock()
         self._worker_started = False
 
-    def _read_prefs(self) -> tuple[str, bool, str, str]:
+    def _read_prefs(self) -> tuple[str, bool, str, str, int]:
         if self._data_dir is None:
-            return "desktop", self._play_chime, "bottom-right", "classic"
+            return "desktop", self._play_chime, "bottom-right", "classic", 75
         try:
             s = load_user_settings(self._data_dir)
             return (
@@ -852,9 +861,10 @@ class WindowsOverlayNotifier:
                 bool(self._play_chime and s.sound_enabled),
                 s.notification_position,
                 s.sound_pack,
+                s.sound_volume,
             )
         except OSError:
-            return "desktop", self._play_chime, "bottom-right", "classic"
+            return "desktop", self._play_chime, "bottom-right", "classic", 75
 
     def _sound_is_enabled(self) -> bool:
         return self._read_prefs()[1]
@@ -863,10 +873,14 @@ class WindowsOverlayNotifier:
         while True:
             item = self._queue.get()
             try:
-                mode, sound_on, pos, spack = self._read_prefs()
+                mode, sound_on, pos, spack, svol = self._read_prefs()
                 if mode == "desktop":
                     _show_win32_overlay_popup(
-                        item, play_chime=sound_on, sound_pack=spack, position=pos
+                        item,
+                        play_chime=sound_on,
+                        sound_pack=spack,
+                        sound_volume=svol,
+                        position=pos,
                     )
             except Exception:
                 pass
@@ -883,10 +897,14 @@ class WindowsOverlayNotifier:
     def notify(self, item: UnlockNotification) -> bool:
         if sys.platform != "win32":
             return False
-        mode, sound_on, pos, spack = self._read_prefs()
+        mode, sound_on, pos, spack, svol = self._read_prefs()
         if not self._async:
             return _show_win32_overlay_popup(
-                item, play_chime=sound_on, sound_pack=spack, position=pos
+                item,
+                play_chime=sound_on,
+                sound_pack=spack,
+                sound_volume=svol,
+                position=pos,
             )
         if mode != "desktop":
             return False

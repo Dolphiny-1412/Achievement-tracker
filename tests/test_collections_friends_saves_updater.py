@@ -305,6 +305,20 @@ def test_sound_packs_and_custom_hero_banner(tmp_path: Path) -> None:
     # Each pack should generate a distinct audio waveform
     assert len(set(wav_by_pack.values())) == len(VALID_SOUND_PACKS)
 
+    # Sound volume slider validation & PCM scaling (0 = silent, 25 < 100)
+    import struct
+
+    sv = save_user_settings(tmp_path, {"sound_volume": 25})
+    assert sv.sound_volume == 25
+    with pytest.raises(ValueError):
+        save_user_settings(tmp_path, {"sound_volume": 150})
+    wav_0 = synthesize_trophy_chime_wav("gold", pack="classic", volume=0)
+    wav_25 = synthesize_trophy_chime_wav("gold", pack="classic", volume=25)
+    wav_100 = synthesize_trophy_chime_wav("gold", pack="classic", volume=100)
+    peak = lambda w: max(abs(x) for x in struct.unpack(f"<{len(w[44:]) // 2}h", w[44:]))
+    assert peak(wav_0) == 0
+    assert 0 < peak(wav_25) < peak(wav_100)
+
     # Custom hero banner + clear sentinel preserved by sync_game_icons
     conn = open_database(tmp_path / "tracker.db")
     icons_dir = tmp_path / "cache" / "icons"

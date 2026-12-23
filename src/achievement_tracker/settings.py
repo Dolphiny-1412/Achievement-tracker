@@ -43,6 +43,7 @@ class UserSettings:
     show_progress_bars: bool = True
     sound_enabled: bool = True
     sound_pack: str = "classic"
+    sound_volume: int = 75
     date_format: str = "dd/mm/yyyy"
     combine_platform_playtime: bool = True
     default_ach_sort: str = "default"
@@ -133,6 +134,16 @@ def _coerce_settings(updates: Mapping[str, Any], *, base: UserSettings) -> UserS
             raise ValueError(f"sound_pack must be one of {sorted(VALID_SOUND_PACKS)}")
         sound_pack = v
 
+    sound_volume = base.sound_volume
+    if "sound_volume" in updates:
+        raw_vol = updates["sound_volume"]
+        if isinstance(raw_vol, bool) or not isinstance(raw_vol, (int, float)):
+            raise ValueError("sound_volume must be a number between 0 and 100")
+        iv = int(round(float(raw_vol)))
+        if iv < 0 or iv > 100:
+            raise ValueError("sound_volume must be between 0 and 100")
+        sound_volume = iv
+
     accent_color = base.accent_color
     if "accent_color" in updates:
         raw_ac = updates["accent_color"]
@@ -178,6 +189,7 @@ def _coerce_settings(updates: Mapping[str, Any], *, base: UserSettings) -> UserS
         show_progress_bars=_bool_field("show_progress_bars", base.show_progress_bars),
         sound_enabled=_bool_field("sound_enabled", base.sound_enabled),
         sound_pack=sound_pack,
+        sound_volume=sound_volume,
         date_format=date_format,
         combine_platform_playtime=_bool_field("combine_platform_playtime", base.combine_platform_playtime),
         default_ach_sort=default_ach_sort,
