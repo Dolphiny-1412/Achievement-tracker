@@ -152,6 +152,14 @@
           <div id="pinned-showcase" class="recent-grid"></div>
         </section>
 
+        <section id="hunting-section" class="hidden">
+          <div class="section-head">
+            <h2>Currently Hunting</h2>
+            <span class="muted small">Mark locked achievements as targets to track what you're going for next</span>
+          </div>
+          <div id="hunting-targets-grid" class="recent-grid"></div>
+        </section>
+
         <section id="almost-plat-section" class="hidden">
           <div class="section-head">
             <h2>Almost Platinum (1–5 Left)</h2>
@@ -223,6 +231,26 @@
             <div class="recap-col">
               <div class="small muted recap-subhead">Rarest Unlock</div>
               <div id="recap-rarest" class="recap-rarest-box"></div>
+            </div>
+          </div>
+        </section>
+
+        <section id="analytics-section" class="panel-glass hidden">
+          <div class="section-head">
+            <div>
+              <h2 class="compact-title">Profile Stats &amp; Charts</h2>
+              <p class="muted small">Monthly unlock pace, completion rate, streaks, and playtime across devices.</p>
+            </div>
+          </div>
+          <div id="analytics-kpis" class="recap-kpis"></div>
+          <div class="analytics-grid">
+            <div class="analytics-col">
+              <div class="small muted recap-subhead">Achievements Earned (Last 12 Months)</div>
+              <canvas id="analytics-monthly-canvas" class="analytics-canvas" width="520" height="175" aria-label="Achievements earned per month chart"></canvas>
+            </div>
+            <div class="analytics-col">
+              <div class="small muted recap-subhead">Playtime &amp; Trophies by Device</div>
+              <div id="analytics-device-bars" class="stack"></div>
             </div>
           </div>
         </section>
@@ -344,6 +372,17 @@
             <div id="game-runs-chips" class="pill-group" role="group" aria-label="Switch between All-Time and Replay Runs"></div>
           </div>
           <div id="game-runs-actions" class="runs-bar-actions"></div>
+        </section>
+
+        <section id="hunter-panel" class="hunter-panel panel-glass hidden" aria-label="Trophy Hunter Planner">
+          <div id="hunter-missable-wrap" class="hunter-row hidden">
+            <span class="badge missable-badge">Missable Warning</span>
+            <div id="hunter-missable-row" class="hunter-chips"></div>
+          </div>
+          <div id="hunter-suggested-wrap" class="hunter-row hidden">
+            <span class="small muted"><strong>Suggested Next:</strong></span>
+            <div id="hunter-suggested-row" class="hunter-chips"></div>
+          </div>
         </section>
 
         <section class="toolbar panel-glass">
@@ -886,6 +925,19 @@
                     <option value="subtle-futurism">Subtle Futurism</option>
                   </select>
                 </label>
+                <div class="stack">
+                  <span class="small muted">Accent color</span>
+                  <div class="accent-swatch-row" role="group" aria-label="Accent color presets">
+                    <button type="button" class="accent-swatch swatch-default" data-accent-preset="" title="Theme default"></button>
+                    <button type="button" class="accent-swatch swatch-psblue" data-accent-preset="#0070d1" title="PlayStation Blue"></button>
+                    <button type="button" class="accent-swatch swatch-gold" data-accent-preset="#eab308" title="Trophy Gold"></button>
+                    <button type="button" class="accent-swatch swatch-emerald" data-accent-preset="#10b981" title="Emerald"></button>
+                    <button type="button" class="accent-swatch swatch-crimson" data-accent-preset="#ef4444" title="Crimson"></button>
+                    <button type="button" class="accent-swatch swatch-violet" data-accent-preset="#a855f7" title="Violet"></button>
+                    <input type="color" id="set-accent-color" class="accent-color-input" value="#4fa3ff" aria-label="Custom accent color">
+                    <button type="button" id="btn-reset-accent" class="btn btn-tiny">Reset</button>
+                  </div>
+                </div>
                 <label>Date format
                   <select id="set-date-format" name="date_format" class="input">
                     <option value="dd/mm/yyyy">DD/MM/YYYY (e.g. 15/12/2026)</option>
@@ -964,6 +1016,16 @@
                     <strong>Combine playtime across accounts</strong>
                     <span class="small muted setting-desc">Combines PC sessions with synced PlayStation, Steam, Epic, and Xbox hours.</span>
                   </span>
+                </label>
+                <label class="setting-toggle">
+                  <input type="checkbox" id="set-discord-rpc-enabled" name="discord_rpc_enabled">
+                  <span>
+                    <strong>Show live status on Discord (Rich Presence)</strong>
+                    <span class="small muted setting-desc">Displays your active PC or PS5/PS4 game and trophy progress on Discord (optional).</span>
+                  </span>
+                </label>
+                <label>Discord Application ID (optional — free from discord.com/developers/applications)
+                  <input id="set-discord-app-id" name="discord_app_id" class="input" maxlength="20" placeholder="e.g. 1234567890123456789">
                 </label>
                 <div class="stack sub-form">
                   <button type="button" id="btn-toggle-startup" class="btn">Start with Windows (System Tray)</button>

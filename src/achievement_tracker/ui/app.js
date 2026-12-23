@@ -13,6 +13,7 @@ const ACH_PAGE_SIZE = 60;
 const GAMES_PAGE_SIZE = 80;
 const FOLDER_STORAGE_KEY = "achievement_tracker_extra_folder";
 const THEME_STORAGE_KEY = "achievement_tracker_theme";
+const ACCENT_STORAGE_KEY = "achievement_tracker_accent";
 const VALID_THEMES = new Set([
   "dark-modern",
   "modern-minimalist",
@@ -133,6 +134,7 @@ const state = {
   settings: {
     profile_name: "",
     theme: "dark-modern",
+    accent_color: "",
     keep_revealed_spoilers: true,
     show_progress_bars: true,
     sound_enabled: true,
@@ -142,6 +144,8 @@ const state = {
     default_ach_sort: "default",
     notification_mode: "desktop",
     notification_position: "bottom-right",
+    discord_rpc_enabled: false,
+    discord_app_id: "",
     game_folders: [],
   },
   revealedHiddenIds: new Set(),
@@ -649,6 +653,34 @@ function renderGradePills(container, grades) {
   container.replaceChildren(...nodes);
 }
 
+function applyAccentColor(hex) {
+  const clean = typeof hex === "string" && /^#[0-9a-fA-F]{6}$/.test(hex.trim()) ? hex.trim().toLowerCase() : "";
+  const root = document.documentElement;
+  if (clean) {
+    const r = parseInt(clean.slice(1, 3), 16);
+    const g = parseInt(clean.slice(3, 5), 16);
+    const b = parseInt(clean.slice(5, 7), 16);
+    root.style.setProperty("--accent", clean);
+    root.style.setProperty("--accent-soft", `rgba(${r}, ${g}, ${b}, 0.16)`);
+  } else {
+    root.style.removeProperty("--accent");
+    root.style.removeProperty("--accent-soft");
+  }
+  const picker = document.getElementById("set-accent-color");
+  if (picker && clean) picker.value = clean;
+  for (const sw of document.querySelectorAll(".accent-swatch")) {
+    const preset = (sw.dataset.accentPreset || "").toLowerCase();
+    sw.classList.toggle("active", preset === clean);
+  }
+  try {
+    if (clean) localStorage.setItem(ACCENT_STORAGE_KEY, clean);
+    else localStorage.removeItem(ACCENT_STORAGE_KEY);
+  } catch {
+    // Ignore storage restrictions
+  }
+  if (state.summary && state.summary.analytics) renderAnalytics();
+}
+
 function applyTheme(name) {
   const clean = VALID_THEMES.has(name) ? name : "dark-modern";
   if (clean === "dark-modern") {
@@ -1038,6 +1070,23 @@ function renderOverview() {
     );
   }
 
+  // Currently Hunting Targets shelf
+  const hunting = summary.hunting_targets || [];
+  const huntSec = document.getElementById("hunting-section");
+  if (huntSec) {
+    huntSec.classList.toggle("hidden", hunting.length === 0);
+    if (hunting.length > 0) {
+      document.getElementById("hunting-targets-grid").replaceChildren(
+        ...hunting.map((u) =>
+          makeShelfCard(
+            u,
+            typeof u.rarity_percent === "number" ? `Hunting · ${u.rarity_percent.toFixed(1)}%` : "Hunting"
+          )
+        )
+      );
+    }
+  }
+
   // Almost Platinum (1-5 Left) shelf
   const almostPlat = summary.almost_platinum || [];
   const almostSec = document.getElementById("almost-plat-section");
@@ -1136,6 +1185,7 @@ function renderOverview() {
   }
 
   renderRecapCard();
+  renderAnalytics();
 
   if (state.sessions) {
     const sessRows = state.sessions.sessions.slice(0, 30).map((s) => {
@@ -1794,6 +1844,9 @@ function buildAchievementCard(u) {
     mBadge.title = "Flagged as missable — check requirements before advancing past points of no return";
     meta.appendChild(mBadge);
   }
+  if (!isUnlocked && u.hunting) {
+    meta.appendChild(el("span", "Hunting ★", "badge hunting-badge"));
+  }
   if (typeof u.rarity_percent === "number") {
     const pct = u.rarity_percent;
     const tier = pct < 5 ? "ultra" : pct < 15 ? "very-rare" : pct < 35 ? "rare" : "common";
@@ -1948,6 +2001,33 @@ function buildAchievementCard(u) {
       });
       act.appendChild(revBtn);
     }
+    const huntBtn = el("button", u.hunting ? "Hunting ★" : "Hunt", `btn btn-tiny${u.hunting ? " primary" : ""}`);
+    huntBtn.type = "button";
+    huntBtn.title = u.hunting
+      ? "Remove from Currently Hunting list"
+      : "Pin to your Currently Hunting target list on Overview";
+    huntBtn.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      huntBtn.disabled = true;
+      const nextH = !Boolean(u.hunting);
+      try {
+        await postAction("/api/actions/toggle-hunting", {
+          achievement_id: u.achievement_id,
+          hunting: nextH,
+        });
+        showToast(
+          nextH
+            ? `Added "${u.title}" to Currently Hunting.`
+            : `Removed "${u.title}" from Currently Hunting.`,
+          true
+        );
+        await refresh({ forceAchievements: true });
+      } catch (err) {
+        huntBtn.disabled = false;
+        showToast(err.message, false);
+      }
+    });
+    act.appendChild(huntBtn);
     const btn = el("button", "Unlock (0 XP)", "btn btn-tiny");
     btn.type = "button";
     btn.title = "Temporarily mark unlocked in your hub (self-reported, awards 0 XP)";
@@ -1996,12 +2076,56 @@ function buildAchievementCard(u) {
   return card;
 }
 
+function renderHunterPanel() {
+  const panel = document.getElementById("hunter-panel");
+  const missWrap = document.getElementById("hunter-missable-wrap");
+  const missRow = document.getElementById("hunter-missable-row");
+  const sugWrap = document.getElementById("hunter-suggested-wrap");
+  const sugRow = document.getElementById("hunter-suggested-row");
+  if (!panel || !missWrap || !missRow || !sugWrap || !sugRow) return;
+  const hs = state.achievements && state.achievements.hunter_summary;
+  const isSingleGame = /^\d+$/.test(state.achGameFilter);
+  if (!isSingleGame || !hs) {
+    panel.classList.add("hidden");
+    return;
+  }
+  const missables = Array.isArray(hs.missable_locked) ? hs.missable_locked : [];
+  const suggested = Array.isArray(hs.suggested_next) ? hs.suggested_next : [];
+  if (missables.length === 0 && suggested.length === 0) {
+    panel.classList.add("hidden");
+    return;
+  }
+  panel.classList.remove("hidden");
+  const findFull = (aid) => state.achCatalog.find((x) => x.achievement_id === aid) || null;
+  const makeChip = (item, extraCls) => {
+    const full = findFull(item.achievement_id);
+    const masked = full ? isHiddenMasked(full) : Boolean(item.is_hidden);
+    const lbl = masked ? hiddenPlaceholderTitle(full || item) : item.title;
+    const pctTxt = typeof item.rarity_percent === "number" ? ` · ${item.rarity_percent.toFixed(0)}%` : "";
+    const btn = el("button", `${lbl}${pctTxt}`, `hunter-chip${extraCls ? ` ${extraCls}` : ""}`);
+    btn.type = "button";
+    btn.addEventListener("click", () => {
+      if (full) openAchievementModal(full);
+    });
+    return btn;
+  };
+  missWrap.classList.toggle("hidden", missables.length === 0);
+  if (missables.length > 0) {
+    missRow.replaceChildren(...missables.slice(0, 6).map((m) => makeChip(m, "hunter-chip-missable")));
+  }
+  sugWrap.classList.toggle("hidden", suggested.length === 0);
+  if (suggested.length > 0) {
+    sugRow.replaceChildren(...suggested.slice(0, 4).map((s) => makeChip(s, "")));
+  }
+}
+
 function renderAchievements() {
   const data = state.achievements;
   if (!data) return;
 
   renderGameHero();
   renderRunsBar();
+  renderHunterPanel();
   renderSidebarLibrary();
 
   const items = state.achCatalog;
@@ -2530,6 +2654,31 @@ function renderAchievementModal() {
     });
     footer.appendChild(runBtn);
   } else if (!isUnlocked && u.achievement_id) {
+    const huntBtn = el("button", u.hunting ? "Stop Hunting" : "Hunt Target", "btn");
+    huntBtn.type = "button";
+    huntBtn.addEventListener("click", async () => {
+      huntBtn.disabled = true;
+      const nextH = !Boolean(u.hunting);
+      try {
+        await postAction("/api/actions/toggle-hunting", {
+          achievement_id: u.achievement_id,
+          hunting: nextH,
+        });
+        u.hunting = nextH;
+        renderAchievementModal();
+        showToast(
+          nextH
+            ? `Added "${u.title}" to Currently Hunting.`
+            : `Removed "${u.title}" from Currently Hunting.`,
+          true
+        );
+        await refresh({ forceAchievements: true });
+      } catch (err) {
+        huntBtn.disabled = false;
+        showToast(err.message, false);
+      }
+    });
+    footer.appendChild(huntBtn);
     const unlockBtn = el("button", "Unlock (0 XP)", "btn");
     unlockBtn.type = "button";
     unlockBtn.addEventListener("click", async () => {
@@ -2728,6 +2877,7 @@ function applyUserSettings(s, { applySort = false } = {}) {
   if (!s || typeof s !== "object") return;
   state.settings = { ...state.settings, ...s };
   if (s.theme) applyTheme(s.theme);
+  if ("accent_color" in s) applyAccentColor(s.accent_color || "");
   if (applySort && s.default_ach_sort) {
     state.achSortFilter = s.default_ach_sort;
     const sortSel = document.getElementById("ach-sort-filter");
@@ -2748,10 +2898,12 @@ function applyUserSettings(s, { applySort = false } = {}) {
   setVal("set-notification-mode", state.settings.notification_mode || "desktop");
   setVal("set-notification-position", state.settings.notification_position || "bottom-right");
   setVal("set-sound-pack", state.settings.sound_pack || "classic");
+  setVal("set-discord-app-id", state.settings.discord_app_id || "");
   setChk("set-keep-spoilers", state.settings.keep_revealed_spoilers !== false);
   setChk("set-show-progress", state.settings.show_progress_bars !== false);
   setChk("set-sound-enabled", state.settings.sound_enabled !== false);
   setChk("set-combine-playtime", state.settings.combine_platform_playtime !== false);
+  setChk("set-discord-rpc-enabled", Boolean(state.settings.discord_rpc_enabled));
   renderSavedGameFolders();
 }
 
@@ -3286,6 +3438,116 @@ async function openFriendCompare(friendId) {
     renderFriendCompare();
   } catch (err) {
     showToast(err.message, false);
+  }
+}
+
+function renderAnalytics() {
+  const sec = document.getElementById("analytics-section");
+  const kpiWrap = document.getElementById("analytics-kpis");
+  const canvas = document.getElementById("analytics-monthly-canvas");
+  const devWrap = document.getElementById("analytics-device-bars");
+  if (!sec || !state.summary || !state.summary.analytics) return;
+  const an = state.summary.analytics;
+  const months = Array.isArray(an.monthly_unlocks) ? an.monthly_unlocks : [];
+  const devs = Array.isArray(an.by_device) ? an.by_device : [];
+  const hasAny = (an.started_games || 0) > 0 || devs.length > 0 || months.some((m) => m.unlocks > 0);
+  sec.classList.toggle("hidden", !hasAny);
+  if (!hasAny) return;
+
+  if (kpiWrap) {
+    const items = [
+      ["Avg Completion", `${Number(an.avg_completion_percent || 0).toFixed(1)}%`],
+      ["Current Streak", `${an.current_streak_days || 0}d`],
+      ["Best Streak", `${an.longest_streak_days || 0}d`],
+      ["Started / Mastered", `${an.started_games || 0} / ${an.completed_games || 0}`],
+    ];
+    kpiWrap.replaceChildren(
+      ...items.map(([k, v]) => {
+        const box = el("div", null, "recap-kpi");
+        box.appendChild(el("div", k, "recap-kpi-label"));
+        box.appendChild(el("div", v, "recap-kpi-val"));
+        return box;
+      })
+    );
+  }
+
+  if (canvas && months.length > 0) {
+    const ctx = canvas.getContext("2d");
+    if (ctx) {
+      const cs = getComputedStyle(document.documentElement);
+      const bg = (cs.getPropertyValue("--bg") || "#0b0f17").trim();
+      const accent = (cs.getPropertyValue("--accent") || "#4fa3ff").trim();
+      const good = (cs.getPropertyValue("--good") || "#34d399").trim();
+      const muted = (cs.getPropertyValue("--muted") || "#8e9db5").trim();
+      const line = (cs.getPropertyValue("--line") || "#243045").trim();
+      const w = canvas.width;
+      const h = canvas.height;
+      ctx.fillStyle = bg;
+      ctx.fillRect(0, 0, w, h);
+
+      const maxVal = Math.max(1, ...months.map((m) => m.unlocks || 0));
+      const padL = 16;
+      const padR = 16;
+      const padT = 22;
+      const padB = 28;
+      const plotW = w - padL - padR;
+      const plotH = h - padT - padB;
+      const step = plotW / months.length;
+      const barW = Math.max(12, step * 0.58);
+
+      ctx.strokeStyle = line;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(padL, padT + plotH);
+      ctx.lineTo(w - padR, padT + plotH);
+      ctx.stroke();
+
+      months.forEach((m, idx) => {
+        const val = m.unlocks || 0;
+        const bh = val > 0 ? Math.max(4, Math.round((val / maxVal) * plotH)) : 2;
+        const x = padL + idx * step + (step - barW) / 2;
+        const y = padT + plotH - bh;
+        ctx.fillStyle = (m.platinums || 0) > 0 ? good : (val > 0 ? accent : line);
+        ctx.fillRect(x, y, barW, bh);
+        if (val > 0) {
+          ctx.fillStyle = muted;
+          ctx.font = "600 10px Segoe UI, system-ui, sans-serif";
+          ctx.textAlign = "center";
+          ctx.fillText(String(val), x + barW / 2, y - 5);
+        }
+        ctx.fillStyle = muted;
+        ctx.font = "500 11px Segoe UI, system-ui, sans-serif";
+        ctx.textAlign = "center";
+        ctx.fillText(String(m.label || ""), x + barW / 2, h - 9);
+      });
+      ctx.textAlign = "left";
+    }
+  }
+
+  if (devWrap) {
+    if (devs.length === 0) {
+      devWrap.replaceChildren(el("p", "No device playtime recorded yet.", "small muted"));
+    } else {
+      const maxHrs = Math.max(1, ...devs.map((d) => Number(d.hours || 0)));
+      devWrap.replaceChildren(
+        ...devs.map((d) => {
+          const r = el("div", null, "device-bar-row");
+          const head = el("div", null, "device-bar-head");
+          head.appendChild(el("strong", d.device));
+          head.appendChild(
+            el("span", `${d.hours}h · ${(d.unlocks || 0).toLocaleString()} unlocks`, "muted")
+          );
+          r.appendChild(head);
+          const track = el("div", null, "progress-track");
+          const fill = el("div", null, "progress-fill");
+          const pct = Math.max(4, Math.min(100, Math.round((Number(d.hours || 0) / maxHrs) * 100)));
+          fill.style.width = `${pct}%`;
+          track.appendChild(fill);
+          r.appendChild(track);
+          return r;
+        })
+      );
+    }
   }
 }
 
@@ -3974,6 +4236,27 @@ function wireEvents() {
       applyTheme(e.target.value);
     });
   }
+  const setAccentInp = document.getElementById("set-accent-color");
+  for (const sw of document.querySelectorAll(".accent-swatch")) {
+    sw.addEventListener("click", () => {
+      const hex = sw.dataset.accentPreset || "";
+      state.settings.accent_color = hex;
+      applyAccentColor(hex);
+    });
+  }
+  if (setAccentInp) {
+    setAccentInp.addEventListener("input", (e) => {
+      state.settings.accent_color = e.target.value;
+      applyAccentColor(e.target.value);
+    });
+  }
+  const btnResetAccent = document.getElementById("btn-reset-accent");
+  if (btnResetAccent) {
+    btnResetAccent.addEventListener("click", () => {
+      state.settings.accent_color = "";
+      applyAccentColor("");
+    });
+  }
   document.getElementById("btn-export-card").addEventListener("click", exportTrophyCardPng);
   document.getElementById("btn-hero-sync-psn").addEventListener("click", async (e) => {
     if (!/^\d+$/.test(state.achGameFilter)) return;
@@ -4557,12 +4840,14 @@ function wireEvents() {
     btnRecapMonth.addEventListener("click", () => {
       state.recapPeriod = "month";
       renderRecapCard();
+  renderAnalytics();
     });
   }
   if (btnRecapYear) {
     btnRecapYear.addEventListener("click", () => {
       state.recapPeriod = "year";
       renderRecapCard();
+  renderAnalytics();
     });
   }
   if (btnExportRecap) {
@@ -4920,6 +5205,7 @@ function wireEvents() {
     const payload = {
       profile_name: String(document.getElementById("set-profile-name").value || "").trim(),
       theme: String(document.getElementById("set-theme").value || "dark-modern"),
+      accent_color: String((state.settings && state.settings.accent_color) || ""),
       date_format: String(document.getElementById("set-date-format").value || "dd/mm/yyyy"),
       default_ach_sort: String(document.getElementById("set-default-sort").value || "default"),
       notification_mode: String(document.getElementById("set-notification-mode").value || "desktop"),
@@ -4929,6 +5215,8 @@ function wireEvents() {
       sound_enabled: Boolean(document.getElementById("set-sound-enabled").checked),
       sound_pack: String((document.getElementById("set-sound-pack") && document.getElementById("set-sound-pack").value) || "classic"),
       combine_platform_playtime: Boolean(document.getElementById("set-combine-playtime").checked),
+      discord_rpc_enabled: Boolean(document.getElementById("set-discord-rpc-enabled") && document.getElementById("set-discord-rpc-enabled").checked),
+      discord_app_id: String((document.getElementById("set-discord-app-id") && document.getElementById("set-discord-app-id").value) || "").trim(),
     };
     try {
       const res = await postAction("/api/actions/save-settings", payload);
@@ -5652,6 +5940,8 @@ function wireEvents() {
 
 try {
   applyTheme(localStorage.getItem(THEME_STORAGE_KEY) || "dark-modern");
+  const savedAccent = localStorage.getItem(ACCENT_STORAGE_KEY) || "";
+  if (savedAccent) applyAccentColor(savedAccent);
 } catch {
   applyTheme("dark-modern");
 }

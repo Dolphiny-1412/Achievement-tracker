@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Mapping
@@ -29,12 +30,15 @@ VALID_ACH_SORTS = frozenset({"default", "recent", "rarity", "common", "grade", "
 VALID_NOTIFICATION_MODES = frozenset({"desktop", "web", "off"})
 VALID_NOTIFICATION_POSITIONS = frozenset({"bottom-right", "bottom-left", "top-right", "top-left"})
 VALID_SOUND_PACKS = frozenset({"classic", "playstation", "xbox", "retro", "soft"})
+_HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+_DISCORD_APP_ID_RE = re.compile(r"^\d{17,20}$")
 
 
 @dataclass(frozen=True)
 class UserSettings:
     profile_name: str = ""
     theme: str = "dark-modern"
+    accent_color: str = ""
     keep_revealed_spoilers: bool = True
     show_progress_bars: bool = True
     sound_enabled: bool = True
@@ -44,6 +48,8 @@ class UserSettings:
     default_ach_sort: str = "default"
     notification_mode: str = "desktop"
     notification_position: str = "bottom-right"
+    discord_rpc_enabled: bool = False
+    discord_app_id: str = ""
     game_folders: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
@@ -127,6 +133,26 @@ def _coerce_settings(updates: Mapping[str, Any], *, base: UserSettings) -> UserS
             raise ValueError(f"sound_pack must be one of {sorted(VALID_SOUND_PACKS)}")
         sound_pack = v
 
+    accent_color = base.accent_color
+    if "accent_color" in updates:
+        raw_ac = updates["accent_color"]
+        if raw_ac is None or (isinstance(raw_ac, str) and not raw_ac.strip()):
+            accent_color = ""
+        elif isinstance(raw_ac, str) and _HEX_COLOR_RE.match(raw_ac.strip()):
+            accent_color = raw_ac.strip().lower()
+        else:
+            raise ValueError("accent_color must be empty or a 6-digit hex color like #4fa3ff")
+
+    discord_app_id = base.discord_app_id
+    if "discord_app_id" in updates:
+        raw_did = updates["discord_app_id"]
+        if raw_did is None or (isinstance(raw_did, str) and not raw_did.strip()):
+            discord_app_id = ""
+        elif isinstance(raw_did, str) and _DISCORD_APP_ID_RE.match(raw_did.strip()):
+            discord_app_id = raw_did.strip()
+        else:
+            raise ValueError("discord_app_id must be empty or a 17–20 digit Discord Application ID")
+
     game_folders = base.game_folders
     if "game_folders" in updates:
         raw_gf = updates["game_folders"]
@@ -147,6 +173,7 @@ def _coerce_settings(updates: Mapping[str, Any], *, base: UserSettings) -> UserS
     return UserSettings(
         profile_name=profile_name,
         theme=theme,
+        accent_color=accent_color,
         keep_revealed_spoilers=_bool_field("keep_revealed_spoilers", base.keep_revealed_spoilers),
         show_progress_bars=_bool_field("show_progress_bars", base.show_progress_bars),
         sound_enabled=_bool_field("sound_enabled", base.sound_enabled),
@@ -156,6 +183,8 @@ def _coerce_settings(updates: Mapping[str, Any], *, base: UserSettings) -> UserS
         default_ach_sort=default_ach_sort,
         notification_mode=notification_mode,
         notification_position=notification_position,
+        discord_rpc_enabled=_bool_field("discord_rpc_enabled", base.discord_rpc_enabled),
+        discord_app_id=discord_app_id,
         game_folders=game_folders,
     )
 

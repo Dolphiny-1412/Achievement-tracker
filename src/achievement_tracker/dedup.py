@@ -378,6 +378,10 @@ def deduplicate_catalog_rows(rows: Sequence[Mapping[str, Any]]) -> list[dict[str
             primary["pinned"] = any(bool(x.get("pinned")) for x in grp)
             pat = [str(x["pinned_at"]) for x in grp if x.get("pinned_at")]
             primary["pinned_at"] = max(pat) if pat else None
+        if "hunting" in primary:
+            primary["hunting"] = any(bool(x.get("hunting")) for x in grp)
+            hat = [str(x["hunting_at"]) for x in grp if x.get("hunting_at")]
+            primary["hunting_at"] = max(hat) if hat else None
 
         merged.append(primary)
     return merged
@@ -397,6 +401,7 @@ def load_deduplicated_achievements(
                a.group_id, a.group_name, a.is_dlc,
                a.source, a.platform, a.grade, a.rarity_percent, a.icon_path, a.icon_locked_path,
                a.is_hidden, a.missable, a.hint_tags, a.pinned, a.pinned_at,
+               a.hunting, a.hunting_at,
                u.unlocked_at, u.verification_level, u.origin
         FROM achievements a
         LEFT JOIN achievement_unlocks u ON u.achievement_id = a.id

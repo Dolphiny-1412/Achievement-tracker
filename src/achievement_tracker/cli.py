@@ -1137,6 +1137,83 @@ def _background_auto_sync_worker(db_path: Path, stop: threading.Event) -> None:
             break
 
 
+def _sync_discord_rpc(
+    conn: sqlite3.Connection,
+    data_dir: Path,
+    tracker: SessionTracker,
+    state: dict[str, Any],
+) -> None:
+    """Best-effort update of optional local Discord Rich Presence (disabled by default)."""
+    from .discord_rpc import DiscordActivity, DiscordIPCClient
+    from .presence import load_live_presence
+    from .settings import load_user_settings
+    from .timeutil import from_iso
+
+    now_mono = time.monotonic()
+    if now_mono < float(state.get("next_check", 0.0)):
+        return
+    state["next_check"] = now_mono + 5.0
+
+    us = load_user_settings(data_dir)
+    want_on = bool(us.discord_rpc_enabled and us.discord_app_id)
+    client: DiscordIPCClient | None = state.get("client")
+    if not want_on:
+        if client is not None:
+            client.close()
+            state["client"] = None
+        return
+    if client is None or client.client_id != us.discord_app_id:
+        if client is not None:
+            client.close()
+        client = DiscordIPCClient(us.discord_app_id)
+        state["client"] = client
+
+    activity: DiscordActivity | None = None
+    active_map = tracker.active_sessions
+    if active_map:
+        gid = next(iter(active_map.keys()))
+        sid = active_map[gid]
+        grow = conn.execute("SELECT name FROM games WHERE id = ?", (gid,)).fetchone()
+        srow = conn.execute("SELECT started_at FROM sessions WHERE id = ?", (sid,)).fetchone()
+        if grow is not None:
+            tot = int(conn.execute("SELECT COUNT(*) FROM achievements WHERE game_id = ?", (gid,)).fetchone()[0])
+            unl = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM achievement_unlocks u JOIN achievements a ON a.id = u.achievement_id WHERE a.game_id = ?",
+                    (gid,),
+                ).fetchone()[0]
+            )
+            epoch = None
+            if srow and srow["started_at"]:
+                try:
+                    epoch = int(from_iso(str(srow["started_at"])).timestamp())
+                except ValueError:
+                    epoch = None
+            activity = DiscordActivity(
+                game_name=str(grow["name"]),
+                device="PC",
+                unlocked=unl,
+                total=tot,
+                started_epoch=epoch,
+            )
+    else:
+        remotes = load_live_presence(data_dir)
+        if remotes:
+            rp = remotes[0]
+            epoch = None
+            try:
+                epoch = int(from_iso(rp.started_at).timestamp())
+            except ValueError:
+                epoch = None
+            activity = DiscordActivity(
+                game_name=rp.title,
+                device=rp.device,
+                started_epoch=epoch,
+                extra_status=rp.details,
+            )
+    client.set_activity(activity)
+
+
 def run_monitor(
     db_path: Path,
     provider: ProcessProvider,
@@ -1175,6 +1252,7 @@ def run_monitor(
         )
     conn = open_database(db_path)
     notify_cursor = to_iso(utc_now() - timedelta(milliseconds=1))
+    discord_state: dict[str, Any] = {"client": None, "next_check": 0.0}
     bg_thread: threading.Thread | None = None
     if not once and enable_watchers and "PYTEST_CURRENT_TEST" not in os.environ:
         bg_thread = threading.Thread(
@@ -1301,9 +1379,19 @@ def run_monitor(
                     )
                 except Exception as exc:
                     print(f"warning: notification dispatch error: {exc}", file=sys.stderr, flush=True)
+            if not once and "PYTEST_CURRENT_TEST" not in os.environ:
+                try:
+                    _sync_discord_rpc(conn, db_path.parent, tracker, discord_state)
+                except Exception:
+                    pass
             if once or stop.wait(interval):
                 break
     finally:
+        if discord_state.get("client") is not None:
+            try:
+                discord_state["client"].close()
+            except Exception:
+                pass
         conn.close()
 
 

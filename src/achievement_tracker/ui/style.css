@@ -2154,3 +2154,112 @@ tr:last-child td { border-bottom: none; }
   background: color-mix(in srgb, var(--accent) 14%, var(--surface-2));
   border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
 }
+.analytics-grid {
+  display: grid;
+  grid-template-columns: minmax(280px, 1.4fr) minmax(240px, 1fr);
+  gap: 16px;
+  margin-top: 12px;
+}
+@media (max-width: 820px) {
+  .analytics-grid {
+    grid-template-columns: 1fr;
+  }
+}
+.analytics-col {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.analytics-canvas {
+  width: 100%;
+  height: auto;
+  border-radius: 10px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+}
+.device-bar-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.device-bar-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 0.84rem;
+}
+.hunter-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+.hunter-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.hunter-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.hunter-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--line-bright);
+  background: var(--bg);
+  color: var(--text);
+  font-size: 0.8rem;
+  cursor: pointer;
+}
+.hunter-chip:hover {
+  border-color: var(--accent);
+}
+.hunter-chip-missable {
+  border-color: #f59e0b;
+  background: rgba(245, 158, 11, 0.12);
+}
+.hunting-badge {
+  background: color-mix(in srgb, var(--accent) 22%, transparent);
+  color: var(--accent);
+  border: 1px solid color-mix(in srgb, var(--accent) 55%, transparent);
+}
+.accent-swatch-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.accent-swatch {
+  width: 26px;
+  height: 26px;
+  border-radius: 999px;
+  border: 2px solid var(--line-bright);
+  cursor: pointer;
+  padding: 0;
+}
+.accent-swatch.active {
+  outline: 2px solid var(--text);
+  outline-offset: 2px;
+}
+.swatch-default { background: linear-gradient(135deg, #4fa3ff 50%, #3ee28a 50%); }
+.swatch-psblue { background: #0070d1; }
+.swatch-gold { background: #eab308; }
+.swatch-emerald { background: #10b981; }
+.swatch-crimson { background: #ef4444; }
+.swatch-violet { background: #a855f7; }
+.accent-color-input {
+  width: 34px;
+  height: 28px;
+  border: 1px solid var(--line-bright);
+  border-radius: 6px;
+  background: transparent;
+  padding: 1px;
+  cursor: pointer;
+}

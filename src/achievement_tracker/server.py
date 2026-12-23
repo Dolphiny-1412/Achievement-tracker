@@ -294,6 +294,7 @@ ACTION_ROUTES = frozenset(
         "/api/actions/toggle-achievement",
         "/api/actions/set-game-status",
         "/api/actions/toggle-pin",
+        "/api/actions/toggle-hunting",
         "/api/actions/add-appid-dir",
         "/api/actions/remove-appid-dir",
         "/api/actions/auto-find-appid-dirs",
@@ -607,6 +608,7 @@ def build_summary(
             "is_hidden": bool(r.get("is_hidden")),
             "missable": bool(r.get("missable")),
             "pinned": bool(r.get("pinned")),
+            "hunting": bool(r.get("hunting")),
         }
 
     recent_unlocks = []
@@ -622,6 +624,13 @@ def build_summary(
         reverse=True,
     )
     pinned_showcase = [_serialize_shelf_item(r) for r in pinned_raw[:MAX_PINNED_SHOWCASE]]
+
+    hunting_raw = [x for x in deduped if x.get("hunting") and not x.get("unlocked")]
+    hunting_raw.sort(
+        key=lambda x: (str(x.get("hunting_at") or ""), int(x["achievement_id"])),
+        reverse=True,
+    )
+    hunting_targets = [_serialize_shelf_item(r) for r in hunting_raw[:12]]
 
     grade_rank_shelf = {"platinum": 0, "gold": 1, "silver": 2, "bronze": 3}
     rarest_raw = [
@@ -1012,6 +1021,108 @@ def build_summary(
         "year": _build_period_recap(year_start, now.strftime("%Y")),
     }
 
+    # Profile Stats & Analytics (12-month bar chart, device breakdown, completion avg, streaks)
+    month_keys: list[tuple[str, str]] = []
+    cy, cm = now.year, now.month
+    for _ in range(12):
+        dt_m = now.replace(year=cy, month=cm, day=1)
+        month_keys.append((f"{cy:04d}-{cm:02d}", dt_m.strftime("%b")))
+        cm -= 1
+        if cm == 0:
+            cm = 12
+            cy -= 1
+    month_keys.reverse()
+    monthly_buckets = {k: {"month": k, "label": lbl, "unlocks": 0, "platinums": 0} for k, lbl in month_keys}
+    unlock_days: set[Any] = set()
+    for x in deduped:
+        if not x.get("unlocked") or not x.get("unlocked_at"):
+            continue
+        uat = str(x["unlocked_at"])
+        mk = uat[:7]
+        if mk in monthly_buckets:
+            monthly_buckets[mk]["unlocks"] += 1
+            if str(x.get("grade") or "").lower() == "platinum":
+                monthly_buckets[mk]["platinums"] += 1
+        try:
+            unlock_days.add(from_iso(uat).date())
+        except ValueError:
+            pass
+
+    sorted_days = sorted(unlock_days)
+    longest_streak = 0
+    run_len = 0
+    prev_day = None
+    for d in sorted_days:
+        if prev_day is not None and (d - prev_day).days == 1:
+            run_len += 1
+        else:
+            run_len = 1
+        if run_len > longest_streak:
+            longest_streak = run_len
+        prev_day = d
+    today_utc = now.date()
+    current_streak = 0
+    cursor_day = today_utc if today_utc in unlock_days else (today_utc - timedelta(days=1))
+    while cursor_day in unlock_days:
+        current_streak += 1
+        cursor_day = cursor_day - timedelta(days=1)
+
+    started_pcts = [
+        (g["unlock_count"] / g["achievement_total"]) * 100.0
+        for g in games
+        if g["category"] != "app"
+        and not g["hidden"]
+        and g["achievement_total"] > 0
+        and g["unlock_count"] > 0
+    ]
+    avg_comp = round(sum(started_pcts) / len(started_pcts), 1) if started_pcts else 0.0
+
+    dev_totals: dict[str, dict[str, Any]] = {}
+    dev_label_map = {
+        "pc": "PC",
+        "ps5": "PS5",
+        "ps4": "PS4",
+        "ps3": "PS3",
+        "psvita": "PS Vita",
+        "xbox": "Xbox",
+        "switch": "Switch",
+        "steam_deck": "Steam Deck",
+        "mobile": "Mobile",
+        "retro": "Retro",
+    }
+    for g in games:
+        if g["category"] == "app" or g["hidden"]:
+            continue
+        g_devs = g.get("devices") or ["pc"]
+        primary_dev = dev_label_map.get(str(g_devs[0]).lower(), str(g_devs[0]).upper())
+        dbuck = dev_totals.setdefault(primary_dev, {"device": primary_dev, "games": 0, "hours": 0.0, "unlocks": 0})
+        dbuck["games"] += 1
+        dbuck["hours"] += float(g.get("playtime_seconds") or 0.0) / 3600.0
+        dbuck["unlocks"] += int(g.get("unlock_count") or 0)
+    by_device = sorted(
+        [
+            {
+                "device": v["device"],
+                "games": v["games"],
+                "hours": round(v["hours"], 1),
+                "unlocks": v["unlocks"],
+            }
+            for v in dev_totals.values()
+            if v["hours"] > 0 or v["unlocks"] > 0
+        ],
+        key=lambda x: (-x["hours"], -x["unlocks"], x["device"]),
+    )[:6]
+
+    analytics = {
+        "monthly_unlocks": [monthly_buckets[k] for k, _ in month_keys],
+        "by_device": by_device,
+        "avg_completion_percent": avg_comp,
+        "started_games": len(started_pcts),
+        "completed_games": profile_score.completed_games,
+        "current_streak_days": current_streak,
+        "longest_streak_days": longest_streak,
+    }
+
     return {
         "generated_at": to_iso(now),
         "mode": "portable" if is_portable() else "installed",
@@ -1025,7 +1136,9 @@ def build_summary(
         "trophy_grades": trophy_grades,
         "profile_score": profile_score.to_dict(),
         "recap": recap,
+        "analytics": analytics,
         "pinned_showcase": pinned_showcase,
+        "hunting_targets": hunting_targets,
         "rarest_unlocks": rarest_unlocks,
         "closest_to_mastery": closest_to_mastery,
         "almost_platinum": almost_platinum,
@@ -1151,6 +1264,7 @@ def build_achievements(
                a.group_id, a.group_name, a.is_dlc,
                a.source, a.platform, a.grade, a.rarity_percent, a.icon_path, a.icon_locked_path,
                a.is_hidden, a.missable, a.hint_tags, a.pinned, a.pinned_at,
+               a.hunting, a.hunting_at,
                u.unlocked_at, u.verification_level, u.origin
         """
         + base_from
@@ -1202,6 +1316,8 @@ def build_achievements(
                 "hint_tiers_available": tiers_avail,
                 "pinned": bool(r["pinned"]),
                 "pinned_at": r["pinned_at"],
+                "hunting": bool(r["hunting"]),
+                "hunting_at": r["hunting_at"],
                 "unlocked": is_unlocked,
                 "unlocked_at": r["unlocked_at"],
                 "verification_level": r["verification_level"],
@@ -1508,6 +1624,7 @@ def build_achievements(
                 "hint_tags": r["hint_tags"],
                 "hint_tiers_available": r["hint_tiers_available"],
                 "pinned": bool(r.get("pinned")),
+                "hunting": bool(r.get("hunting")),
                 "unlocked": is_unlocked,
                 "unlocked_at": r["unlocked_at"],
                 "verification_level": r["verification_level"],
@@ -1549,10 +1666,48 @@ def build_achievements(
         progress.sort(key=lambda p: (bool(p["unlocked"]), -float(p["fraction"])))
         progress = progress[:60]
 
+    hunter_summary: dict[str, Any] | None = None
+    if game_id is not None:
+        locked_pool = [x for x in unified if not x.get("unlocked")]
+        if locked_pool:
+            def _hunter_brief(item: Mapping[str, Any]) -> dict[str, Any]:
+                return {
+                    "achievement_id": int(item["achievement_id"]),
+                    "title": item["title"],
+                    "is_hidden": bool(item.get("is_hidden")),
+                    "missable": bool(item.get("missable")),
+                    "hunting": bool(item.get("hunting")),
+                    "grade": item.get("grade"),
+                    "rarity_percent": item.get("rarity_percent"),
+                }
+
+            missable_locked = [_hunter_brief(x) for x in locked_pool if x.get("missable")]
+            hunting_locked = [_hunter_brief(x) for x in locked_pool if x.get("hunting")]
+            non_plat_locked = [
+                x for x in locked_pool if str(x.get("grade") or "").lower() != "platinum"
+            ]
+            grade_ease = {"bronze": 0, "silver": 1, "gold": 2, "platinum": 3}
+            non_plat_locked.sort(
+                key=lambda x: (
+                    0 if x.get("rarity_percent") is not None else 1,
+                    -(float(x["rarity_percent"]) if x.get("rarity_percent") is not None else -1.0),
+                    grade_ease.get(str(x.get("grade") or "").lower(), 2),
+                    1 if x.get("is_hidden") else 0,
+                    str(x.get("title") or "").casefold(),
+                )
+            )
+            hunter_summary = {
+                "locked_count": len(locked_pool),
+                "missable_locked": missable_locked[:12],
+                "hunting_locked": hunting_locked[:12],
+                "suggested_next": [_hunter_brief(x) for x in non_plat_locked[:5]],
+            }
+
     return {
         "counts_by_source": counts_by_source,
         "counts_by_grade": counts_by_grade,
         "groups": groups_summary,
+        "hunter_summary": hunter_summary,
         "catalog_total": catalog_total,
         "offset": offset,
         "has_more": (offset + len(catalog)) < catalog_total,
@@ -4414,6 +4569,41 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     self._send_json(
                         HTTPStatus.OK,
                         {"ok": True, "achievement_id": aid, "title": str(arow["title"]), "pinned": want_pin},
+                    )
+                    return
+                if route == "/api/actions/toggle-hunting":
+                    aid = _body_int(body, "achievement_id")
+                    if not isinstance(body.get("hunting"), bool):
+                        raise ValueError("hunting must be a boolean")
+                    want_hunt = bool(body["hunting"])
+                    arow = conn.execute(
+                        "SELECT id, title, hunting FROM achievements WHERE id = ?", (aid,)
+                    ).fetchone()
+                    if arow is None:
+                        raise UnknownAchievementError(f"no achievement with id {aid}")
+                    if want_hunt and not bool(arow["hunting"]):
+                        cur_count = int(
+                            conn.execute(
+                                """
+                                SELECT COUNT(*) FROM achievements a
+                                LEFT JOIN achievement_unlocks u ON u.achievement_id = a.id
+                                WHERE a.hunting = 1 AND u.achievement_id IS NULL
+                                """
+                            ).fetchone()[0]
+                        )
+                        if cur_count >= 12:
+                            raise ValueError(
+                                "hunting list is full (maximum 12 targets — remove one first)"
+                            )
+                    now_iso = to_iso(self.server.clock()) if want_hunt else None
+                    with transaction(conn):
+                        conn.execute(
+                            "UPDATE achievements SET hunting = ?, hunting_at = ? WHERE id = ?",
+                            (1 if want_hunt else 0, now_iso, aid),
+                        )
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {"ok": True, "achievement_id": aid, "title": str(arow["title"]), "hunting": want_hunt},
                     )
                     return
                 if route == "/api/actions/add-appid-dir":

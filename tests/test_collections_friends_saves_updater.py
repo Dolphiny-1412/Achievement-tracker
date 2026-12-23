@@ -353,7 +353,7 @@ def test_portable_updater_and_bundle_script(tmp_path: Path) -> None:
 
     new_data = bundle / "data"
     res = import_portable_data(old_root, new_data)
-    assert res.schema_version == 20
+    assert res.schema_version == 21
     assert res.configs_copied == 1
     assert res.icons_copied == 1
     assert not (new_data / "secrets.txt").exists()
@@ -512,4 +512,197 @@ def test_live_presence_device_formatting_and_psn_parser(tmp_path: Path) -> None:
         assert load_live_presence(tmp_path, now=later) == []
     finally:
         conn.close()
+
+
+def test_discord_rpc_framing_and_accent_settings(tmp_path: Path) -> None:
+    from achievement_tracker.discord_rpc import (
+        DiscordActivity,
+        decode_ipc_header,
+        encode_ipc_frame,
+    )
+
+    act_pc = DiscordActivity(game_name="Elden Ring", device="PC", unlocked=28, total=42, started_epoch=1700000000)
+    p_pc = act_pc.to_payload()
+    assert p_pc["details"] == "Playing Elden Ring"
+    assert p_pc["state"] == "28/42 Achievements (67%)"
+    assert p_pc["timestamps"]["start"] == 1700000000
+
+    act_ps5 = DiscordActivity(game_name="GTA VI", device="PS5", extra_status="Vice City")
+    p_ps5 = act_ps5.to_payload()
+    assert p_ps5["details"] == "Playing GTA VI on PS5"
+    assert p_ps5["state"] == "Vice City"
+
+    frame = encode_ipc_frame(1, {"cmd": "SET_ACTIVITY"})
+    op, length = decode_ipc_header(frame[:8])
+    assert op == 1
+    assert length == len(frame) - 8
+    assert json.loads(frame[8:].decode("utf-8")) == {"cmd": "SET_ACTIVITY"}
+
+    # Settings validation for accent_color + discord RPC
+    s = save_user_settings(
+        tmp_path,
+        {"accent_color": "#0070D1", "discord_rpc_enabled": True, "discord_app_id": "123456789012345678"},
+    )
+    assert s.accent_color == "#0070d1"
+    assert s.discord_rpc_enabled is True
+    assert s.discord_app_id == "123456789012345678"
+    with pytest.raises(ValueError):
+        save_user_settings(tmp_path, {"accent_color": "blue"})
+    with pytest.raises(ValueError):
+        save_user_settings(tmp_path, {"discord_app_id": "not-digits"})
+
+
+def test_minecraft_balatro_undertale_subnautica_save_parsers(tmp_path: Path, monkeypatch) -> None:
+    import zlib
+
+    from achievement_tracker.game_saves import (
+        parse_balatro_saves,
+        parse_minecraft_saves,
+        parse_subnautica_saves,
+        parse_undertale_saves,
+    )
+
+    # Minecraft Java JSON advancements + stats
+    mc_world = tmp_path / "appdata" / ".minecraft" / "saves" / "SurvivalWorld"
+    (mc_world / "advancements").mkdir(parents=True)
+    (mc_world / "stats").mkdir(parents=True)
+    (mc_world / "advancements" / "player-uuid.json").write_text(
+        json.dumps(
+            {
+                "minecraft:story/mine_diamond": {"done": True, "criteria": {"diamond": "2026-05-01 10:00:00 +0000"}},
+                "minecraft:end/kill_dragon": {"done": True, "criteria": {"killed_dragon": "2026-05-02 10:00:00 +0000"}},
+                "minecraft:recipes/misc/charcoal": {"done": True},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (mc_world / "stats" / "player-uuid.json").write_text(
+        json.dumps({"stats": {"minecraft:custom": {"minecraft:play_time": 72000}}}),
+        encoding="utf-8",
+    )
+    mc_items, mc_secs = parse_minecraft_saves([mc_world / "advancements" / "player-uuid.json"])
+    assert {i.title for i in mc_items} == {"Diamonds!", "Free the End"}
+    assert mc_secs == pytest.approx(3600.0)
+
+    # Balatro raw-DEFLATE Lua table
+    bal_dir = tmp_path / "appdata" / "Balatro" / "1"
+    bal_dir.mkdir(parents=True)
+    lua_txt = (
+        'return {["career_stats"]={["c_wins"]=2,["c_cards_played"]=3000},'
+        '["high_scores"]={["hand"]={["amt"]=1500000},["furthest_ante"]={["amt"]=9}}}'
+    )
+    comp = zlib.compressobj(wbits=-zlib.MAX_WBITS)
+    (bal_dir / "profile.jkr").write_bytes(comp.compress(lua_txt.encode("utf-8")) + comp.flush())
+    bal_items, _ = parse_balatro_saves([bal_dir / "profile.jkr"])
+    bal_done = {i.key for i in bal_items if i.achieved}
+    assert {"ante_up", "ante_upper", "heads_up", "card_player", "10k", "1000k"} <= bal_done
+
+    # Undertale plain INI
+    ut_dir = tmp_path / "localappdata" / "UNDERTALE"
+    ut_dir.mkdir(parents=True)
+    (ut_dir / "undertale.ini").write_text(
+        "[General]\nWon=1.000000\nBC=1.000000\nRoom=190.000000\nTime=54000.000000\n",
+        encoding="utf-8",
+    )
+    ut_items, ut_secs = parse_undertale_saves([ut_dir / "undertale.ini"])
+    assert {"ut_neutral", "ut_pacifist"} <= {i.key for i in ut_items if i.achieved}
+    assert ut_secs == pytest.approx(1800.0)
+
+    # Subnautica plain JSON
+    sub_dir = tmp_path / "sub_install" / "SNAppData" / "SavedGames" / "slot0000"
+    sub_dir.mkdir(parents=True)
+    (sub_dir / "gameinfo.json").write_text(
+        json.dumps({"gameTime": 4200.0, "storyGoals": ["Goal_Seamoth", "AuroraRadiationFixed"]}),
+        encoding="utf-8",
+    )
+    sub_items, sub_secs = parse_subnautica_saves([sub_dir / "gameinfo.json"])
+    assert {"sub_feet_wet", "sub_seamoth", "sub_aurora"} <= {i.key for i in sub_items if i.achieved}
+    assert sub_secs == pytest.approx(4200.0)
+
+    # End-to-end sync_known_game_saves
+    monkeypatch.setenv("APPDATA", str(tmp_path / "appdata"))
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "localappdata"))
+    conn = open_database(tmp_path / "tracker.db")
+    try:
+        add_game(conn, "Minecraft", clock=_fixed_clock)
+        g_bal = add_game(conn, "Balatro", clock=_fixed_clock)
+        set_external_id(conn, g_bal, "steam", "2379780", clock=_fixed_clock)
+        g_ut = add_game(conn, "Undertale", clock=_fixed_clock)
+        set_external_id(conn, g_ut, "steam", "391540", clock=_fixed_clock)
+        g_sub = add_game(conn, "Subnautica", clock=_fixed_clock)
+        set_external_id(conn, g_sub, "steam", "264710", clock=_fixed_clock)
+        add_executable(conn, g_sub, install_dir=str(tmp_path / "sub_install"), clock=_fixed_clock)
+
+        results = sync_known_game_saves(conn, clock=_fixed_clock)
+        assert {r.game_key for r in results} == {"minecraft", "balatro", "undertale", "subnautica"}
+        assert all(r.newly_unlocked >= 2 for r in results)
+    finally:
+        conn.close()
+
+
+def test_trophy_hunter_planner_and_analytics(tmp_path: Path) -> None:
+    from achievement_tracker.server import build_achievements
+
+    db_path = tmp_path / "tracker.db"
+    conn = open_database(db_path)
+    try:
+        gid = _seed_game_with_achievements(conn, "Sekiro", total=6, unlocked=2, steam_appid="814380")
+        # Flag one locked achievement as missable
+        locked_rows = conn.execute(
+            """
+            SELECT a.id FROM achievements a
+            LEFT JOIN achievement_unlocks u ON u.achievement_id = a.id
+            WHERE a.game_id = ? AND u.achievement_id IS NULL
+            ORDER BY a.id
+            """,
+            (gid,),
+        ).fetchall()
+        miss_aid = int(locked_rows[0]["id"])
+        conn.execute("UPDATE achievements SET missable = 1 WHERE id = ?", (miss_aid,))
+        conn.commit()
+    finally:
+        conn.close()
+
+    server = make_server(db_path, port=0)
+    port = server.server_address[1]
+    import threading
+
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        base = f"http://127.0.0.1:{port}"
+        csrf = json.loads(urllib.request.urlopen(f"{base}/api/csrf").read())["csrf_token"]
+        req = urllib.request.Request(
+            f"{base}/api/actions/toggle-hunting",
+            data=json.dumps({"achievement_id": miss_aid, "hunting": True}).encode("utf-8"),
+            headers={"Content-Type": "application/json", "X-CSRF-Token": csrf},
+            method="POST",
+        )
+        res = json.loads(urllib.request.urlopen(req).read())
+        assert res["hunting"] is True
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    conn = open_database(db_path)
+    try:
+        ach_view = build_achievements(conn, game_id=gid)
+        hs = ach_view["hunter_summary"]
+        assert hs is not None
+        assert len(hs["missable_locked"]) == 1
+        assert hs["missable_locked"][0]["achievement_id"] == miss_aid
+        assert len(hs["hunting_locked"]) == 1
+        assert len(hs["suggested_next"]) >= 1
+
+        summary = build_summary(conn, clock=_fixed_clock)
+        assert len(summary["hunting_targets"]) == 1
+        assert summary["hunting_targets"][0]["achievement_id"] == miss_aid
+        an = summary["analytics"]
+        assert len(an["monthly_unlocks"]) == 12
+        assert an["started_games"] == 1
+        assert an["avg_completion_percent"] == pytest.approx(33.3, abs=0.2)
+        assert an["longest_streak_days"] >= 1
+    finally:
+        conn.close()
+
 
