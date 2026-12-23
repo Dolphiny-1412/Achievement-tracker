@@ -28,6 +28,7 @@ VALID_DATE_FORMATS = frozenset({"dd/mm/yyyy", "mm/dd/yyyy", "yyyy-mm-dd"})
 VALID_ACH_SORTS = frozenset({"default", "recent", "rarity", "common", "grade", "title", "locked"})
 VALID_NOTIFICATION_MODES = frozenset({"desktop", "web", "off"})
 VALID_NOTIFICATION_POSITIONS = frozenset({"bottom-right", "bottom-left", "top-right", "top-left"})
+VALID_SOUND_PACKS = frozenset({"classic", "playstation", "xbox", "retro", "soft"})
 
 
 @dataclass(frozen=True)
@@ -37,6 +38,7 @@ class UserSettings:
     keep_revealed_spoilers: bool = True
     show_progress_bars: bool = True
     sound_enabled: bool = True
+    sound_pack: str = "classic"
     date_format: str = "dd/mm/yyyy"
     combine_platform_playtime: bool = True
     default_ach_sort: str = "default"
@@ -118,6 +120,13 @@ def _coerce_settings(updates: Mapping[str, Any], *, base: UserSettings) -> UserS
             raise ValueError(f"notification_position must be one of {sorted(VALID_NOTIFICATION_POSITIONS)}")
         notification_position = v
 
+    sound_pack = base.sound_pack
+    if "sound_pack" in updates:
+        v = str(updates["sound_pack"] or "").strip().lower()
+        if v not in VALID_SOUND_PACKS:
+            raise ValueError(f"sound_pack must be one of {sorted(VALID_SOUND_PACKS)}")
+        sound_pack = v
+
     game_folders = base.game_folders
     if "game_folders" in updates:
         raw_gf = updates["game_folders"]
@@ -141,6 +150,7 @@ def _coerce_settings(updates: Mapping[str, Any], *, base: UserSettings) -> UserS
         keep_revealed_spoilers=_bool_field("keep_revealed_spoilers", base.keep_revealed_spoilers),
         show_progress_bars=_bool_field("show_progress_bars", base.show_progress_bars),
         sound_enabled=_bool_field("sound_enabled", base.sound_enabled),
+        sound_pack=sound_pack,
         date_format=date_format,
         combine_platform_playtime=_bool_field("combine_platform_playtime", base.combine_platform_playtime),
         default_ach_sort=default_ach_sort,

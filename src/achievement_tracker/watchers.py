@@ -1679,6 +1679,66 @@ class LiveWatcherManager:
         hits.extend(self._poll_install_dirs(conn, forced_game_ids=forced, clock=clock))
         hits.extend(self._poll_file_watchers(conn, forced_game_ids=forced, clock=clock))
         hits.extend(self._poll_elden_ring(conn, forced_game_ids=forced, clock=clock))
+        hits.extend(self._poll_known_game_saves(conn, forced_game_ids=forced, clock=clock))
+        return hits
+
+    def _poll_known_game_saves(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        forced_game_ids: set[int] | None = None,
+        clock: Clock,
+    ) -> list[LiveWatchHit]:
+        if "PYTEST_CURRENT_TEST" in os.environ:
+            return []
+        from .game_saves import (
+            _find_game_id,
+            discover_celeste_saves,
+            discover_cuphead_saves,
+            discover_stardew_saves,
+            discover_vampire_survivors_saves,
+            sync_known_game_saves,
+        )
+
+        specs = (
+            ("stardew_valley", "413150", "Stardew Valley", lambda: discover_stardew_saves()),
+            ("vampire_survivors", "1794680", "Vampire Survivors", lambda: discover_vampire_survivors_saves()),
+            ("cuphead", "268910", "Cuphead", lambda: discover_cuphead_saves()),
+            ("celeste", "504230", "Celeste", lambda: discover_celeste_saves(conn)),
+        )
+        hits: list[LiveWatchHit] = []
+        for gkey, appid, title, disc_fn in specs:
+            gid = _find_game_id(conn, appid, title)
+            if gid is None:
+                continue
+            files = disc_fn()
+            if not files:
+                continue
+            forced = bool(forced_game_ids and gid in forced_game_ids)
+            changed = False
+            for sf in files:
+                try:
+                    k = f"gamesave:{gkey}:{str(sf.resolve()).casefold()}"
+                except OSError:
+                    k = f"gamesave:{gkey}:{str(sf).casefold()}"
+                if self._has_changed(k, sf, force=forced):
+                    changed = True
+            if not changed:
+                continue
+            try:
+                for res in sync_known_game_saves(conn, game_id=gid, clock=clock):
+                    if res.newly_unlocked > 0:
+                        row = conn.execute("SELECT name FROM games WHERE id = ?", (gid,)).fetchone()
+                        hits.append(
+                            LiveWatchHit(
+                                source=f"{gkey}_save",
+                                game_id=gid,
+                                game_name=str(row["name"]) if row else title,
+                                newly_unlocked=res.newly_unlocked,
+                            )
+                        )
+            except (OSError, sqlite3.Error):
+                continue
         return hits
 
     def _poll_elden_ring(

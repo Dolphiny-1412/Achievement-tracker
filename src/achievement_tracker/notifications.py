@@ -133,11 +133,89 @@ _CHIME_PATTERNS: dict[str, tuple[tuple[float, float, float, float], ...]] = {
 }
 
 
-@lru_cache(maxsize=8)
-def synthesize_trophy_chime_wav(grade: str | None) -> bytes:
-    """Synthesize a clean 16-bit mono PCM WAV chime for the given trophy grade."""
+# Distinct chime packs (each supports standard/bronze/silver/gold/platinum)
+_PACK_WAVEFORM: dict[str, str] = {
+    "classic": "bell",
+    "playstation": "crystal",
+    "xbox": "warm",
+    "retro": "square",
+    "soft": "sine",
+}
+_PACK_PATTERNS: dict[str, dict[str, tuple[tuple[float, float, float, float], ...]]] = {
+    "classic": _CHIME_PATTERNS,
+    "playstation": {
+        # Crisp bright high crystal ding / rising harmonic shimmer
+        "standard": ((0.00, 0.14, 1046.50, 0.42), (0.07, 0.40, 1567.98, 0.50)),
+        "bronze": ((0.00, 0.14, 1046.50, 0.44), (0.07, 0.42, 1567.98, 0.52)),
+        "silver": ((0.00, 0.12, 1046.50, 0.42), (0.07, 0.16, 1318.51, 0.46), (0.14, 0.45, 1975.53, 0.52)),
+        "gold": ((0.00, 0.12, 1174.66, 0.42), (0.07, 0.16, 1479.98, 0.46), (0.14, 0.18, 1760.00, 0.50), (0.22, 0.52, 2349.32, 0.52)),
+        "platinum": (
+            (0.00, 0.14, 1046.50, 0.40),
+            (0.06, 0.16, 1318.51, 0.42),
+            (0.12, 0.18, 1567.98, 0.44),
+            (0.18, 0.22, 2093.00, 0.48),
+            (0.28, 0.72, 2637.02, 0.48),
+            (0.28, 0.72, 2093.00, 0.34),
+            (0.28, 0.72, 1567.98, 0.26),
+        ),
+    },
+    "xbox": {
+        # Warm, round pop-chime inspired by classic console achievement pops
+        "standard": ((0.00, 0.12, 440.00, 0.48), (0.09, 0.28, 659.25, 0.54)),
+        "bronze": ((0.00, 0.11, 440.00, 0.48), (0.08, 0.14, 554.37, 0.50), (0.15, 0.32, 659.25, 0.54)),
+        "silver": ((0.00, 0.11, 493.88, 0.46), (0.08, 0.14, 622.25, 0.48), (0.15, 0.38, 739.99, 0.54)),
+        "gold": ((0.00, 0.11, 523.25, 0.46), (0.08, 0.14, 659.25, 0.48), (0.16, 0.18, 783.99, 0.50), (0.24, 0.46, 1046.50, 0.56)),
+        "platinum": (
+            (0.00, 0.14, 392.00, 0.42),
+            (0.08, 0.16, 523.25, 0.46),
+            (0.16, 0.18, 659.25, 0.48),
+            (0.24, 0.22, 783.99, 0.50),
+            (0.34, 0.75, 1046.50, 0.54),
+            (0.34, 0.75, 523.25, 0.36),
+        ),
+    },
+    "retro": {
+        # Crisp 8-bit chiptune arpeggios
+        "standard": ((0.00, 0.08, 523.25, 0.36), (0.08, 0.08, 659.25, 0.36), (0.16, 0.18, 783.99, 0.38)),
+        "bronze": ((0.00, 0.07, 523.25, 0.36), (0.07, 0.07, 659.25, 0.36), (0.14, 0.20, 783.99, 0.38)),
+        "silver": ((0.00, 0.07, 587.33, 0.36), (0.07, 0.07, 739.99, 0.36), (0.14, 0.07, 880.00, 0.36), (0.21, 0.22, 1174.66, 0.38)),
+        "gold": ((0.00, 0.06, 659.25, 0.36), (0.06, 0.06, 783.99, 0.36), (0.12, 0.06, 1046.50, 0.36), (0.18, 0.06, 1318.51, 0.36), (0.24, 0.26, 1567.98, 0.38)),
+        "platinum": (
+            (0.00, 0.06, 523.25, 0.34),
+            (0.06, 0.06, 659.25, 0.34),
+            (0.12, 0.06, 783.99, 0.34),
+            (0.18, 0.06, 1046.50, 0.34),
+            (0.24, 0.06, 1318.51, 0.34),
+            (0.30, 0.06, 1567.98, 0.34),
+            (0.36, 0.42, 2093.00, 0.38),
+        ),
+    },
+    "soft": {
+        # Gentle low-volume minimal sine chimes
+        "standard": ((0.00, 0.22, 440.00, 0.28), (0.14, 0.34, 587.33, 0.30)),
+        "bronze": ((0.00, 0.22, 440.00, 0.28), (0.14, 0.36, 587.33, 0.30)),
+        "silver": ((0.00, 0.20, 493.88, 0.28), (0.12, 0.24, 659.25, 0.30), (0.24, 0.40, 783.99, 0.32)),
+        "gold": ((0.00, 0.20, 523.25, 0.28), (0.12, 0.24, 659.25, 0.30), (0.24, 0.46, 880.00, 0.32)),
+        "platinum": (
+            (0.00, 0.24, 440.00, 0.26),
+            (0.12, 0.26, 554.37, 0.28),
+            (0.24, 0.28, 659.25, 0.28),
+            (0.36, 0.68, 880.00, 0.32),
+        ),
+    },
+}
+
+
+@lru_cache(maxsize=40)
+def synthesize_trophy_chime_wav(grade: str | None, pack: str = "classic") -> bytes:
+    """Synthesize a clean 16-bit mono PCM WAV chime for the given trophy grade & sound pack."""
+    pack_key = (pack or "classic").strip().lower()
+    if pack_key not in _PACK_PATTERNS:
+        pack_key = "classic"
+    patterns = _PACK_PATTERNS[pack_key]
+    wave_mode = _PACK_WAVEFORM.get(pack_key, "bell")
     key = (grade or "").strip().lower()
-    notes = _CHIME_PATTERNS.get(key, _CHIME_PATTERNS["standard"])
+    notes = patterns.get(key, patterns["standard"])
     total_sec = max(st + dur for st, dur, _, _ in notes) + 0.04
     total_samples = int(_SAMPLE_RATE * total_sec)
     mix = [0.0] * total_samples
@@ -145,15 +223,29 @@ def synthesize_trophy_chime_wav(grade: str | None) -> bytes:
     for start_s, dur_s, freq, vol in notes:
         i0 = int(start_s * _SAMPLE_RATE)
         n_samp = int(dur_s * _SAMPLE_RATE)
-        attack = max(1, int(0.012 * _SAMPLE_RATE))
+        attack = max(1, int((0.004 if wave_mode == "square" else 0.012) * _SAMPLE_RATE))
+        decay = 2.2 if wave_mode == "sine" else (4.2 if wave_mode == "crystal" else 3.0)
         for j in range(n_samp):
             idx = i0 + j
             if idx >= total_samples:
                 break
             t = j / _SAMPLE_RATE
-            env = (j / attack) if j < attack else math.exp(-3.0 * (j - attack) / max(1, n_samp))
-            # Gentle fundamental + soft 2nd harmonic for bell/chime warmth
-            sig = math.sin(two_pi * freq * t) + 0.25 * math.sin(two_pi * freq * 2.0 * t)
+            env = (j / attack) if j < attack else math.exp(-decay * (j - attack) / max(1, n_samp))
+            if wave_mode == "square":
+                s = math.sin(two_pi * freq * t)
+                sig = (0.75 if s >= 0 else -0.75) + 0.25 * math.sin(two_pi * freq * 2.0 * t)
+            elif wave_mode == "crystal":
+                sig = (
+                    math.sin(two_pi * freq * t)
+                    + 0.35 * math.sin(two_pi * freq * 2.0 * t)
+                    + 0.15 * math.sin(two_pi * freq * 3.0 * t)
+                )
+            elif wave_mode == "warm":
+                sig = math.sin(two_pi * freq * t) + 0.18 * math.sin(two_pi * freq * 0.5 * t)
+            elif wave_mode == "sine":
+                sig = math.sin(two_pi * freq * t)
+            else:
+                sig = math.sin(two_pi * freq * t) + 0.25 * math.sin(two_pi * freq * 2.0 * t)
             mix[idx] += sig * vol * env
 
     buf = io.BytesIO()
@@ -169,7 +261,13 @@ def synthesize_trophy_chime_wav(grade: str | None) -> bytes:
     return buf.getvalue()
 
 
-def play_trophy_chime(grade: str | None, *, sound_enabled: bool = True, blocking: bool = False) -> bool:
+def play_trophy_chime(
+    grade: str | None,
+    *,
+    sound_enabled: bool = True,
+    sound_pack: str = "classic",
+    blocking: bool = False,
+) -> bool:
     """Play the native tiered trophy chime on Windows via stdlib ``winsound``.
 
     Python's ``winsound`` forbids combining ``SND_MEMORY`` with ``SND_ASYNC``,
@@ -181,7 +279,7 @@ def play_trophy_chime(grade: str | None, *, sound_enabled: bool = True, blocking
     try:
         import winsound  # type: ignore[import-not-found]
 
-        wav_data = synthesize_trophy_chime_wav(grade)
+        wav_data = synthesize_trophy_chime_wav(grade, pack=sound_pack)
         if blocking:
             winsound.PlaySound(wav_data, winsound.SND_MEMORY)
             return True
@@ -409,6 +507,7 @@ def _show_win32_overlay_popup(
     item: UnlockNotification,
     *,
     play_chime: bool = True,
+    sound_pack: str = "classic",
     hold_ms: int | None = None,
     position: str = "bottom-right",
 ) -> bool:
@@ -707,7 +806,7 @@ def _show_win32_overlay_popup(
         user32.ShowWindow(hwnd, SW_SHOWNOACTIVATE)
         user32.UpdateWindow(hwnd)
         if play_chime:
-            play_trophy_chime(grade, sound_enabled=True)
+            play_trophy_chime(grade, sound_enabled=True, sound_pack=sound_pack)
         user32.SetTimer(hwnd, 1, tick_ms, None)
         msg = wintypes.MSG()
         while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
@@ -743,18 +842,19 @@ class WindowsOverlayNotifier:
         self._worker_lock = threading.Lock()
         self._worker_started = False
 
-    def _read_prefs(self) -> tuple[str, bool, str]:
+    def _read_prefs(self) -> tuple[str, bool, str, str]:
         if self._data_dir is None:
-            return "desktop", self._play_chime, "bottom-right"
+            return "desktop", self._play_chime, "bottom-right", "classic"
         try:
             s = load_user_settings(self._data_dir)
             return (
                 s.notification_mode,
                 bool(self._play_chime and s.sound_enabled),
                 s.notification_position,
+                s.sound_pack,
             )
         except OSError:
-            return "desktop", self._play_chime, "bottom-right"
+            return "desktop", self._play_chime, "bottom-right", "classic"
 
     def _sound_is_enabled(self) -> bool:
         return self._read_prefs()[1]
@@ -763,9 +863,11 @@ class WindowsOverlayNotifier:
         while True:
             item = self._queue.get()
             try:
-                mode, sound_on, pos = self._read_prefs()
+                mode, sound_on, pos, spack = self._read_prefs()
                 if mode == "desktop":
-                    _show_win32_overlay_popup(item, play_chime=sound_on, position=pos)
+                    _show_win32_overlay_popup(
+                        item, play_chime=sound_on, sound_pack=spack, position=pos
+                    )
             except Exception:
                 pass
             finally:
@@ -781,9 +883,11 @@ class WindowsOverlayNotifier:
     def notify(self, item: UnlockNotification) -> bool:
         if sys.platform != "win32":
             return False
-        mode, sound_on, pos = self._read_prefs()
+        mode, sound_on, pos, spack = self._read_prefs()
         if not self._async:
-            return _show_win32_overlay_popup(item, play_chime=sound_on, position=pos)
+            return _show_win32_overlay_popup(
+                item, play_chime=sound_on, sound_pack=spack, position=pos
+            )
         if mode != "desktop":
             return False
         self._ensure_worker()

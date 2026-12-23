@@ -22,7 +22,7 @@ import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 
-from .backup import backup_database
+from .backup import BackupError, backup_database, restore_database
 from .icons import is_safe_cached_relpath
 from .paths import PORTABLE_FLAG_NAME
 
@@ -81,6 +81,37 @@ Else
     cmd = "pythonw -m achievement_tracker tray --with-connector"
 End If
 sh.Run cmd, 0, False
+"""
+
+_UPDATE_BAT = """@echo off
+setlocal
+set "ROOT=%~dp0"
+if "%ROOT:~-1%"=="\\" set "ROOT=%ROOT:~0,-1%"
+set "ACHIEVEMENT_TRACKER_APP_DIR=%ROOT%"
+set "PYTHONPATH=%ROOT%\\app"
+
+echo ============================================================
+echo   Achievement Tracker - Import Data From Older Version
+echo ============================================================
+echo.
+echo Pick your PREVIOUS Achievement Tracker folder in the window
+echo that opens (or drag-and-drop your old folder onto this file).
+echo Your games, achievements, playtime, icons, and settings will
+echo be safely copied and upgraded into this new version.
+echo.
+
+if exist "%ROOT%\\runtime\\python.exe" (
+    "%ROOT%\\runtime\\python.exe" -m achievement_tracker import-portable-data %*
+) else (
+    where py >nul 2>nul
+    if %errorlevel%==0 (
+        py -3 -m achievement_tracker import-portable-data %*
+    ) else (
+        python -m achievement_tracker import-portable-data %*
+    )
+)
+echo.
+pause
 """
 
 _PORTABLE_README = """Universal Portable Achievement Tracker (Portable Bundle)
@@ -250,6 +281,7 @@ def build_portable_bundle(
     )
     (out / "Launch Achievement Tracker.bat").write_text(_LAUNCH_BAT, encoding="utf-8", newline="\r\n")
     (out / "Launch in System Tray.vbs").write_text(_TRAY_VBS, encoding="utf-8", newline="\r\n")
+    (out / "Update From Older Version.bat").write_text(_UPDATE_BAT, encoding="utf-8", newline="\r\n")
     (out / "achievement-tracker.bat").write_text(_CLI_BAT, encoding="utf-8", newline="\r\n")
     (out / "PORTABLE-README.txt").write_text(_PORTABLE_README, encoding="utf-8", newline="\r\n")
 
@@ -290,4 +322,78 @@ def build_portable_bundle(
         icons_copied=icons_copied,
         zip_path=zip_path,
         zip_sha256=zip_sha256,
+    )
+
+
+_SAFE_CONFIG_FILES: tuple[str, ...] = (
+    "settings.json",
+    "plugins.json",
+    "watchers.json",
+    "psn_lookup.json",
+    "valorant_state.json",
+    "hoyolab_zzz_state.json",
+    "account_profiles.json",
+)
+
+
+@dataclass(frozen=True)
+class PortableImportSummary:
+    source_data_dir: Path
+    target_data_dir: Path
+    schema_version: int
+    configs_copied: int
+    icons_copied: int
+
+
+def import_portable_data(
+    source_folder: str | Path,
+    target_data_dir: str | Path,
+) -> PortableImportSummary:
+    """Safely migrate an older Achievement Tracker folder's DB, configs, and icons into ``target_data_dir``.
+
+    Accepts either an older portable root folder (containing ``data/tracker.db``)
+    or a ``data`` directory directly (containing ``tracker.db``). Never copies
+    secrets or credentials, verifies SQLite integrity, and auto-migrates older schemas.
+    """
+    raw_src = Path(source_folder).expanduser().resolve()
+    if not raw_src.is_dir():
+        raise PortableBuildError(f"selected folder does not exist: {raw_src}")
+
+    if (raw_src / "tracker.db").is_file():
+        src_data = raw_src
+    elif (raw_src / "data" / "tracker.db").is_file():
+        src_data = raw_src / "data"
+    else:
+        raise PortableBuildError(
+            f"no tracker.db found in {raw_src} or {raw_src / 'data'} — pick your previous Achievement Tracker folder"
+        )
+
+    dst_data = Path(target_data_dir).resolve()
+    if src_data == dst_data:
+        raise PortableBuildError("source and destination data folders are the same folder")
+    dst_data.mkdir(parents=True, exist_ok=True)
+
+    try:
+        res = restore_database(
+            src_data / "tracker.db",
+            dst_data / "tracker.db",
+            safety_backup=(dst_data / "tracker.db").is_file(),
+        )
+    except BackupError as exc:
+        raise PortableBuildError(f"database migration failed: {exc}") from exc
+
+    configs_copied = 0
+    for fn in _SAFE_CONFIG_FILES:
+        src_cfg = src_data / fn
+        if src_cfg.is_file():
+            shutil.copy2(src_cfg, dst_data / fn)
+            configs_copied += 1
+
+    icons_copied = _copy_icons(src_data / "cache" / "icons", dst_data / "cache" / "icons")
+    return PortableImportSummary(
+        source_data_dir=src_data,
+        target_data_dir=dst_data,
+        schema_version=res.schema_version,
+        configs_copied=configs_copied,
+        icons_copied=icons_copied,
     )

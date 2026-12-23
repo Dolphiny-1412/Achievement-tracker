@@ -355,9 +355,21 @@ def merge_games(conn: sqlite3.Connection, source_id: int, target_id: int) -> Mer
             conn.execute("DELETE FROM game_platform_playtime WHERE game_id = ?", (source_id,))
         except sqlite3.OperationalError:
             pass
-        # Preserve Replay Runs (schema v19+)
+        # Preserve Replay Runs (schema v19+) and Custom Collections (schema v20+)
         try:
             conn.execute("UPDATE game_runs SET game_id = ? WHERE game_id = ?", (target_id, source_id))
+        except sqlite3.OperationalError:
+            pass
+        try:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO game_collection_items (collection_id, game_id, added_at)
+                SELECT collection_id, ?, added_at
+                FROM game_collection_items WHERE game_id = ?
+                """,
+                (target_id, source_id),
+            )
+            conn.execute("DELETE FROM game_collection_items WHERE game_id = ?", (source_id,))
         except sqlite3.OperationalError:
             pass
 

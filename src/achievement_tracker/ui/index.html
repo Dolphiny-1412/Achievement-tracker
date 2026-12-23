@@ -78,6 +78,9 @@
               <option value="on_hold">On Hold</option>
               <option value="dropped">Dropped</option>
             </select>
+            <select id="lib-collection-filter" class="input compact-select" aria-label="Filter library by custom collection">
+              <option value="all">All collections</option>
+            </select>
           </div>
         </details>
 
@@ -149,6 +152,14 @@
           <div id="pinned-showcase" class="recent-grid"></div>
         </section>
 
+        <section id="almost-plat-section" class="hidden">
+          <div class="section-head">
+            <h2>Almost Platinum (1–5 Left)</h2>
+            <span class="muted small">Quickest completions in your library</span>
+          </div>
+          <div id="almost-platinum-grid" class="mastery-grid"></div>
+        </section>
+
         <section id="mastery-section" class="hidden">
           <div class="section-head">
             <h2>Closest to 100% Mastery</h2>
@@ -171,6 +182,22 @@
             <button type="button" id="btn-view-all-unlocks" class="btn small-btn">View all</button>
           </div>
           <div id="recent-unlocks" class="recent-grid"></div>
+        </section>
+
+        <section id="friends-section" class="panel-glass">
+          <div class="section-head">
+            <div>
+              <h2 class="compact-title">Compare With Friends</h2>
+              <p class="muted small">Share a lightweight Profile Snapshot file (zero passwords or tokens) to compare mutual games, Platinums, and XP side-by-side.</p>
+            </div>
+            <div class="filters">
+              <button type="button" id="btn-export-profile-snapshot" class="btn small-btn primary">Export My Profile</button>
+              <button type="button" id="btn-import-friend-snapshot" class="btn small-btn">Import Friend's Profile</button>
+              <input type="file" id="friend-snapshot-file" class="hidden" accept=".json,application/json" aria-label="Import friend profile snapshot JSON">
+            </div>
+          </div>
+          <div id="friends-list" class="friends-chip-row"></div>
+          <div id="friend-compare-view" class="friend-compare-view hidden"></div>
         </section>
 
         <section id="recap-section" class="panel-glass hidden">
@@ -260,6 +287,12 @@
                 <div id="game-hero-devices" class="pill-group" role="group" aria-label="Consoles and devices played on"></div>
                 <button type="button" id="btn-hero-devices-done" class="btn btn-tiny">Done</button>
               </div>
+              <div id="hero-collections-editor" class="hero-devices-row hidden">
+                <span class="small muted">Collections:</span>
+                <div id="game-hero-collections" class="pill-group" role="group" aria-label="Custom collections for this game"></div>
+                <button type="button" id="btn-hero-new-collection" class="btn btn-tiny">+ New</button>
+                <button type="button" id="btn-hero-collections-done" class="btn btn-tiny">Done</button>
+              </div>
               <div id="game-hero-hoyolab" class="hero-hoyolab hidden" aria-label="HoYoLAB Battle Chronicle summary">
                 <div class="hero-hoyolab-head">
                   <span id="game-hero-hoyolab-title" class="small"><strong>HoYoLAB Battle Chronicle</strong></span>
@@ -289,8 +322,11 @@
                 <button type="button" id="btn-hero-start-run" class="menu-item" role="menuitem">Start Replay Run</button>
                 <div class="menu-divider" role="separator"></div>
                 <button type="button" id="btn-hero-edit-devices" class="menu-item" role="menuitem">Edit Played Devices</button>
+                <button type="button" id="btn-hero-collections" class="menu-item" role="menuitem">Collections...</button>
                 <button type="button" id="btn-hero-set-icon" class="menu-item" role="menuitem">Change Cover</button>
                 <button type="button" id="btn-hero-use-sidebar-icon" class="menu-item hidden" role="menuitem">Use Sidebar Icon as Cover</button>
+                <button type="button" id="btn-hero-set-banner" class="menu-item" role="menuitem">Change Hero Banner</button>
+                <button type="button" id="btn-hero-clear-banner" class="menu-item hidden" role="menuitem">Clear Hero Banner</button>
                 <button type="button" id="btn-hero-merge-game" class="menu-item" role="menuitem">Merge Duplicate...</button>
                 <button type="button" id="btn-hero-unlink-match" class="menu-item hidden" role="menuitem">Wrong Match? Unlink Store</button>
                 <button type="button" id="btn-hero-category" class="menu-item" role="menuitem">Mark as App</button>
@@ -298,6 +334,7 @@
               </div>
             </details>
             <input type="file" id="hero-icon-file" class="hidden" accept="image/png,image/jpeg,image/webp,image/gif" aria-label="Choose custom cover icon">
+            <input type="file" id="hero-banner-file" class="hidden" accept="image/png,image/jpeg,image/webp,image/gif" aria-label="Choose custom hero banner">
           </div>
         </section>
 
@@ -477,6 +514,7 @@
             <p class="muted small">Save a safe backup copy of your profile or automatically move non-game launchers into Apps.</p>
             <div class="stack">
               <button type="button" id="btn-backup" class="btn primary">Back Up My Data</button>
+              <button type="button" id="btn-import-old-data" class="btn">Import From Older Version...</button>
               <button type="button" id="btn-classify-apps" class="btn">Separate Launchers &amp; Apps</button>
               <p id="backup-info" class="muted small"></p>
             </div>
@@ -907,6 +945,18 @@
                     <strong>Play unlock sounds</strong>
                     <span class="small muted setting-desc">Plays Bronze, Silver, Gold, and Platinum chimes on live unlocks.</span>
                   </span>
+                </label>
+                <label>Notification sound pack
+                  <div class="filters">
+                    <select id="set-sound-pack" name="sound_pack" class="input">
+                      <option value="classic">Classic Bell</option>
+                      <option value="playstation">PlayStation-Style Crystal</option>
+                      <option value="xbox">Xbox-Style Warm Pop</option>
+                      <option value="retro">Retro 8-bit Chiptune</option>
+                      <option value="soft">Soft Minimal Chime</option>
+                    </select>
+                    <button type="button" id="btn-preview-sound-pack" class="btn small-btn">Preview</button>
+                  </div>
                 </label>
                 <label class="setting-toggle">
                   <input type="checkbox" id="set-combine-playtime" name="combine_platform_playtime" checked>

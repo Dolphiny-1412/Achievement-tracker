@@ -109,7 +109,11 @@ const state = {
   libFilter: "all",
   libDeviceFilter: "all",
   libStatusFilter: "all",
+  libCollectionFilter: "all",
   gamesShown: GAMES_PAGE_SIZE,
+  friends: [],
+  selectedFriendId: null,
+  friendCompare: null,
   achGameFilter: "all",
   achPlatformFilter: "all",
   achSourceFilter: "all",
@@ -132,6 +136,7 @@ const state = {
     keep_revealed_spoilers: true,
     show_progress_bars: true,
     sound_enabled: true,
+    sound_pack: "classic",
     date_format: "dd/mm/yyyy",
     combine_platform_playtime: true,
     default_ach_sort: "default",
@@ -216,22 +221,32 @@ function showToast(message, ok) {
   }, 6000);
 }
 
-function playUnlockSound(grade) {
-  if (state.settings && state.settings.sound_enabled === false) return;
+function playUnlockSound(grade, packOverride) {
+  if (!packOverride && state.settings && state.settings.sound_enabled === false) return;
   try {
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
     if (!AudioCtx) return;
     const ctx = new AudioCtx();
     const now = ctx.currentTime;
     const g = String(grade || "").toLowerCase();
+    const pack = String(packOverride || (state.settings && state.settings.sound_pack) || "classic").toLowerCase();
+    const packProfiles = {
+      classic: { wave: null, pitch: 1.0, vol: 1.0 },
+      playstation: { wave: "sine", pitch: 1.26, vol: 0.95 },
+      xbox: { wave: "sine", pitch: 0.84, vol: 1.1 },
+      retro: { wave: "square", pitch: 1.12, vol: 0.45 },
+      soft: { wave: "sine", pitch: 0.92, vol: 0.6 },
+    };
+    const prof = packProfiles[pack] || packProfiles.classic;
 
     const tone = (freq, start, dur, vol, type = "triangle", attack = 0.015) => {
       const osc = ctx.createOscillator();
       const gain = ctx.createGain();
-      osc.type = type;
-      osc.frequency.setValueAtTime(freq, now + start);
+      osc.type = prof.wave || type;
+      osc.frequency.setValueAtTime(freq * prof.pitch, now + start);
+      const scaledVol = Math.max(0.0002, vol * prof.vol);
       gain.gain.setValueAtTime(0.0001, now + start);
-      gain.gain.exponentialRampToValueAtTime(vol, now + start + attack);
+      gain.gain.exponentialRampToValueAtTime(scaledVol, now + start + attack);
       gain.gain.exponentialRampToValueAtTime(0.0001, now + start + dur);
       osc.connect(gain);
       gain.connect(ctx.destination);
@@ -680,6 +695,7 @@ function updateSidebarFilterSummary() {
   if (state.gameSort !== "recent") active += 1;
   if (state.libDeviceFilter !== "all") active += 1;
   if (state.libStatusFilter !== "all") active += 1;
+  if (state.libCollectionFilter !== "all") active += 1;
   sum.textContent = active > 0 ? `Sort & Filter (${active})` : "Sort & Filter";
   sum.classList.toggle("has-active", active > 0);
 }
@@ -699,6 +715,24 @@ function updateAchMoreFiltersSummary() {
 function renderSidebarLibrary() {
   const summary = state.summary;
   if (!summary) return;
+
+  const colSel = document.getElementById("lib-collection-filter");
+  if (colSel) {
+    const cols = Array.isArray(summary.collections) ? summary.collections : [];
+    const colOpts = [(() => { const o = el("option", "All collections"); o.value = "all"; return o; })()];
+    for (const c of cols) {
+      const cnt = Array.isArray(c.game_ids) ? c.game_ids.length : 0;
+      const o = el("option", `${c.name} (${cnt})`);
+      o.value = String(c.id);
+      colOpts.push(o);
+    }
+    colSel.replaceChildren(...colOpts);
+    if (state.libCollectionFilter !== "all" && !cols.some((c) => String(c.id) === state.libCollectionFilter)) {
+      state.libCollectionFilter = "all";
+    }
+    colSel.value = state.libCollectionFilter;
+  }
+
   updateSidebarFilterSummary();
 
   const hiddenChip = document.getElementById("chip-lib-hidden");
@@ -731,6 +765,10 @@ function renderSidebarLibrary() {
       }
     }
     if (state.libStatusFilter !== "all" && (g.status || "") !== state.libStatusFilter) return false;
+    if (state.libCollectionFilter !== "all") {
+      const cids = Array.isArray(g.collection_ids) ? g.collection_ids : [];
+      if (!cids.includes(Number(state.libCollectionFilter))) return false;
+    }
     if (state.libFilter === "steam") return (g.platforms || []).includes("steam");
     if (state.libFilter === "psn") return (g.platforms || []).includes("psn");
     if (state.libFilter === "played") return (g.playtime_seconds || 0) > 0 || (g.unlock_count || 0) > 0;
@@ -978,6 +1016,45 @@ function renderOverview() {
     );
   }
 
+  // Almost Platinum (1-5 Left) shelf
+  const almostPlat = summary.almost_platinum || [];
+  const almostSec = document.getElementById("almost-plat-section");
+  if (almostSec) {
+    almostSec.classList.toggle("hidden", almostPlat.length === 0);
+    if (almostPlat.length > 0) {
+      document.getElementById("almost-platinum-grid").replaceChildren(
+        ...almostPlat.map((m) => {
+          const card = el("button", null, "mastery-card");
+          card.type = "button";
+          const head = el("div", null, "mastery-head");
+          head.appendChild(makeGameIconNode(m.icon, m.name, false));
+          const info = el("div", null, "ach-body");
+          info.appendChild(el("div", m.name, "recent-title"));
+          info.appendChild(
+            el(
+              "div",
+              `Only ${m.remaining} ${m.remaining === 1 ? "trophy" : "trophies"} left for Platinum!`,
+              "small muted"
+            )
+          );
+          head.appendChild(info);
+          card.appendChild(head);
+          const metaRow = el("div", null, "mastery-meta");
+          metaRow.appendChild(el("span", `${m.unlock_count} / ${m.achievement_total} unlocked`));
+          metaRow.appendChild(el("span", `${m.completion_percent}%`, "muted"));
+          card.appendChild(metaRow);
+          const track = el("div", null, "progress-track");
+          const fill = el("div", null, "progress-fill done");
+          fill.style.width = `${Math.min(100, Math.round(m.completion_percent))}%`;
+          track.appendChild(fill);
+          card.appendChild(track);
+          card.addEventListener("click", () => openGameAchievements(m.id));
+          return card;
+        })
+      );
+    }
+  }
+
   // Closest to 100% Mastery shelf
   const mastery = summary.closest_to_mastery || [];
   const masterySec = document.getElementById("mastery-section");
@@ -1146,6 +1223,10 @@ function renderGameHero() {
     const canUseSide = Boolean(game.sidebar_icon && game.sidebar_icon !== game.icon);
     useSideIconBtn.classList.toggle("hidden", !canUseSide);
   }
+  const clearBannerBtn = document.getElementById("btn-hero-clear-banner");
+  if (clearBannerBtn) {
+    clearBannerBtn.classList.toggle("hidden", !Boolean(game.hero_icon));
+  }
 
   const statsWrap = document.getElementById("game-hero-stats");
   const statItem = (label, val) => {
@@ -1232,6 +1313,64 @@ function renderGameHero() {
         return btn;
       })
     );
+  }
+
+  const colWrap = document.getElementById("game-hero-collections");
+  if (colWrap) {
+    const allCols = Array.isArray(state.summary && state.summary.collections)
+      ? state.summary.collections
+      : [];
+    const activeColIds = new Set(Array.isArray(game.collection_ids) ? game.collection_ids : []);
+    if (allCols.length === 0) {
+      colWrap.replaceChildren(el("span", "No collections yet — click + New to create one.", "small muted"));
+    } else {
+      colWrap.replaceChildren(
+        ...allCols.map((c) => {
+          const isOn = activeColIds.has(c.id);
+          const btn = el("button", null, `chip col-chip${isOn ? " active" : ""}`);
+          btn.type = "button";
+          btn.title = isOn ? `Remove "${game.name}" from ${c.name}` : `Add "${game.name}" to ${c.name}`;
+          btn.appendChild(document.createTextNode(c.name));
+          const delX = el("span", "×", "muted");
+          delX.title = `Delete "${c.name}" collection`;
+          delX.addEventListener("click", async (ev) => {
+            ev.stopPropagation();
+            if (!window.confirm(`Delete collection "${c.name}"? Your games will NOT be deleted.`)) return;
+            try {
+              await postAction("/api/actions/delete-collection", { collection_id: c.id });
+              showToast(`Deleted collection "${c.name}".`, true);
+              await refresh();
+            } catch (err) {
+              showToast(err.message, false);
+            }
+          });
+          btn.appendChild(delX);
+          btn.addEventListener("click", async () => {
+            btn.disabled = true;
+            const next = new Set(activeColIds);
+            if (isOn) next.delete(c.id);
+            else next.add(c.id);
+            try {
+              await postAction("/api/actions/set-game-collections", {
+                game_id: game.id,
+                collection_ids: Array.from(next),
+              });
+              showToast(
+                isOn
+                  ? `Removed "${game.name}" from "${c.name}".`
+                  : `Added "${game.name}" to "${c.name}".`,
+                true
+              );
+              await refresh();
+            } catch (err) {
+              btn.disabled = false;
+              showToast(err.message, false);
+            }
+          });
+          return btn;
+        })
+      );
+    }
   }
 
   const hoyoBox = document.getElementById("game-hero-hoyolab");
@@ -2288,6 +2427,10 @@ function renderAchievementModal() {
   // Footer action buttons
   const footer = document.getElementById("ach-modal-actions");
   footer.replaceChildren();
+  const run = activeReplayRun();
+  const modalIsUnlocked = run
+    ? (run.unlocked_ids || []).includes(u.achievement_id)
+    : isUnlocked;
   if (u.game_id !== null && u.game_id !== undefined && String(u.game_id) !== state.achGameFilter) {
     const goBtn = el("button", "View Game", "btn");
     goBtn.type = "button";
@@ -2299,16 +2442,14 @@ function renderAchievementModal() {
     footer.appendChild(goBtn);
   }
   if (run && u.achievement_id) {
-    const act = el("div", null, "ach-actions");
-    const runBtn = el("button", isUnlocked ? "Undo in Run" : "Re-Unlock", `btn btn-tiny${isUnlocked ? "" : " primary"}`);
+    const runBtn = el("button", modalIsUnlocked ? "Undo in Run" : "Re-Unlock", `btn${modalIsUnlocked ? "" : " primary"}`);
     runBtn.type = "button";
-    runBtn.title = isUnlocked
+    runBtn.title = modalIsUnlocked
       ? `Undo this achievement in ${run.name} (never touches All-Time unlocks)`
       : `Re-unlock this achievement in ${run.name} (never duplicates XP or changes All-Time unlocks)`;
-    runBtn.addEventListener("click", async (e) => {
-      e.stopPropagation();
+    runBtn.addEventListener("click", async () => {
       runBtn.disabled = true;
-      const nextUn = !isUnlocked;
+      const nextUn = !modalIsUnlocked;
       try {
         const res = await postAction("/api/actions/toggle-run-unlock", {
           run_id: run.id,
@@ -2356,13 +2497,13 @@ function renderAchievementModal() {
         renderRunsBar();
         renderGameHero();
         renderAchievements();
+        renderAchievementModal();
       } catch (err) {
         runBtn.disabled = false;
         showToast(err.message, false);
       }
     });
-    act.appendChild(runBtn);
-    body.appendChild(act);
+    footer.appendChild(runBtn);
   } else if (!isUnlocked && u.achievement_id) {
     const unlockBtn = el("button", "Unlock (0 XP)", "btn");
     unlockBtn.type = "button";
@@ -2493,6 +2634,8 @@ function openGameAchievements(gameId) {
   }
   const devEditor = document.getElementById("hero-devices-editor");
   if (devEditor) devEditor.classList.add("hidden");
+  const colEditor = document.getElementById("hero-collections-editor");
+  if (colEditor) colEditor.classList.add("hidden");
   const moreMenu = document.getElementById("hero-more-menu");
   if (moreMenu) moreMenu.open = false;
   state.achGameFilter = String(gameId);
@@ -2579,6 +2722,7 @@ function applyUserSettings(s, { applySort = false } = {}) {
   setVal("set-default-sort", state.settings.default_ach_sort || "default");
   setVal("set-notification-mode", state.settings.notification_mode || "desktop");
   setVal("set-notification-position", state.settings.notification_position || "bottom-right");
+  setVal("set-sound-pack", state.settings.sound_pack || "classic");
   setChk("set-keep-spoilers", state.settings.keep_revealed_spoilers !== false);
   setChk("set-show-progress", state.settings.show_progress_bars !== false);
   setChk("set-sound-enabled", state.settings.sound_enabled !== false);
@@ -2913,6 +3057,211 @@ function exportTrophyCardPng() {
     setTimeout(() => URL.revokeObjectURL(url), 1000);
     showToast("Downloaded offline Trophy Card PNG.", true);
   }, "image/png");
+}
+
+function renderFriendsList() {
+  const wrap = document.getElementById("friends-list");
+  if (!wrap) return;
+  const list = Array.isArray(state.friends) ? state.friends : [];
+  if (list.length === 0) {
+    wrap.replaceChildren(
+      el(
+        "span",
+        "No friends imported yet. Click Export My Profile to share yours, or Import Friend's Profile to compare.",
+        "small muted"
+      )
+    );
+    return;
+  }
+  wrap.replaceChildren(
+    ...list.map((f) => {
+      const isSel = state.selectedFriendId === f.id;
+      const btn = el(
+        "button",
+        `${f.display_name} · Lv.${f.level} · ${f.platinums} Plat`,
+        `friend-pill${isSel ? " active" : ""}`
+      );
+      btn.type = "button";
+      btn.addEventListener("click", () => {
+        if (state.selectedFriendId === f.id && state.friendCompare) {
+          state.selectedFriendId = null;
+          state.friendCompare = null;
+          renderFriendsList();
+          renderFriendCompare();
+        } else {
+          openFriendCompare(f.id);
+        }
+      });
+      return btn;
+    })
+  );
+}
+
+function renderFriendCompare() {
+  const box = document.getElementById("friend-compare-view");
+  if (!box) return;
+  const cmp = state.friendCompare;
+  if (!cmp) {
+    box.classList.add("hidden");
+    box.replaceChildren();
+    return;
+  }
+  box.classList.remove("hidden");
+  const me = cmp.me || {};
+  const fr = cmp.friend || {};
+  const ms = cmp.mutual_summary || {};
+  const mutual = Array.isArray(cmp.mutual_games) ? cmp.mutual_games : [];
+
+  const nodes = [];
+  const head = el("div", null, "friend-compare-head");
+  const titleWrap = el("div", null);
+  titleWrap.appendChild(
+    el("strong", `${me.display_name || "You"} vs ${fr.display_name || "Friend"}`)
+  );
+  titleWrap.appendChild(
+    el(
+      "div",
+      `${ms.mutual_games_count || 0} mutual game(s) · You lead ${ms.me_leads || 0} · ${fr.display_name || "Friend"} leads ${ms.friend_leads || 0} · Tied ${ms.tied || 0}`,
+      "small muted"
+    )
+  );
+  head.appendChild(titleWrap);
+
+  const headBtns = el("div", null, "filters");
+  const delBtn = el("button", "Remove Friend", "btn btn-tiny");
+  delBtn.type = "button";
+  delBtn.addEventListener("click", async () => {
+    if (!window.confirm(`Remove "${fr.display_name}" from your comparison list?`)) return;
+    delBtn.disabled = true;
+    try {
+      await postAction("/api/actions/delete-friend", { friend_id: cmp.friend_id });
+      state.selectedFriendId = null;
+      state.friendCompare = null;
+      showToast(`Removed "${fr.display_name}".`, true);
+      await loadFriends();
+      renderFriendCompare();
+    } catch (err) {
+      delBtn.disabled = false;
+      showToast(err.message, false);
+    }
+  });
+  const closeBtn = el("button", "Close", "btn btn-tiny");
+  closeBtn.type = "button";
+  closeBtn.addEventListener("click", () => {
+    state.selectedFriendId = null;
+    state.friendCompare = null;
+    renderFriendsList();
+    renderFriendCompare();
+  });
+  headBtns.appendChild(delBtn);
+  headBtns.appendChild(closeBtn);
+  head.appendChild(headBtns);
+  nodes.push(head);
+
+  const grid = el("div", null, "friend-compare-grid");
+  const addStat = (label, myVal, frVal, myNum, frNum) => {
+    const card = el("div", null, "friend-stat-card");
+    card.appendChild(el("div", label, "small muted"));
+    const vals = el("div", null, "friend-stat-vals");
+    const myCls = myNum > frNum ? "leader-me" : "";
+    const frCls = frNum > myNum ? "leader-friend" : "";
+    vals.appendChild(el("span", `You: ${myVal}`, myCls));
+    vals.appendChild(el("span", `${fr.display_name || "Friend"}: ${frVal}`, frCls));
+    card.appendChild(vals);
+    grid.appendChild(card);
+  };
+  addStat("Level", `Lv.${me.level || 1}`, `Lv.${fr.level || 1}`, Number(me.level || 1), Number(fr.level || 1));
+  addStat(
+    "Total XP",
+    (me.total_xp || 0).toLocaleString(),
+    (fr.total_xp || 0).toLocaleString(),
+    Number(me.total_xp || 0),
+    Number(fr.total_xp || 0)
+  );
+  addStat(
+    "Platinums",
+    String(me.platinums || 0),
+    String(fr.platinums || 0),
+    Number(me.platinums || 0),
+    Number(fr.platinums || 0)
+  );
+  addStat(
+    "Unlocked",
+    (me.total_unlocked || 0).toLocaleString(),
+    (fr.total_unlocked || 0).toLocaleString(),
+    Number(me.total_unlocked || 0),
+    Number(fr.total_unlocked || 0)
+  );
+  addStat(
+    "Mastered Games",
+    String(me.completed_games || 0),
+    String(fr.completed_games || 0),
+    Number(me.completed_games || 0),
+    Number(fr.completed_games || 0)
+  );
+  nodes.push(grid);
+
+  if (mutual.length === 0) {
+    nodes.push(el("p", "No mutual games found yet between these two profiles.", "small muted"));
+  } else {
+    const tWrap = el("div", null, "table-wrap");
+    const tbl = document.createElement("table");
+    const thead = document.createElement("thead");
+    const htr = document.createElement("tr");
+    for (const h of ["Mutual Game", "You", fr.display_name || "Friend", "Leader"]) {
+      htr.appendChild(el("th", h));
+    }
+    thead.appendChild(htr);
+    tbl.appendChild(thead);
+    const tbody = document.createElement("tbody");
+    for (const g of mutual.slice(0, 60)) {
+      const myCell = el("span", `${g.my_unlocked}/${g.my_total} (${g.my_percent}%)${g.my_platinum ? " ★" : ""}`);
+      if (g.leader === "me") myCell.className = "leader-me";
+      const frCell = el("span", `${g.friend_unlocked}/${g.friend_total} (${g.friend_percent}%)${g.friend_platinum ? " ★" : ""}`);
+      if (g.leader === "friend") frCell.className = "leader-friend";
+      const leadTxt = g.leader === "me" ? "You" : g.leader === "friend" ? (fr.display_name || "Friend") : "Tied";
+      const leadCls = g.leader === "me" ? "badge src-platform_import" : g.leader === "friend" ? "badge grade-gold" : "badge muted";
+      const nameWrap = el("div", null);
+      nameWrap.appendChild(el("div", g.name));
+      const diffParts = [];
+      if (Array.isArray(g.only_me_sample) && g.only_me_sample.length > 0) {
+        diffParts.push(`Only you: ${g.only_me_sample.slice(0, 2).join(", ")}`);
+      }
+      if (Array.isArray(g.only_friend_sample) && g.only_friend_sample.length > 0) {
+        diffParts.push(`Only ${fr.display_name || "them"}: ${g.only_friend_sample.slice(0, 2).join(", ")}`);
+      }
+      if (diffParts.length > 0) {
+        nameWrap.appendChild(el("div", diffParts.join(" · "), "small muted"));
+      }
+      tbody.appendChild(row([nameWrap, myCell, frCell, el("span", leadTxt, leadCls)]));
+    }
+    tbl.appendChild(tbody);
+    tWrap.appendChild(tbl);
+    nodes.push(tWrap);
+  }
+  box.replaceChildren(...nodes);
+}
+
+async function loadFriends() {
+  try {
+    const data = await getJson("/api/friends");
+    state.friends = Array.isArray(data.friends) ? data.friends : [];
+    renderFriendsList();
+  } catch {
+    // Non-fatal if unavailable
+  }
+}
+
+async function openFriendCompare(friendId) {
+  try {
+    const cmp = await getJson(`/api/friends/${friendId}/compare`);
+    state.selectedFriendId = friendId;
+    state.friendCompare = cmp;
+    renderFriendsList();
+    renderFriendCompare();
+  } catch (err) {
+    showToast(err.message, false);
+  }
 }
 
 function renderRecapCard() {
@@ -3466,6 +3815,49 @@ function wireEvents() {
     });
   }
 
+  const btnHeroCols = document.getElementById("btn-hero-collections");
+  const colEditor = document.getElementById("hero-collections-editor");
+  if (btnHeroCols && colEditor) {
+    btnHeroCols.addEventListener("click", () => {
+      colEditor.classList.toggle("hidden");
+    });
+  }
+  const btnHeroColsDone = document.getElementById("btn-hero-collections-done");
+  if (btnHeroColsDone && colEditor) {
+    btnHeroColsDone.addEventListener("click", () => {
+      colEditor.classList.add("hidden");
+    });
+  }
+  const btnHeroNewCol = document.getElementById("btn-hero-new-collection");
+  if (btnHeroNewCol) {
+    btnHeroNewCol.addEventListener("click", async () => {
+      if (!/^\d+$/.test(state.achGameFilter)) return;
+      const gid = Number(state.achGameFilter);
+      const rawName = window.prompt(
+        "Create a new custom collection (e.g. Co-op, Soulsborne, Platinum Hunt):"
+      );
+      if (!rawName || !rawName.trim()) return;
+      try {
+        const res = await postAction("/api/actions/create-collection", {
+          name: rawName.trim(),
+        });
+        const newCol = res.collection;
+        const game = state.summary && state.summary.games.find((g) => g.id === gid);
+        const curIds = Array.isArray(game && game.collection_ids) ? game.collection_ids : [];
+        if (newCol && newCol.id) {
+          await postAction("/api/actions/set-game-collections", {
+            game_id: gid,
+            collection_ids: Array.from(new Set([...curIds, newCol.id])),
+          });
+        }
+        showToast(`Created collection "${newCol ? newCol.name : rawName.trim()}" and added this game.`, true);
+        await refresh();
+      } catch (err) {
+        showToast(err.message, false);
+      }
+    });
+  }
+
   const btnHeroSyncGame = document.getElementById("btn-hero-sync-game");
   if (btnHeroSyncGame) {
     btnHeroSyncGame.addEventListener("click", async () => {
@@ -3537,6 +3929,14 @@ function wireEvents() {
     state.gamesShown = GAMES_PAGE_SIZE;
     renderSidebarLibrary();
   });
+  const libColFilter = document.getElementById("lib-collection-filter");
+  if (libColFilter) {
+    libColFilter.addEventListener("change", (e) => {
+      state.libCollectionFilter = e.target.value;
+      state.gamesShown = GAMES_PAGE_SIZE;
+      renderSidebarLibrary();
+    });
+  }
   const themeSel = document.getElementById("theme-select");
   if (themeSel) {
     themeSel.addEventListener("change", (e) => {
@@ -3731,6 +4131,73 @@ function wireEvents() {
       inp.click();
     }
   });
+  const btnHeroSetBanner = document.getElementById("btn-hero-set-banner");
+  if (btnHeroSetBanner) {
+    btnHeroSetBanner.addEventListener("click", () => {
+      if (!/^\d+$/.test(state.achGameFilter)) return;
+      const inp = document.getElementById("hero-banner-file");
+      if (inp) {
+        inp.value = "";
+        inp.click();
+      }
+    });
+  }
+  const btnHeroClearBanner = document.getElementById("btn-hero-clear-banner");
+  if (btnHeroClearBanner) {
+    btnHeroClearBanner.addEventListener("click", async () => {
+      if (!/^\d+$/.test(state.achGameFilter)) return;
+      const gid = Number(state.achGameFilter);
+      btnHeroClearBanner.disabled = true;
+      try {
+        await postAction("/api/actions/set-game-icon", {
+          game_id: gid,
+          clear_hero: true,
+        });
+        showToast("Cleared custom hero banner.", true);
+        await refresh();
+      } catch (err) {
+        showToast(err.message, false);
+      } finally {
+        btnHeroClearBanner.disabled = false;
+      }
+    });
+  }
+  const heroBannerInput = document.getElementById("hero-banner-file");
+  if (heroBannerInput) {
+    heroBannerInput.addEventListener("change", (e) => {
+      if (!/^\d+$/.test(state.achGameFilter)) return;
+      const gid = Number(state.achGameFilter);
+      const input = e.currentTarget;
+      const file = input.files && input.files[0];
+      if (!file) return;
+      if (file.size > 2 * 1024 * 1024) {
+        showToast("Hero banner must be 2 MB or smaller (PNG, JPEG, WebP, or GIF).", false);
+        input.value = "";
+        return;
+      }
+      const reader = new FileReader();
+      reader.onload = async () => {
+        try {
+          await postAction("/api/actions/set-game-icon", {
+            game_id: gid,
+            target: "hero",
+            data_base64: String(reader.result || ""),
+          });
+          showToast("Updated custom hero banner.", true);
+          await refresh();
+        } catch (err) {
+          showToast(err.message, false);
+        } finally {
+          input.value = "";
+        }
+      };
+      reader.onerror = () => {
+        showToast("Could not read selected banner image.", false);
+        input.value = "";
+      };
+      reader.readAsDataURL(file);
+    });
+  }
   const btnHeroUseSideIcon = document.getElementById("btn-hero-use-sidebar-icon");
   if (btnHeroUseSideIcon) {
     btnHeroUseSideIcon.addEventListener("click", async () => {
@@ -4141,6 +4608,65 @@ function wireEvents() {
     fetchAchievements({ append: true }).catch((err) => showToast(err.message, false));
   });
 
+  const btnExportSnap = document.getElementById("btn-export-profile-snapshot");
+  if (btnExportSnap) {
+    btnExportSnap.addEventListener("click", async () => {
+      btnExportSnap.disabled = true;
+      try {
+        const snap = await getJson("/api/profile-snapshot");
+        const slug = String(snap.display_name || "player")
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, "-")
+          .replace(/^-|-$/g, "") || "player";
+        const blob = new Blob([JSON.stringify(snap, null, 2) + "\n"], { type: "application/json" });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = `${slug}-trophy-snapshot.json`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        showToast("Exported your Profile Snapshot — safe to share with friends (zero passwords or file paths).", true);
+      } catch (err) {
+        showToast(err.message, false);
+      } finally {
+        btnExportSnap.disabled = false;
+      }
+    });
+  }
+  const btnImportFriend = document.getElementById("btn-import-friend-snapshot");
+  const friendFileInp = document.getElementById("friend-snapshot-file");
+  if (btnImportFriend && friendFileInp) {
+    btnImportFriend.addEventListener("click", () => {
+      friendFileInp.value = "";
+      friendFileInp.click();
+    });
+    friendFileInp.addEventListener("change", async (e) => {
+      const input = e.currentTarget;
+      const file = input.files && input.files[0];
+      if (!file) return;
+      if (file.size > 2 * 1024 * 1024) {
+        showToast("Snapshot file must be 2 MB or smaller.", false);
+        input.value = "";
+        return;
+      }
+      try {
+        const text = await file.text();
+        const parsed = JSON.parse(text);
+        const res = await postAction("/api/actions/import-friend", { snapshot: parsed });
+        const fr = res.friend;
+        showToast(`Imported ${fr.display_name}'s profile (Lv.${fr.level}, ${fr.platinums} Platinums)!`, true);
+        await loadFriends();
+        await openFriendCompare(fr.id);
+      } catch (err) {
+        showToast(err.message, false);
+      } finally {
+        input.value = "";
+      }
+    });
+  }
+
   document.getElementById("btn-backup").addEventListener("click", async () => {
     try {
       const res = await postAction("/api/actions/backup", {});
@@ -4151,6 +4677,39 @@ function wireEvents() {
       showToast(err.message, false);
     }
   });
+
+  const btnImportOldData = document.getElementById("btn-import-old-data");
+  if (btnImportOldData) {
+    btnImportOldData.addEventListener("click", async () => {
+      const info = document.getElementById("backup-info");
+      btnImportOldData.disabled = true;
+      try {
+        const picked = await postAction("/api/actions/browse-folder", {
+          title: "Select your PREVIOUS Achievement Tracker folder (or its data folder)",
+        });
+        if (!picked || !picked.folder_path) return;
+        const ok = window.confirm(
+          `Import your games, achievements, settings, and cached icons from:\n${picked.folder_path}\n\nA safety backup of your current database will be saved first.`
+        );
+        if (!ok) return;
+        if (info) info.textContent = "Importing and upgrading your previous tracker data...";
+        const res = await postAction("/api/actions/import-old-data", {
+          source_folder: picked.folder_path,
+        });
+        const msg = `Imported previous data (schema v${res.schema_version}): ${res.configs_copied} config file(s) and ${res.icons_copied} cached icon(s) migrated!`;
+        if (info) info.textContent = msg;
+        showToast(msg, true);
+        await loadUserSettings({ applySort: true });
+        await loadFriends();
+        await refresh({ forceAchievements: true });
+      } catch (err) {
+        if (info) info.textContent = err.message;
+        showToast(err.message, false);
+      } finally {
+        btnImportOldData.disabled = false;
+      }
+    });
+  }
 
   const runLibraryScan = async (doAdd) => {
     const form = document.getElementById("form-scan-library");
@@ -4343,6 +4902,7 @@ function wireEvents() {
       keep_revealed_spoilers: Boolean(document.getElementById("set-keep-spoilers").checked),
       show_progress_bars: Boolean(document.getElementById("set-show-progress").checked),
       sound_enabled: Boolean(document.getElementById("set-sound-enabled").checked),
+      sound_pack: String((document.getElementById("set-sound-pack") && document.getElementById("set-sound-pack").value) || "classic"),
       combine_platform_playtime: Boolean(document.getElementById("set-combine-playtime").checked),
     };
     try {
@@ -4356,6 +4916,24 @@ function wireEvents() {
       showToast(err.message, false);
     }
   });
+
+  const btnPreviewSound = document.getElementById("btn-preview-sound-pack");
+  if (btnPreviewSound) {
+    btnPreviewSound.addEventListener("click", async () => {
+      const sel = document.getElementById("set-sound-pack");
+      const pack = String((sel && sel.value) || "classic");
+      const mode = String((document.getElementById("set-notification-mode") && document.getElementById("set-notification-mode").value) || "desktop");
+      if (mode === "web") {
+        playUnlockSound("gold", pack);
+      } else {
+        try {
+          await postAction("/api/actions/preview-sound", { grade: "gold", sound_pack: pack });
+        } catch {
+          playUnlockSound("gold", pack);
+        }
+      }
+    });
+  }
 
   document.getElementById("form-watch-file").addEventListener("submit", async (e) => {
     e.preventDefault();
@@ -5059,6 +5637,7 @@ loadUserSettings({ applySort: true }).then(() => {
   if (state.activeTab === "achievements") renderAchievements();
 });
 loadHoyolabZzzStatus();
+loadFriends();
 const initialGame = new URLSearchParams(window.location.search).get("game");
 if (initialGame && /^\d+$/.test(initialGame)) {
   state.achGameFilter = initialGame;

@@ -65,6 +65,22 @@ from .adapters.steam import (
 from .adapters.valorant import load_valorant_state, sync_valorant_matches
 from .backup import BackupError, backup_database, restore_database
 from .browser_auth import BrowserAuthError, interactive_browser_sign_in
+from .collections import (
+    CollectionError,
+    create_collection,
+    delete_collection,
+    list_collections,
+    set_game_collections,
+)
+from .friends import (
+    FriendSnapshotError,
+    compare_with_friend,
+    delete_friend_profile,
+    export_profile_snapshot,
+    import_friend_snapshot,
+    list_friend_profiles,
+)
+from .portable import PortableBuildError, import_portable_data
 from .credentials import (
     KNOWN_SECRETS,
     CredentialError,
@@ -100,6 +116,8 @@ from .discovery import (
 )
 from .game_icons import (
     cached_icon_aspect,
+    clear_game_hero,
+    save_custom_game_hero,
     save_custom_game_icon,
     sync_game_icons,
     use_sidebar_icon_as_cover,
@@ -291,6 +309,13 @@ ACTION_ROUTES = frozenset(
         "/api/actions/end-run",
         "/api/actions/delete-run",
         "/api/actions/toggle-run-unlock",
+        "/api/actions/create-collection",
+        "/api/actions/delete-collection",
+        "/api/actions/set-game-collections",
+        "/api/actions/import-friend",
+        "/api/actions/delete-friend",
+        "/api/actions/import-old-data",
+        "/api/actions/preview-sound",
     }
 )
 VALID_GAME_STATUSES = frozenset({"playing", "completed", "backlog", "on_hold", "dropped"})
@@ -789,6 +814,14 @@ def build_summary(
                     "last_seen_at": open_row["last_seen_at"],
                 }
             )
+    collections_list = list_collections(conn)
+    cids_by_game: dict[int, list[int]] = {}
+    for col in collections_list:
+        for member_gid in col.game_ids:
+            cids_by_game.setdefault(member_gid, []).append(col.id)
+    for g_item in games:
+        g_item["collection_ids"] = cids_by_game.get(int(g_item["id"]), [])
+
     closest_to_mastery = [
         {
             "id": g["id"],
@@ -812,6 +845,30 @@ def build_summary(
         key=lambda x: (-x["completion_percent"], x["remaining"], str(x["name"]).casefold())
     )
     closest_to_mastery = closest_to_mastery[:6]
+
+    almost_platinum = [
+        {
+            "id": g["id"],
+            "name": g["name"],
+            "icon": g["sidebar_icon"],
+            "icon_aspect": "square",
+            "unlock_count": g["unlock_count"],
+            "achievement_total": g["achievement_total"],
+            "remaining": g["achievement_total"] - g["unlock_count"],
+            "completion_percent": round((g["unlock_count"] / g["achievement_total"]) * 100.0, 1),
+            "platforms": g["platforms"],
+        }
+        for g in games
+        if g["category"] != "app"
+        and not g["hidden"]
+        and g["achievement_total"] >= 5
+        and 1 <= (g["achievement_total"] - g["unlock_count"]) <= 5
+        and g["unlock_count"] > 0
+    ]
+    almost_platinum.sort(
+        key=lambda x: (x["remaining"], -x["completion_percent"], str(x["name"]).casefold())
+    )
+    almost_platinum = almost_platinum[:6]
 
     def _build_period_recap(since_dt: datetime, label: str) -> dict[str, Any]:
         since_iso = to_iso(since_dt)
@@ -916,6 +973,16 @@ def build_summary(
         "pinned_showcase": pinned_showcase,
         "rarest_unlocks": rarest_unlocks,
         "closest_to_mastery": closest_to_mastery,
+        "almost_platinum": almost_platinum,
+        "collections": [
+            {
+                "id": c.id,
+                "name": c.name,
+                "color": c.color,
+                "game_ids": list(c.game_ids),
+            }
+            for c in collections_list
+        ],
         "recent_unlocks": recent_unlocks,
         "games": games,
         "playing_now": playing,
@@ -957,7 +1024,7 @@ def build_sessions(
 
 
 def _local_icon_route(relpath: str | None) -> str | None:
-    if not relpath or not is_safe_cached_relpath(relpath):
+    if not relpath or relpath == "none" or not is_safe_cached_relpath(relpath):
         return None
     return f"/api/icons/{relpath}"
 
@@ -1835,6 +1902,66 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     parts.query,
                 )
                 return
+        if route == "/api/collections":
+            self._api_read(
+                lambda conn, _q: {
+                    "collections": [
+                        {
+                            "id": c.id,
+                            "name": c.name,
+                            "color": c.color,
+                            "game_ids": list(c.game_ids),
+                        }
+                        for c in list_collections(conn)
+                    ]
+                },
+                parts.query,
+            )
+            return
+        if route == "/api/profile-snapshot":
+            self._api_read(
+                lambda conn, _q: export_profile_snapshot(
+                    conn, data_dir=self.server.db_path.parent, clock=self.server.clock
+                ),
+                parts.query,
+            )
+            return
+        if route == "/api/friends":
+            self._api_read(
+                lambda conn, _q: {
+                    "friends": [
+                        {
+                            "id": f.id,
+                            "display_name": f.display_name,
+                            "exported_at": f.exported_at,
+                            "level": f.level,
+                            "rank_title": f.rank_title,
+                            "total_xp": f.total_xp,
+                            "total_unlocked": f.total_unlocked,
+                            "platinums": f.platinums,
+                            "games_count": f.games_count,
+                            "imported_at": f.imported_at,
+                        }
+                        for f in list_friend_profiles(conn)
+                    ]
+                },
+                parts.query,
+            )
+            return
+        if route.startswith("/api/friends/") and route.endswith("/compare"):
+            middle = route[len("/api/friends/") : -len("/compare")]
+            if middle.isdigit():
+                fid = int(middle)
+                self._api_read(
+                    lambda conn, _q: compare_with_friend(
+                        conn,
+                        fid,
+                        data_dir=self.server.db_path.parent,
+                        clock=self.server.clock,
+                    ),
+                    parts.query,
+                )
+                return
         if route == "/api/csrf":
             self._send_json(HTTPStatus.OK, {"csrf_token": self.server.csrf_token})
             return
@@ -2090,7 +2217,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return
         if route == "/api/actions/import-hints":
             max_bytes = MAX_HINT_IMPORT_BODY_BYTES
-        elif route == "/api/actions/set-game-icon":
+        elif route in ("/api/actions/set-game-icon", "/api/actions/import-friend"):
             max_bytes = MAX_ICON_UPLOAD_BODY_BYTES
         else:
             max_bytes = MAX_ACTION_BODY_BYTES
@@ -2145,6 +2272,30 @@ class DashboardHandler(BaseHTTPRequestHandler):
                         "schema_version": res.schema_version,
                     },
                 )
+                return
+
+            if route == "/api/actions/import-old-data":
+                src_folder = _body_str(body, "source_folder")
+                res = import_portable_data(src_folder, self.server.db_path.parent)
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "ok": True,
+                        "source_data_dir": str(res.source_data_dir),
+                        "schema_version": res.schema_version,
+                        "configs_copied": res.configs_copied,
+                        "icons_copied": res.icons_copied,
+                    },
+                )
+                return
+
+            if route == "/api/actions/preview-sound":
+                grade = _body_opt_str(body, "grade") or "gold"
+                pack = _body_opt_str(body, "sound_pack") or load_user_settings(self.server.db_path.parent).sound_pack
+                from .notifications import play_trophy_chime
+
+                played = play_trophy_chime(grade, sound_enabled=True, sound_pack=pack)
+                self._send_json(HTTPStatus.OK, {"ok": True, "played": played, "sound_pack": pack})
                 return
 
             conn = open_database(self.server.db_path)
@@ -2589,6 +2740,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     grow = conn.execute("SELECT id FROM games WHERE id = ?", (raw_gid,)).fetchone()
                     if grow is None:
                         raise UnknownGameError(f"no game with id {raw_gid}")
+                    if bool(body.get("clear_hero")):
+                        clear_game_hero(conn, raw_gid)
+                        self._send_json(HTTPStatus.OK, {"ok": True, "hero_icon": None})
+                        return
                     if bool(body.get("use_sidebar_icon")):
                         rel = use_sidebar_icon_as_cover(
                             conn,
@@ -2604,6 +2759,16 @@ class DashboardHandler(BaseHTTPRequestHandler):
                         img_bytes = base64.b64decode(b64_raw, validate=True)
                     except (binascii.Error, ValueError) as exc:
                         raise ValueError("invalid base64 image payload") from exc
+                    target_slot = (_body_opt_str(body, "target") or "cover").lower()
+                    if target_slot == "hero":
+                        rel = save_custom_game_hero(
+                            conn,
+                            raw_gid,
+                            img_bytes,
+                            cache_dir=self.server.db_path.parent / "cache" / "icons",
+                        )
+                        self._send_json(HTTPStatus.OK, {"ok": True, "hero_icon": _local_icon_route(rel)})
+                        return
                     rel = save_custom_game_icon(
                         conn,
                         raw_gid,
@@ -3268,6 +3433,13 @@ class DashboardHandler(BaseHTTPRequestHandler):
                                 local_saves_new += er_res.newly_unlocked
                         except (OSError, sqlite3.Error):
                             pass
+                        try:
+                            from .game_saves import sync_known_game_saves
+
+                            for gs in sync_known_game_saves(conn, clock=self.server.clock):
+                                local_saves_new += gs.newly_unlocked
+                        except (OSError, sqlite3.Error):
+                            pass
 
                     # 1. Offline local Steam achievements (keyless)
                     steam_local_new = 0
@@ -3556,6 +3728,14 @@ class DashboardHandler(BaseHTTPRequestHandler):
                                 if er_res is not None and er_res.files_scanned > 0:
                                     save_files_synced += er_res.files_scanned
                                     newly_unlocked += er_res.newly_unlocked
+                        except (OSError, sqlite3.Error):
+                            pass
+                        try:
+                            from .game_saves import sync_known_game_saves
+
+                            for gs in sync_known_game_saves(conn, game_id=gid, clock=self.server.clock):
+                                save_files_synced += gs.files_scanned
+                                newly_unlocked += gs.newly_unlocked
                         except (OSError, sqlite3.Error):
                             pass
 
@@ -4543,6 +4723,65 @@ class DashboardHandler(BaseHTTPRequestHandler):
                             pass
                     self._send_json(HTTPStatus.OK, res)
                     return
+                if route == "/api/actions/create-collection":
+                    cname = _body_str(body, "name")
+                    ccolor = _body_opt_str(body, "color") or "accent"
+                    col = create_collection(conn, cname, color=ccolor, clock=self.server.clock)
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "collection": {
+                                "id": col.id,
+                                "name": col.name,
+                                "color": col.color,
+                                "game_ids": list(col.game_ids),
+                            },
+                        },
+                    )
+                    return
+                if route == "/api/actions/delete-collection":
+                    cid = _body_int(body, "collection_id")
+                    deleted_name = delete_collection(conn, cid)
+                    self._send_json(HTTPStatus.OK, {"ok": True, "deleted": deleted_name})
+                    return
+                if route == "/api/actions/set-game-collections":
+                    gid = _body_int(body, "game_id")
+                    raw_cids = body.get("collection_ids")
+                    if not isinstance(raw_cids, list) or not all(
+                        isinstance(x, int) and not isinstance(x, bool) for x in raw_cids
+                    ):
+                        raise ValueError("collection_ids must be a list of integers")
+                    saved_cids = set_game_collections(conn, gid, raw_cids, clock=self.server.clock)
+                    self._send_json(HTTPStatus.OK, {"ok": True, "game_id": gid, "collection_ids": saved_cids})
+                    return
+                if route == "/api/actions/import-friend":
+                    snap_payload = body.get("snapshot")
+                    if snap_payload is None:
+                        raise ValueError("snapshot is required")
+                    fp = import_friend_snapshot(conn, snap_payload, clock=self.server.clock)
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "friend": {
+                                "id": fp.id,
+                                "display_name": fp.display_name,
+                                "level": fp.level,
+                                "rank_title": fp.rank_title,
+                                "total_xp": fp.total_xp,
+                                "total_unlocked": fp.total_unlocked,
+                                "platinums": fp.platinums,
+                                "games_count": fp.games_count,
+                            },
+                        },
+                    )
+                    return
+                if route == "/api/actions/delete-friend":
+                    fid = _body_int(body, "friend_id")
+                    removed_name = delete_friend_profile(conn, fid)
+                    self._send_json(HTTPStatus.OK, {"ok": True, "deleted": removed_name})
+                    return
             finally:
                 conn.close()
         except UnknownAchievementError as exc:
@@ -4554,6 +4793,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
             TrayError,
             RegistryError,
             RunError,
+            CollectionError,
+            FriendSnapshotError,
+            PortableBuildError,
             UnknownGameError,
             LocalSteamError,
             GogLocalError,

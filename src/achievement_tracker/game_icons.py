@@ -546,10 +546,15 @@ def sync_game_icons(
             aid is None
             or (
                 not force
-                and existing_hero is not None
-                and existing_hero.startswith("games/")
-                and is_safe_cached_relpath(existing_hero)
-                and (cache_dir / existing_hero).is_file()
+                and (
+                    existing_hero == "none"
+                    or (
+                        existing_hero is not None
+                        and existing_hero.startswith("games/")
+                        and is_safe_cached_relpath(existing_hero)
+                        and (cache_dir / existing_hero).is_file()
+                    )
+                )
             )
         )
         side_ok = (
@@ -829,3 +834,37 @@ def use_sidebar_icon_as_cover(
             (side_rel, side_rel, game_id),
         )
     return side_rel
+
+
+def save_custom_game_hero(
+    conn: sqlite3.Connection,
+    game_id: int,
+    image_bytes: bytes,
+    *,
+    cache_dir: Path,
+) -> str:
+    """Validate and save a user-selected raster image as a game's wide Hero Background Banner."""
+    if not image_bytes:
+        raise ValueError("image file is empty")
+    if len(image_bytes) > MAX_ICON_BYTES:
+        raise ValueError(f"image exceeds maximum size ({MAX_ICON_BYTES // (1024 * 1024)} MiB)")
+    ext = detect_image_ext(image_bytes)
+    if ext is None:
+        raise ValueError("unsupported image format (use PNG, JPEG, WebP, or GIF)")
+    content_hash = hashlib.sha256(image_bytes).hexdigest()
+    rel = _save_icon_bytes(image_bytes, key=f"custom_hero:{game_id}:{content_hash}", cache_dir=cache_dir)
+    if rel is None:
+        raise ValueError("could not write custom hero banner to local cache")
+    with transaction(conn):
+        cur = conn.execute("UPDATE games SET hero_path = ? WHERE id = ?", (rel, game_id))
+        if cur.rowcount == 0:
+            raise ValueError(f"no game with id {game_id}")
+    return rel
+
+
+def clear_game_hero(conn: sqlite3.Connection, game_id: int) -> None:
+    """Clear a game's Hero Background Banner and mark it ``'none'`` so future syncs keep it cleared."""
+    with transaction(conn):
+        cur = conn.execute("UPDATE games SET hero_path = 'none' WHERE id = ?", (game_id,))
+        if cur.rowcount == 0:
+            raise ValueError(f"no game with id {game_id}")

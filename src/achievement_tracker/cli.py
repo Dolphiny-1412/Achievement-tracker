@@ -93,7 +93,7 @@ from .plugins import (
     load_enabled_plugins,
     set_plugin_enabled,
 )
-from .portable import PortableBuildError, build_portable_bundle
+from .portable import PortableBuildError, build_portable_bundle, import_portable_data
 from .processes import ProcessProvider, ProviderError, default_process_provider
 from .registry import (
     RegistryError,
@@ -245,6 +245,17 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("restore", help="verify and restore a SQLite backup")
     p.add_argument("backup_file", type=Path, help="path to backup .db file")
     p.add_argument("--no-safety-backup", action="store_true", help="skip pre-restore safety backup")
+
+    p = sub.add_parser(
+        "import-portable-data",
+        help="safely copy your database, settings, and icons from an older Achievement Tracker folder",
+    )
+    p.add_argument(
+        "source_folder",
+        nargs="?",
+        default=None,
+        help="path to the older Achievement Tracker folder (opens a Windows folder picker if omitted)",
+    )
 
     p = sub.add_parser("export", help="write a versioned JSON export of the database")
     p.add_argument("--out", type=Path, required=True, help="output .json file path")
@@ -886,6 +897,18 @@ def _sync_ended_games_extras(
                         )
             except (OSError, sqlite3.Error):
                 pass
+            try:
+                from .game_saves import sync_known_game_saves
+
+                for gs in sync_known_game_saves(conn, game_id=gid):
+                    if gs.newly_unlocked > 0:
+                        total_new += gs.newly_unlocked
+                        print(
+                            f"synced {gs.game_key} save for {gname}: {gs.newly_unlocked} new achievement(s)",
+                            flush=True,
+                        )
+            except (OSError, sqlite3.Error):
+                pass
         # 3. Online Steam check for this 1 exited game (catches cloud-first unlocks when API key is saved)
         if "PYTEST_CURRENT_TEST" not in os.environ:
             try:
@@ -986,6 +1009,12 @@ def _background_auto_sync_worker(db_path: Path, stop: threading.Event) -> None:
                 from .elden_ring_save import sync_elden_ring_saves
 
                 sync_elden_ring_saves(conn)
+            except (OSError, sqlite3.Error):
+                pass
+            try:
+                from .game_saves import sync_known_game_saves
+
+                sync_known_game_saves(conn)
             except (OSError, sqlite3.Error):
                 pass
             sync_derived_platinums(conn)
@@ -2726,6 +2755,25 @@ def _cmd_sync_hoyolab_zzz(args, db_path: Path, _factory) -> int:
     return 0
 
 
+def _cmd_import_portable_data(args, db_path: Path, _factory) -> int:
+    src = args.source_folder
+    if not src:
+        from .watchers import browse_folder_dialog
+
+        picked = browse_folder_dialog("Select your PREVIOUS Achievement Tracker folder")
+        if not picked:
+            print("Cancelled — no folder selected.")
+            return 0
+        src = str(picked)
+    res = import_portable_data(src, db_path.parent)
+    print(f"Successfully imported your profile from: {res.source_data_dir}")
+    print(f"  Database upgraded : schema v{res.schema_version}")
+    print(f"  Config files      : {res.configs_copied} copied")
+    print(f"  Cached icons      : {res.icons_copied} copied")
+    print("You can now launch Achievement Tracker as normal!")
+    return 0
+
+
 _COMMANDS = {
     "add-game": _cmd_add_game,
     "link-game": _cmd_link_game,
@@ -2769,6 +2817,7 @@ _COMMANDS = {
     "sync-game-icons": _cmd_sync_game_icons,
     "sync-guides": _cmd_sync_guides,
     "build-portable": _cmd_build_portable,
+    "import-portable-data": _cmd_import_portable_data,
     "connector": _cmd_connector,
     "test-notify": _cmd_test_notify,
     "tray": _cmd_tray,
