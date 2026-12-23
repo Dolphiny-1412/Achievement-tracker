@@ -825,7 +825,8 @@ function renderSidebarLibrary() {
         const sub = el("div", null, "lib-item-sub");
         if (g.playing_now) {
           sub.appendChild(el("span", null, "live-dot"));
-          sub.appendChild(el("span", `Playing on ${g.playing_device || "PC"}`, "playing"));
+          const isConsole = g.playing_device && g.playing_device !== "PC";
+          sub.appendChild(el("span", isConsole ? `Playing on ${g.playing_device}` : "Playing now", "playing"));
         } else if ((g.achievement_total || 0) > 0) {
           const pct = Math.min(100, Math.round(((g.unlock_count || 0) / g.achievement_total) * 100));
           sub.appendChild(el("span", `${g.unlock_count || 0}/${g.achievement_total} (${pct}%)`));
@@ -890,11 +891,12 @@ function renderOverview() {
   const activePcCount = summary.playing_now.filter((p) => (p.source || "pc") === "pc").length;
   const activeGameIds = new Set(summary.playing_now.map((p) => p.game_id).filter((x) => x !== null && x !== undefined));
 
+  const isConsoleDevice = (dev) => Boolean(dev && String(dev).toUpperCase() !== "PC");
   const formatPlayingLine = (p) => {
     if (p.status_text) return p.status_text;
     const pname = (summary.profile_name || (state.settings && state.settings.profile_name) || "").trim();
-    const dev = p.device || "PC";
-    return pname ? `${pname} playing ${p.name} on ${dev}` : `Playing ${p.name} on ${dev}`;
+    const devPart = isConsoleDevice(p.device) ? ` on ${p.device}` : "";
+    return pname ? `${pname} playing ${p.name}${devPart}` : `Playing ${p.name}${devPart}`;
   };
 
   const modePill = document.getElementById("mode-pill");
@@ -904,7 +906,7 @@ function renderOverview() {
     const first = summary.playing_now[0];
     livePill.textContent =
       activeCount === 1
-        ? `Playing on ${first.device || "PC"}`
+        ? (isConsoleDevice(first.device) ? `Playing on ${first.device}` : "Playing")
         : `Playing (${activeCount})`;
     livePill.title = summary.playing_now.map(formatPlayingLine).join(" · ");
     livePill.className = "pill live";
@@ -961,7 +963,7 @@ function renderOverview() {
         const info = el("div", null, "ach-body");
         info.appendChild(el("div", formatPlayingLine(p), "playing-hero-name"));
         const subParts = [];
-        if (p.device) subParts.push(p.device);
+        if (isConsoleDevice(p.device)) subParts.push(p.device);
         subParts.push(fmtDuration(baseSec + extra));
         if (p.details) subParts.push(p.details);
         info.appendChild(el("div", subParts.join(" · "), "playing-hero-timer"));
@@ -1216,7 +1218,8 @@ function renderGameHero() {
     platNodes.unshift(el("span", "Hidden from profile", "badge muted"));
   }
   if (game.playing_now) {
-    platNodes.unshift(el("span", `Playing on ${game.playing_device || "PC"}`, "pill live"));
+    const isConsole = game.playing_device && String(game.playing_device).toUpperCase() !== "PC";
+    platNodes.unshift(el("span", isConsole ? `Playing on ${game.playing_device}` : "Playing Now", "pill live"));
   }
   platWrap.replaceChildren(...platNodes);
   const statusSel = document.getElementById("game-hero-status");

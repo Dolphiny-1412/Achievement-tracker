@@ -810,9 +810,9 @@ def build_summary(
         games.append(entry)
         if open_row is not None and not stale and not is_excluded:
             status_txt = (
-                f"{profile_name} playing {g['name']} on PC"
+                f"{profile_name} playing {g['name']}"
                 if profile_name
-                else f"Playing {g['name']} on PC"
+                else f"Playing {g['name']}"
             )
             playing.append(
                 {

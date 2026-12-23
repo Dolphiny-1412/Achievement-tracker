@@ -501,7 +501,7 @@ def test_live_presence_device_formatting_and_psn_parser(tmp_path: Path) -> None:
         summary = build_summary(conn, clock=_fixed_clock)
         assert summary["profile_name"] == "Dolphiny"
         by_src = {p["source"]: p for p in summary["playing_now"]}
-        assert by_src["pc"]["status_text"] == "Dolphiny playing VALORANT on PC"
+        assert by_src["pc"]["status_text"] == "Dolphiny playing VALORANT"
         assert by_src["pc"]["device"] == "PC"
         assert by_src["psn"]["status_text"] == "Dolphiny playing GTA VI on PS5"
         assert by_src["psn"]["device"] == "PS5"
