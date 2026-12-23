@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import getpass
 import json
+import os
 import sqlite3
 import sys
 import threading
@@ -952,9 +953,8 @@ def _sync_ended_games_extras(
 def _background_auto_sync_worker(db_path: Path, stop: threading.Event) -> None:
     """Lightweight non-blocking background worker for startup catch-up & periodic delta syncs."""
     from .adapters.psn import sync_psn_recent_delta
-    from .adapters.steam import link_local_steam_appids
     from .unlocks import sync_derived_platinums
-    from .watchers import auto_discover_appid_directories
+    from .watchers import auto_discover_appid_directories, link_local_steam_appids
 
     data_dir = db_path.parent
     # Brief initial delay so server startup & initial browser load stay instant
