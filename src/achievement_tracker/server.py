@@ -28,6 +28,7 @@ import json
 import os
 import re
 import secrets
+import socket
 import sqlite3
 import sys
 from datetime import timedelta
@@ -479,6 +480,21 @@ class DashboardServer(ThreadingHTTPServer):
     def allowed_hosts(self) -> set[str]:
         port = self.server_address[1]
         return {f"127.0.0.1:{port}", f"localhost:{port}"}
+
+    def shutdown_request(self, request: socket.socket) -> None:  # type: ignore[override]
+        """Graceful RFC 7230 §6.6 TCP tear-down to prevent Winsock2 loopback RST/stalls on large bodies."""
+        try:
+            request.shutdown(socket.SHUT_WR)
+            request.settimeout(0.25)
+            drained = 0
+            while drained < 65536:
+                chunk = request.recv(4096)
+                if not chunk:
+                    break
+                drained += len(chunk)
+        except OSError:
+            pass
+        self.close_request(request)
 
 
 def make_server(
