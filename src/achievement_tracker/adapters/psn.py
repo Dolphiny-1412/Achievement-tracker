@@ -61,6 +61,9 @@ _TOKEN_URL = f"https://{PSN_AUTH_HOST}/api/authz/v3/oauth/token"
 _TROPHY_BASE = f"https://{PSN_TROPHY_HOST}/api/trophy/v1"
 _SEARCH_URL = f"https://{PSN_TROPHY_HOST}/api/search/v1/universalSearch"
 _FRIENDS_URL = f"https://{PSN_TROPHY_HOST}/api/userProfile/v1/internal/users/me/friends"
+_BASIC_PRESENCE_URL = (
+    f"https://{PSN_TROPHY_HOST}/api/userProfile/v1/internal/users/me/basicPresences?type=primary"
+)
 PSN_LOOKUP_CONFIG_FILE = "psn_lookup.json"
 _PSN_HANDLE_RE = re.compile(r"^[A-Za-z0-9_-]{3,16}$")
 _PSN_TITLE_ID_RE = re.compile(r"(?:PPSA|CUSA)\d{5}_\d{2}")
@@ -2004,3 +2007,92 @@ def sync_psn_trophy_groups_for_database(
                     updated_game_ids.add(gid)
                     rows_updated += cur.rowcount
     return (len(updated_game_ids), rows_updated)
+
+
+@dataclass(frozen=True)
+class PsnLivePresence:
+    online: bool
+    platform: str | None        # e.g. "PS5", "PS4", "PS3", "PS Vita"
+    title_name: str | None      # e.g. "Grand Theft Auto VI"
+    np_title_id: str | None = None
+    game_status: str | None = None
+
+
+_PSN_PRESENCE_PLATFORM_MAP = {
+    "ps5": "PS5",
+    "ps4": "PS4",
+    "ps3": "PS3",
+    "psvita": "PS Vita",
+    "vita": "PS Vita",
+    "psapp": "PS App",
+}
+
+
+def _normalize_psn_device(raw: str | None) -> str:
+    clean = str(raw or "").strip()
+    if not clean:
+        return "PlayStation"
+    return _PSN_PRESENCE_PLATFORM_MAP.get(clean.lower(), clean.upper())
+
+
+def fetch_psn_live_presence(
+    *,
+    npsso: str,
+    access_token: str | None = None,
+    transport: PsnTransport | None = None,
+    data_dir: Path | None = None,
+) -> tuple[PsnLivePresence, str]:
+    """Read-only check of the user's current PlayStation online/playing status.
+
+    Returns ``(presence, access_token)`` so long-running pollers can reuse the
+    short-lived Bearer token (~50 min) without re-exchanging ``npsso`` on every
+    poll. Automatically refreshes the Bearer token once on HTTP 401.
+    """
+    if data_dir is not None:
+        require_plugin_enabled(
+            BUILTIN_MANIFESTS["psn"], data_dir=data_dir, required_permission="network:psn"
+        )
+    http = transport or UrllibPsnTransport()
+    token = access_token or exchange_npsso_for_access_token(npsso, transport=http)
+    hdrs = {"Authorization": f"Bearer {token}", "Accept-Language": "en-US"}
+    resp = http.request("GET", _BASIC_PRESENCE_URL, headers=hdrs, timeout=10.0)
+    if resp.status == 401 and access_token is not None:
+        token = exchange_npsso_for_access_token(npsso, transport=http)
+        hdrs = {"Authorization": f"Bearer {token}", "Accept-Language": "en-US"}
+        resp = http.request("GET", _BASIC_PRESENCE_URL, headers=hdrs, timeout=10.0)
+    if resp.status != 200:
+        raise AdapterError(f"PSN presence request failed (HTTP {resp.status})")
+    doc = _json_obj(resp)
+    bp = doc.get("basicPresence") if isinstance(doc.get("basicPresence"), dict) else doc
+    ppi = bp.get("primaryPlatformInfo") if isinstance(bp.get("primaryPlatformInfo"), dict) else {}
+    online_status = str(ppi.get("onlineStatus") or "").strip().lower()
+    avail = str(bp.get("availability") or "").strip().lower()
+    is_online = online_status == "online" or avail == "availabletoplay"
+    base_plat = _normalize_psn_device(ppi.get("platform")) if ppi.get("platform") else None
+
+    games_info = bp.get("gameTitleInfoList")
+    if is_online and isinstance(games_info, list) and games_info:
+        first = games_info[0] if isinstance(games_info[0], dict) else {}
+        tname = str(first.get("titleName") or "").strip()
+        if tname:
+            fmt = first.get("format") or ppi.get("platform")
+            np_tid = str(first.get("npTitleId") or "").strip() or None
+            gstatus = str(first.get("gameStatus") or "").strip() or None
+            return (
+                PsnLivePresence(
+                    online=True,
+                    platform=_normalize_psn_device(fmt),
+                    title_name=tname,
+                    np_title_id=np_tid,
+                    game_status=gstatus,
+                ),
+                token,
+            )
+    return (
+        PsnLivePresence(
+            online=is_online,
+            platform=base_plat,
+            title_name=None,
+        ),
+        token,
+    )

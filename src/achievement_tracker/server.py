@@ -136,6 +136,7 @@ from .hints import (
 )
 from .icons import MIME_BY_EXT, cache_icons_for_database, is_safe_cached_relpath
 from .paths import is_portable
+from .presence import load_live_presence
 from .playtime import (
     combine_game_playtime,
     load_all_platform_playtime_with_synced,
@@ -161,6 +162,8 @@ from .registry import (
     add_game,
     auto_merge_duplicate_games,
     find_auto_merge_groups,
+    find_game_by_external_id,
+    find_game_loose,
     list_external_ids,
     list_games,
     merge_games,
@@ -527,6 +530,7 @@ def build_summary(
     data_dir_resolved = icons_dir.parent.parent if icons_dir is not None else None
     user_settings = load_user_settings(data_dir_resolved) if data_dir_resolved is not None else None
     combine_pt = bool(user_settings.combine_platform_playtime) if user_settings is not None else True
+    profile_name = (user_settings.profile_name.strip() if user_settings is not None else "") or ""
     platform_playtime_with_synced = load_all_platform_playtime_with_synced(conn)
 
     # Separate real visible games from non-game apps ('app') and user-hidden entries ('hidden=1')
@@ -800,18 +804,68 @@ def build_summary(
             "devices_custom": custom_devices is not None,
             "last_played": last_played,
             "playing_now": bool(open_row) and not stale and not is_excluded,
+            "playing_device": "PC" if (bool(open_row) and not stale and not is_excluded) else None,
             "open_session_stale": stale,
         }
         games.append(entry)
         if open_row is not None and not stale and not is_excluded:
+            status_txt = (
+                f"{profile_name} playing {g['name']} on PC"
+                if profile_name
+                else f"Playing {g['name']} on PC"
+            )
             playing.append(
                 {
                     "game_id": gid,
                     "name": g["name"],
+                    "device": "PC",
+                    "source": "pc",
+                    "status_text": status_txt,
                     "icon": sidebar_icon_route,
                     "icon_aspect": "square",
                     "started_at": open_row["started_at"],
                     "last_seen_at": open_row["last_seen_at"],
+                }
+            )
+
+    # Merge live console/cloud presence (e.g. PS5, PS4, Steam Deck) from local cache
+    if "PYTEST_CURRENT_TEST" not in os.environ or data_dir_resolved is not None:
+        games_by_id = {int(g["id"]): g for g in games}
+        local_pc_gids = {int(p["game_id"]) for p in playing if p.get("game_id") is not None}
+        for rp in load_live_presence(data_dir_resolved, now=now):
+            matched_game = None
+            if rp.source == "steam" and rp.external_id:
+                matched_game = find_game_by_external_id(conn, "steam", rp.external_id)
+            if matched_game is None:
+                matched_game = find_game_loose(conn, rp.title)
+            mgid = matched_game.id if matched_game is not None else None
+            if mgid is not None and mgid in excluded_ids:
+                continue
+            # Avoid showing the same PC game twice via both local process + Steam cloud
+            if rp.source == "steam" and mgid is not None and mgid in local_pc_gids:
+                continue
+            g_entry = games_by_id.get(mgid) if mgid is not None else None
+            disp_name = g_entry["name"] if g_entry is not None else rp.title
+            if g_entry is not None and not g_entry["playing_now"]:
+                g_entry["playing_now"] = True
+                g_entry["playing_device"] = rp.device
+            status_txt = (
+                f"{profile_name} playing {disp_name} on {rp.device}"
+                if profile_name
+                else f"Playing {disp_name} on {rp.device}"
+            )
+            playing.append(
+                {
+                    "game_id": mgid,
+                    "name": disp_name,
+                    "device": rp.device,
+                    "source": rp.source,
+                    "status_text": status_txt,
+                    "details": rp.details,
+                    "icon": g_entry["sidebar_icon"] if g_entry is not None else None,
+                    "icon_aspect": "square",
+                    "started_at": rp.started_at,
+                    "last_seen_at": to_iso(now),
                 }
             )
     collections_list = list_collections(conn)
@@ -961,6 +1015,7 @@ def build_summary(
     return {
         "generated_at": to_iso(now),
         "mode": "portable" if is_portable() else "installed",
+        "profile_name": profile_name,
         "game_count": game_count,
         "app_count": app_count,
         "hidden_count": hidden_count,

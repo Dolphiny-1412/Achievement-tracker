@@ -13,6 +13,7 @@ import json
 import sqlite3
 import sys
 import threading
+import time
 from datetime import timedelta
 from pathlib import Path
 from typing import Callable, Sequence
@@ -1023,11 +1024,101 @@ def _background_auto_sync_worker(db_path: Path, stop: threading.Event) -> None:
     except sqlite3.Error:
         pass
 
-    # 2. Periodic 5-minute lightweight delta sync (PSN recent 10 titles = 1 API call when nothing changed)
+    # 2. Periodic live console/cloud presence (every 30s) + PSN trophy delta sync (every 5 min or on console game exit)
+    from .adapters.psn import fetch_psn_live_presence
+    from .adapters.steam import fetch_steam_live_presence
+    from .presence import RemotePlayingEntry, save_live_presence
+
+    psn_token: str | None = None
+    psn_token_at: float = 0.0
+    active_remote_started: dict[tuple[str, str], str] = {}
+    last_psn_title: str | None = None
+    last_psn_delta_at: float = 0.0
+
     while not stop.is_set():
-        try:
-            npsso = resolve_secret("psn_npsso") or ""
-            if npsso and "psn" in load_enabled_plugins(data_dir):
+        now_mono = time.monotonic()
+        enabled_plugins = load_enabled_plugins(data_dir)
+        remote_entries: list[RemotePlayingEntry] = []
+        psn_just_finished = False
+
+        # 2a. Live PlayStation (PS5 / PS4 / PS3 / PS Vita) presence check (~1 tiny GET every 30s)
+        npsso = resolve_secret("psn_npsso") or ""
+        if npsso and "psn" in enabled_plugins:
+            try:
+                if psn_token is not None and (now_mono - psn_token_at) > 2700.0:
+                    psn_token = None
+                pres, new_tok = fetch_psn_live_presence(
+                    npsso=npsso,
+                    access_token=psn_token,
+                    data_dir=data_dir,
+                )
+                if new_tok != psn_token:
+                    psn_token = new_tok
+                    psn_token_at = now_mono
+                if pres.online and pres.title_name:
+                    key = ("psn", pres.title_name.casefold())
+                    started_iso = active_remote_started.get(key) or to_iso(utc_now())
+                    active_remote_started[key] = started_iso
+                    remote_entries.append(
+                        RemotePlayingEntry(
+                            source="psn",
+                            title=pres.title_name,
+                            device=pres.platform or "PlayStation",
+                            started_at=started_iso,
+                            external_id=pres.np_title_id,
+                            details=pres.game_status,
+                        )
+                    )
+                    if last_psn_title and last_psn_title.casefold() != pres.title_name.casefold():
+                        psn_just_finished = True
+                    last_psn_title = pres.title_name
+                else:
+                    if last_psn_title:
+                        psn_just_finished = True
+                    last_psn_title = None
+            except (AdapterError, PluginDisabledError, OSError):
+                psn_token = None
+
+        # 2b. Optional Steam cloud presence (catches Steam Deck / second PC)
+        steam_key = resolve_secret("steam_api_key") or ""
+        if steam_key and "steam" in enabled_plugins:
+            try:
+                sid = find_local_steam_id()
+                if sid:
+                    sp = fetch_steam_live_presence(
+                        api_key=steam_key,
+                        steam_id=sid,
+                        data_dir=data_dir,
+                    )
+                    if sp is not None and sp.title_name:
+                        key = ("steam", sp.title_name.casefold())
+                        started_iso = active_remote_started.get(key) or to_iso(utc_now())
+                        active_remote_started[key] = started_iso
+                        remote_entries.append(
+                            RemotePlayingEntry(
+                                source="steam",
+                                title=sp.title_name,
+                                device="Steam",
+                                started_at=started_iso,
+                                external_id=sp.app_id,
+                            )
+                        )
+            except (AdapterError, PluginDisabledError, OSError):
+                pass
+
+        # Prune ended remote sessions from started_at cache and persist snapshot
+        live_keys = {(e.source, e.title.casefold()) for e in remote_entries}
+        for stale_k in list(active_remote_started.keys()):
+            if stale_k not in live_keys:
+                del active_remote_started[stale_k]
+        save_live_presence(data_dir, remote_entries)
+
+        # 2c. Lightweight PSN trophy delta sync every 5 min (or immediately when a PS5/PS4 game finishes)
+        if npsso and "psn" in enabled_plugins and (
+            last_psn_delta_at == 0.0 or psn_just_finished or (now_mono - last_psn_delta_at) >= 300.0
+        ):
+            last_psn_delta_at = now_mono
+            try:
                 conn = open_database(db_path)
                 try:
                     res = sync_psn_recent_delta(conn, npsso=npsso, data_dir=data_dir, recent_limit=10)
@@ -1039,9 +1130,10 @@ def _background_auto_sync_worker(db_path: Path, stop: threading.Event) -> None:
                         )
                 finally:
                     conn.close()
-        except (AdapterError, PluginDisabledError, sqlite3.Error, OSError):
-            pass
-        if stop.wait(300.0):
+            except (AdapterError, PluginDisabledError, sqlite3.Error, OSError):
+                pass
+
+        if stop.wait(30.0):
             break
 
 
@@ -1106,13 +1198,39 @@ def run_monitor(
                 for unlock in evaluate_database(conn, active_rules):
                     print(f"unlocked: {_format_unlock(unlock)}", flush=True)
         while True:
-            poll_result = tracker.poll()
-            _report(conn, tracker, poll_result)
-            if active_rules and not poll_result.error and (
-                poll_result.started or poll_result.ended or tracker.active_sessions
-            ):
-                for unlock in evaluate_database(conn, active_rules):
-                    print(f"unlocked: {_format_unlock(unlock)}", flush=True)
+            try:
+                poll_result = tracker.poll()
+            except sqlite3.Error as exc:
+                print(f"warning: monitor DB error (reconnecting): {exc}", file=sys.stderr, flush=True)
+                try:
+                    conn.close()
+                except sqlite3.Error:
+                    pass
+                try:
+                    conn = open_database(db_path)
+                    tracker = SessionTracker(conn, provider, end_grace_seconds=grace)
+                    tracker.recover()
+                except sqlite3.Error:
+                    pass
+                if once or stop.wait(interval):
+                    break
+                continue
+            except Exception as exc:
+                print(f"warning: monitor poll error (retrying): {exc}", file=sys.stderr, flush=True)
+                if once or stop.wait(interval):
+                    break
+                continue
+
+            try:
+                _report(conn, tracker, poll_result)
+                if active_rules and not poll_result.error and (
+                    poll_result.started or poll_result.ended or tracker.active_sessions
+                ):
+                    for unlock in evaluate_database(conn, active_rules):
+                        print(f"unlocked: {_format_unlock(unlock)}", flush=True)
+            except Exception as exc:
+                print(f"warning: monitor rule/report error: {exc}", file=sys.stderr, flush=True)
+
             started_gids = [gid for gid, _sid in poll_result.started] if (not poll_result.error and poll_result.started) else []
             if started_gids and not once and "PYTEST_CURRENT_TEST" not in os.environ:
                 # If a newly launched game has 0 achievements yet, auto-load its catalog in the background
@@ -1144,18 +1262,21 @@ def run_monitor(
             ended_gids = [gid for gid, _sid in poll_result.ended] if (not poll_result.error and poll_result.ended) else []
             watcher_got_new = False
             if live_watchers is not None and not poll_result.error:
-                active_ids = list(tracker.active_sessions.keys())
-                for hit in live_watchers.poll(
-                    conn,
-                    active_game_ids=active_ids,
-                    force_game_ids=ended_gids,
-                ):
-                    watcher_got_new = True
-                    print(
-                        f"live unlock [{hit.source}] {hit.game_name}: "
-                        f"{hit.newly_unlocked} new achievement(s)",
-                        flush=True,
-                    )
+                try:
+                    active_ids = list(tracker.active_sessions.keys())
+                    for hit in live_watchers.poll(
+                        conn,
+                        active_game_ids=active_ids,
+                        force_game_ids=ended_gids,
+                    ):
+                        watcher_got_new = True
+                        print(
+                            f"live unlock [{hit.source}] {hit.game_name}: "
+                            f"{hit.newly_unlocked} new achievement(s)",
+                            flush=True,
+                        )
+                except Exception as exc:
+                    print(f"warning: watcher poll error: {exc}", file=sys.stderr, flush=True)
             if watcher_got_new:
                 from .unlocks import sync_derived_platinums
 
@@ -1164,16 +1285,22 @@ def run_monitor(
                 except sqlite3.Error:
                     pass
             if sync_steam_on_exit and ended_gids:
-                _sync_ended_steam_games(conn, ended_gids)
-                _sync_ended_games_extras(conn, db_path.parent, ended_gids)
-                _sync_ended_valorant_if_configured(conn, db_path.parent, ended_gids)
+                try:
+                    _sync_ended_steam_games(conn, ended_gids)
+                    _sync_ended_games_extras(conn, db_path.parent, ended_gids)
+                    _sync_ended_valorant_if_configured(conn, db_path.parent, ended_gids)
+                except Exception as exc:
+                    print(f"warning: exit sync error: {exc}", file=sys.stderr, flush=True)
             if active_notifier is not None and not poll_result.error:
-                _, notify_cursor = dispatch_unlock_notifications(
-                    conn,
-                    since_iso=notify_cursor,
-                    notifier=active_notifier,
-                    cache_root=cache_root,
-                )
+                try:
+                    _, notify_cursor = dispatch_unlock_notifications(
+                        conn,
+                        since_iso=notify_cursor,
+                        notifier=active_notifier,
+                        cache_root=cache_root,
+                    )
+                except Exception as exc:
+                    print(f"warning: notification dispatch error: {exc}", file=sys.stderr, flush=True)
             if once or stop.wait(interval):
                 break
     finally:

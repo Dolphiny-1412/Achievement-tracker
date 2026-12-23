@@ -825,7 +825,7 @@ function renderSidebarLibrary() {
         const sub = el("div", null, "lib-item-sub");
         if (g.playing_now) {
           sub.appendChild(el("span", null, "live-dot"));
-          sub.appendChild(el("span", "Playing now", "playing"));
+          sub.appendChild(el("span", `Playing on ${g.playing_device || "PC"}`, "playing"));
         } else if ((g.achievement_total || 0) > 0) {
           const pct = Math.min(100, Math.round(((g.unlock_count || 0) / g.achievement_total) * 100));
           sub.appendChild(el("span", `${g.unlock_count || 0}/${g.achievement_total} (${pct}%)`));
@@ -887,16 +887,30 @@ function renderOverview() {
 
   const extra = liveExtraSeconds();
   const activeCount = summary.playing_now.length;
-  const activeGameIds = new Set(summary.playing_now.map((p) => p.game_id));
+  const activePcCount = summary.playing_now.filter((p) => (p.source || "pc") === "pc").length;
+  const activeGameIds = new Set(summary.playing_now.map((p) => p.game_id).filter((x) => x !== null && x !== undefined));
+
+  const formatPlayingLine = (p) => {
+    if (p.status_text) return p.status_text;
+    const pname = (summary.profile_name || (state.settings && state.settings.profile_name) || "").trim();
+    const dev = p.device || "PC";
+    return pname ? `${pname} playing ${p.name} on ${dev}` : `Playing ${p.name} on ${dev}`;
+  };
 
   const modePill = document.getElementById("mode-pill");
   if (modePill) modePill.textContent = `Mode: ${summary.mode || "installed"}`;
   const livePill = document.getElementById("live-pill");
   if (activeCount > 0) {
-    livePill.textContent = `Playing (${activeCount})`;
+    const first = summary.playing_now[0];
+    livePill.textContent =
+      activeCount === 1
+        ? `Playing on ${first.device || "PC"}`
+        : `Playing (${activeCount})`;
+    livePill.title = summary.playing_now.map(formatPlayingLine).join(" · ");
     livePill.className = "pill live";
   } else {
     livePill.textContent = "Idle";
+    livePill.title = "";
     livePill.className = "pill muted";
   }
 
@@ -913,7 +927,7 @@ function renderOverview() {
   }
 
   document.getElementById("total-playtime").textContent = fmtDuration(
-    summary.total_playtime_seconds + extra * activeCount
+    summary.total_playtime_seconds + extra * activePcCount
   );
   const gCount = summary.game_count !== undefined ? summary.game_count : summary.games.length;
   document.getElementById("game-count").textContent = String(gCount);
@@ -945,10 +959,16 @@ function renderOverview() {
         item.type = "button";
         item.appendChild(makeGameIconNode(p.icon, p.name, false));
         const info = el("div", null, "ach-body");
-        info.appendChild(el("div", p.name, "playing-hero-name"));
-        info.appendChild(el("div", fmtDuration(baseSec + extra), "playing-hero-timer"));
+        info.appendChild(el("div", formatPlayingLine(p), "playing-hero-name"));
+        const subParts = [];
+        if (p.device) subParts.push(p.device);
+        subParts.push(fmtDuration(baseSec + extra));
+        if (p.details) subParts.push(p.details);
+        info.appendChild(el("div", subParts.join(" · "), "playing-hero-timer"));
         item.appendChild(info);
-        item.addEventListener("click", () => openGameAchievements(p.game_id));
+        if (p.game_id !== null && p.game_id !== undefined) {
+          item.addEventListener("click", () => openGameAchievements(p.game_id));
+        }
         return item;
       })
     );
@@ -963,7 +983,7 @@ function renderOverview() {
         const baseSec = (new Date(p.last_seen_at) - new Date(p.started_at)) / 1000;
         const li = el("li", null, "playing playing-row");
         li.appendChild(makeGameIconNode(p.icon, p.name, false));
-        li.appendChild(el("span", `${p.name} — ${fmtDuration(baseSec + extra)}`));
+        li.appendChild(el("span", `${formatPlayingLine(p)} — ${fmtDuration(baseSec + extra)}`));
         return li;
       })
     );
@@ -1195,7 +1215,9 @@ function renderGameHero() {
   if (game.hidden) {
     platNodes.unshift(el("span", "Hidden from profile", "badge muted"));
   }
-  if (game.playing_now) platNodes.unshift(el("span", "Playing Now", "pill live"));
+  if (game.playing_now) {
+    platNodes.unshift(el("span", `Playing on ${game.playing_device || "PC"}`, "pill live"));
+  }
   platWrap.replaceChildren(...platNodes);
   const statusSel = document.getElementById("game-hero-status");
   if (statusSel) statusSel.value = game.status || "";

@@ -427,3 +427,89 @@ def test_server_endpoints_collections_friends_and_hero(tmp_path: Path) -> None:
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_live_presence_device_formatting_and_psn_parser(tmp_path: Path) -> None:
+    from datetime import timedelta
+
+    from achievement_tracker.adapters.psn import PsnHttpResponse, fetch_psn_live_presence
+    from achievement_tracker.plugins import set_plugin_enabled
+    from achievement_tracker.presence import (
+        RemotePlayingEntry,
+        load_live_presence,
+        save_live_presence,
+    )
+    from achievement_tracker.timeutil import to_iso
+
+    # 1. Fake PSN transport returning GTA VI on PS5
+    class _FakePsnTransport:
+        def request(self, method, url, *, headers=None, body=None, follow_redirects=True, timeout=15.0):
+            payload = {
+                "basicPresence": {
+                    "availability": "availableToPlay",
+                    "primaryPlatformInfo": {"onlineStatus": "online", "platform": "PS5"},
+                    "gameTitleInfoList": [
+                        {
+                            "npTitleId": "PPSA99999_00",
+                            "titleName": "GTA VI",
+                            "format": "PS5",
+                            "gameStatus": "Vice City",
+                        }
+                    ],
+                }
+            }
+            return PsnHttpResponse(200, {}, json.dumps(payload).encode("utf-8"))
+
+    set_plugin_enabled(tmp_path, "psn", True)
+    pres, tok = fetch_psn_live_presence(
+        npsso="x" * 64,
+        access_token="cached_tok",
+        transport=_FakePsnTransport(),
+        data_dir=tmp_path,
+    )
+    assert tok == "cached_tok"
+    assert pres.online is True
+    assert pres.platform == "PS5"
+    assert pres.title_name == "GTA VI"
+    assert pres.game_status == "Vice City"
+
+    # 2. Save live presence + local PC session -> build_summary formats "<Name> playing <Game> on <Device>"
+    save_user_settings(tmp_path, {"profile_name": "Dolphiny"})
+    conn = open_database(tmp_path / "tracker.db")
+    try:
+        gid_pc = add_game(conn, "VALORANT", clock=_fixed_clock)
+        now_iso = to_iso(_fixed_clock())
+        conn.execute(
+            "INSERT INTO sessions (game_id, started_at, last_seen_at, pid, process_create_time) VALUES (?, ?, ?, 1234, 1.0)",
+            (gid_pc, now_iso, now_iso),
+        )
+        conn.commit()
+        save_live_presence(
+            tmp_path,
+            [
+                RemotePlayingEntry(
+                    source="psn",
+                    title="GTA VI",
+                    device="PS5",
+                    started_at=now_iso,
+                    external_id="PPSA99999_00",
+                    details="Vice City",
+                )
+            ],
+            clock=_fixed_clock,
+        )
+        summary = build_summary(conn, clock=_fixed_clock)
+        assert summary["profile_name"] == "Dolphiny"
+        by_src = {p["source"]: p for p in summary["playing_now"]}
+        assert by_src["pc"]["status_text"] == "Dolphiny playing VALORANT on PC"
+        assert by_src["pc"]["device"] == "PC"
+        assert by_src["psn"]["status_text"] == "Dolphiny playing GTA VI on PS5"
+        assert by_src["psn"]["device"] == "PS5"
+        assert by_src["psn"]["game_id"] is None
+
+        # Stale presence (>120s old) expires automatically
+        later = _fixed_clock() + timedelta(seconds=180)
+        assert load_live_presence(tmp_path, now=later) == []
+    finally:
+        conn.close()
+

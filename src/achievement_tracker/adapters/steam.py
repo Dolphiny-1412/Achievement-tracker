@@ -30,6 +30,7 @@ _SCHEMA_URL = f"https://{STEAM_HOST}/ISteamUserStats/GetSchemaForGame/v2/"
 _PLAYER_URL = f"https://{STEAM_HOST}/ISteamUserStats/GetPlayerAchievements/v1/"
 _GLOBAL_PCT_URL = f"https://{STEAM_HOST}/ISteamUserStats/GetGlobalAchievementPercentagesForApp/v2/"
 _OWNED_GAMES_URL = f"https://{STEAM_HOST}/IPlayerService/GetOwnedGames/v1/"
+_PLAYER_SUMMARIES_URL = f"https://{STEAM_HOST}/ISteamUser/GetPlayerSummaries/v2/"
 _GAME_ACHIEVEMENTS_V1_URL = f"https://{STEAM_HOST}/IPlayerService/GetGameAchievements/v1/"
 _STORE_SEARCH_URL = f"https://{STEAM_STORE_HOST}/api/storesearch/"
 _VERSION_SUFFIX_RE = re.compile(r"[\s._-]+v?\d+(?:\.\d+)+.*$", re.IGNORECASE)
@@ -993,3 +994,40 @@ def fetch_steam_achievements(
             )
         )
     return imported
+
+
+@dataclass(frozen=True)
+class SteamLivePresence:
+    title_name: str
+    app_id: str | None = None
+
+
+def fetch_steam_live_presence(
+    *,
+    api_key: str,
+    steam_id: str,
+    fetcher: HttpFetcher | None = None,
+    data_dir: Path | None = None,
+) -> SteamLivePresence | None:
+    """Return the game currently being played on Steam (e.g. Steam Deck / another PC), if public."""
+    if data_dir is not None:
+        require_plugin_enabled(
+            BUILTIN_MANIFESTS["steam"], data_dir=data_dir, required_permission="network:steam"
+        )
+    if not api_key.strip() or not steam_id.strip():
+        return None
+    http = fetcher or UrllibFetcher(allowed_hosts=frozenset({STEAM_HOST}))
+    url = f"{_PLAYER_SUMMARIES_URL}?{urlencode({'key': api_key.strip(), 'steamids': steam_id.strip()})}"
+    resp = http.get(url, timeout=10.0)
+    if resp.status != 200:
+        return None
+    doc = parse_json_body(resp.body)
+    players = (doc.get("response") or {}).get("players") or []
+    if not isinstance(players, list) or not players:
+        return None
+    p = players[0] if isinstance(players[0], dict) else {}
+    title = str(p.get("gameextrainfo") or "").strip()
+    if not title:
+        return None
+    gid = str(p.get("gameid") or "").strip() or None
+    return SteamLivePresence(title_name=title, app_id=gid)
