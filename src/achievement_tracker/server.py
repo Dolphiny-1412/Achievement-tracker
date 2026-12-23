@@ -2479,7 +2479,11 @@ class DashboardHandler(BaseHTTPRequestHandler):
                         raise UnknownGameError(f"no game with id {raw_gid}")
                     if np_comm_id:
                         set_game_auto_match(conn, raw_gid, disabled=False)
-                    npsso = resolve_secret("psn_npsso") or ""
+                    npsso = resolve_secret("psn_npsso", store=self.server.credential_store) or ""
+                    if not npsso:
+                        raise AdapterError(
+                            "PlayStation account not connected yet — click Sign in with PlayStation under Manage & Sync first."
+                        )
                     np_id, svc, defs_seen = auto_sync_psn_catalog_for_game(
                         conn,
                         game_id=raw_gid,
@@ -2490,6 +2494,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
                         np_service_name=svc_opt,
                         clock=self.server.clock,
                     )
+                    if defs_seen > 0:
+                        sync_derived_platinums(conn, clock=self.server.clock)
                     icons_dl = 0
                     if cache_icons and defs_seen > 0:
                         ic = cache_icons_for_database(
@@ -2497,7 +2503,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                             cache_dir=self.server.db_path.parent / "cache" / "icons",
                             game_id=raw_gid,
                             platform="psn",
-                            limit=None,
+                            limit=200,
                         )
                         icons_dl = ic.downloaded
                     self._send_json(
@@ -2534,7 +2540,13 @@ class DashboardHandler(BaseHTTPRequestHandler):
                         if isinstance(raw_limit, bool) or not isinstance(raw_limit, int) or not (1 <= raw_limit <= 500):
                             raise ValueError("limit must be an integer between 1 and 500")
                         lim = raw_limit
-                    npsso = resolve_secret("psn_npsso") or ""
+                    else:
+                        lim = 15
+                    npsso = resolve_secret("psn_npsso", store=self.server.credential_store) or ""
+                    if not npsso:
+                        raise AdapterError(
+                            "PlayStation account not connected yet — click Sign in with PlayStation under Manage & Sync first."
+                        )
                     res = auto_match_psn_catalogs(
                         conn,
                         npsso=npsso,
@@ -2543,13 +2555,15 @@ class DashboardHandler(BaseHTTPRequestHandler):
                         limit=lim,
                         clock=self.server.clock,
                     )
+                    if res.definitions_imported > 0:
+                        sync_derived_platinums(conn, clock=self.server.clock)
                     icons_dl = 0
                     if cache_icons and res.definitions_imported > 0:
                         ic = cache_icons_for_database(
                             conn,
                             cache_dir=self.server.db_path.parent / "cache" / "icons",
                             platform="psn",
-                            limit=None,
+                            limit=200,
                         )
                         icons_dl = ic.downloaded
                     self._send_json(
@@ -3403,8 +3417,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     auto_match_disabled = bool(grow["disable_auto_match"])
                     data_dir = self.server.db_path.parent
                     icons_dir = data_dir / "cache" / "icons"
-                    steam_key = resolve_secret("steam_api_key")
-                    npsso = resolve_secret("psn_npsso") or ""
+                    steam_key = resolve_secret("steam_api_key", store=self.server.credential_store)
+                    npsso = resolve_secret("psn_npsso", store=self.server.credential_store) or ""
                     enabled_plugins = load_enabled_plugins(data_dir)
 
                     newly_unlocked = 0

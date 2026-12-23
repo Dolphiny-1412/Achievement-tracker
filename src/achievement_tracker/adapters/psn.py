@@ -866,11 +866,12 @@ def resolve_np_communication_id_for_title(
         return None
 
     hdrs = {"Authorization": f"Bearer {access_token}", "Accept-Language": "en-US"}
-    # Sony accepts up to 5 npTitleIds per query
-    chunks = [tids[i : i + 5] for i in range(0, min(len(tids), 15), 5)]
+    # Sony accepts up to 5 npTitleIds per query; check top 10 for user/handles and top 5 for friends.
+    chunks_full = [tids[i : i + 5] for i in range(0, min(len(tids), 10), 5)]
+    chunks_fast = chunks_full[:1]
 
-    def _probe_account(account_id: str) -> tuple[str, str, str] | None:
-        for ch in chunks:
+    def _probe_account(account_id: str, chunk_list: list[list[str]]) -> tuple[str, str, str] | None:
+        for ch in chunk_list:
             url = (
                 f"{_TROPHY_BASE}/users/{account_id}/titles/trophyTitles?"
                 + urlencode({"npTitleIds": ",".join(ch)})
@@ -902,7 +903,7 @@ def resolve_np_communication_id_for_title(
         return None
 
     # 1. User's own PSN account
-    hit = _probe_account("me")
+    hit = _probe_account("me", chunks_full)
     if hit is not None:
         return hit
 
@@ -913,17 +914,27 @@ def resolve_np_communication_id_for_title(
         aid = resolve_psn_online_id(access_token, h, transport=http)
         if aid and aid not in seen_accounts:
             seen_accounts.add(aid)
-            hit = _probe_account(aid)
+            hit = _probe_account(aid, chunks_full)
             if hit is not None:
                 return hit
 
-    # 3. User's PSN friends list
-    for fid in fetch_psn_friend_account_ids(access_token, limit=30, transport=http):
-        if fid not in seen_accounts:
-            seen_accounts.add(fid)
-            hit = _probe_account(fid)
-            if hit is not None:
-                return hit
+    # 3. User's PSN friends list (probed in parallel with top chunk so unmatched PC games finish fast)
+    friend_ids = [
+        fid
+        for fid in fetch_psn_friend_account_ids(access_token, limit=15, transport=http)
+        if fid not in seen_accounts
+    ]
+    if friend_ids:
+        if transport is None and len(friend_ids) > 1:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(friend_ids))) as pool:
+                for res in pool.map(lambda fid: _probe_account(fid, chunks_fast), friend_ids):
+                    if res is not None:
+                        return res
+        else:
+            for fid in friend_ids:
+                hit = _probe_account(fid, chunks_fast)
+                if hit is not None:
+                    return hit
 
     return None
 
@@ -941,7 +952,7 @@ def auto_sync_psn_catalog_for_game(
     transport: PsnTransport | None = None,
     clock: Clock = utc_now,
 ) -> tuple[str | None, str | None, int]:
-    """Attach a global PSN trophy catalog to a game — auto-resolving ``NPWR`` when omitted."""
+    """Sync a game's PSN trophy list & earned unlocks — reusing linked ``NPWR`` or auto-resolving."""
     require_plugin_enabled(
         BUILTIN_MANIFESTS["psn"],
         data_dir=data_dir,
@@ -953,12 +964,44 @@ def auto_sync_psn_catalog_for_game(
     resolved_np = np_communication_id.strip() if np_communication_id and np_communication_id.strip() else None
     resolved_svc = np_service_name
     resolved_plat = psn_platform
+
+    # Step 0: Reuse an already-linked PSN NPWR ID on this game if present!
+    if resolved_np is None:
+        existing_link = conn.execute(
+            "SELECT external_id, extra FROM game_external_ids WHERE game_id = ? AND platform = 'psn' LIMIT 1",
+            (game_id,),
+        ).fetchone()
+        if existing_link is not None and existing_link["external_id"]:
+            resolved_np = str(existing_link["external_id"]).strip()
+            try:
+                ex = json.loads(existing_link["extra"] or "{}")
+                if isinstance(ex, dict):
+                    if not resolved_svc and ex.get("np_service_name"):
+                        resolved_svc = str(ex["np_service_name"]).strip()
+                    if not resolved_plat and ex.get("psn_platform"):
+                        resolved_plat = str(ex["psn_platform"]).strip()
+            except json.JSONDecodeError:
+                pass
+
+    # Step 1: If still unlinked, check auto-match opt-out, then user's own PSN list, then global Store+friends
     if resolved_np is None:
         flag_row = conn.execute(
             "SELECT disable_auto_match FROM games WHERE id = ?", (game_id,)
         ).fetchone()
         if flag_row is not None and int(flag_row["disable_auto_match"] or 0) == 1:
             return None, None, 0
+        want_norm = _norm_psn_title(game_name)
+        if want_norm:
+            try:
+                for pt in fetch_psn_titles(token, transport=http):
+                    if _norm_psn_title(pt.name) == want_norm:
+                        resolved_np = pt.np_communication_id
+                        resolved_svc = pt.np_service_name
+                        resolved_plat = pt.platform
+                        break
+            except AdapterError:
+                pass
+    if resolved_np is None:
         hit = resolve_np_communication_id_for_title(
             token, game_name, data_dir=data_dir, transport=http
         )
@@ -967,13 +1010,36 @@ def auto_sync_psn_catalog_for_game(
         resolved_np, resolved_svc, resolved_plat = hit
 
     np_id = normalize_np_communication_id(resolved_np)
-    final_svc, items = fetch_psn_trophy_catalog_only(
-        token,
-        np_id,
-        np_service_name=resolved_svc,
-        psn_platform=resolved_plat,
-        transport=http,
-    )
+    plat_label = (resolved_plat or ("PS5" if (resolved_svc or "trophy2") == "trophy2" else "PS4")).strip()
+    final_svc = resolved_svc or ("trophy2" if "PS5" in plat_label.upper() else "trophy")
+
+    # Try fetching user's own earned trophies first (updates unlocks!), falling back to global catalog-only
+    items: list[ImportedAchievement] | None = None
+    for try_svc in dict.fromkeys([final_svc, "trophy" if final_svc == "trophy2" else "trophy2"]):
+        try:
+            items = fetch_psn_trophies_for_title(
+                token,
+                PsnTitle(
+                    np_communication_id=np_id,
+                    name=game_name,
+                    platform=plat_label,
+                    np_service_name=try_svc,
+                ),
+                transport=http,
+            )
+            final_svc = try_svc
+            break
+        except AdapterError:
+            items = None
+
+    if items is None:
+        final_svc, items = fetch_psn_trophy_catalog_only(
+            token,
+            np_id,
+            np_service_name=resolved_svc,
+            psn_platform=resolved_plat,
+            transport=http,
+        )
     plat_label = (resolved_plat or ("PS5" if final_svc == "trophy2" else "PS4")).strip()
     with transaction(conn):
         set_external_id(
@@ -1073,7 +1139,16 @@ def auto_match_psn_catalogs(
     if not targets:
         return PsnCatalogMatchSummary(checked=0, matched=0, definitions_imported=0, unmatched=0)
 
-    # Pre-resolve lookup account IDs ONCE for the whole batch
+    # Pre-resolve lookup account IDs ONCE for the whole batch (cap friends to 10 for fast response)
+    my_titles_by_norm: dict[str, tuple[str, str, str]] = {}
+    try:
+        for pt in fetch_psn_titles(token, transport=http):
+            nk = _norm_psn_title(pt.name)
+            if nk and nk not in my_titles_by_norm:
+                my_titles_by_norm[nk] = (pt.np_communication_id, pt.np_service_name, pt.platform)
+    except AdapterError:
+        pass
+
     probe_accounts: list[str] = ["me"]
     seen_accts: set[str] = {"me"}
     for h in load_psn_lookup_handles(data_dir):
@@ -1081,73 +1156,82 @@ def auto_match_psn_catalogs(
         if aid and aid not in seen_accts:
             seen_accts.add(aid)
             probe_accounts.append(aid)
-    for fid in fetch_psn_friend_account_ids(token, limit=30, transport=http):
+    for fid in fetch_psn_friend_account_ids(token, limit=10, transport=http):
         if fid not in seen_accts:
             seen_accts.add(fid)
             probe_accounts.append(fid)
 
     hdrs = {"Authorization": f"Bearer {token}", "Accept-Language": "en-US"}
-    checked = matched = total_defs = unmatched = 0
 
-    for g in targets:
-        checked += 1
-        tids = search_psn_store_title_ids(token, g.name, transport=http)
-        if not tids:
-            unmatched += 1
-            continue
-        chunks = [tids[i : i + 5] for i in range(0, min(len(tids), 15), 5)]
-        hit: tuple[str, str, str] | None = None
-        for acct in probe_accounts:
-            for ch in chunks:
-                url = (
-                    f"{_TROPHY_BASE}/users/{acct}/titles/trophyTitles?"
-                    + urlencode({"npTitleIds": ",".join(ch)})
+    def _probe_one(acct: str, ch: list[str]) -> tuple[str, str, str] | None:
+        url = (
+            f"{_TROPHY_BASE}/users/{acct}/titles/trophyTitles?"
+            + urlencode({"npTitleIds": ",".join(ch)})
+        )
+        try:
+            resp = http.request("GET", url, headers=hdrs)
+        except AdapterError:
+            return None
+        if resp.status != 200:
+            return None
+        try:
+            data = _json_obj(resp)
+        except AdapterError:
+            return None
+        for t in data.get("titles") or []:
+            if not isinstance(t, dict):
+                continue
+            for tt in t.get("trophyTitles") or []:
+                if not isinstance(tt, dict):
+                    continue
+                np_id = str(tt.get("npCommunicationId") or "").strip()
+                if not np_id:
+                    continue
+                svc = str(tt.get("npServiceName") or "").strip() or "trophy2"
+                plat = str(tt.get("trophyTitlePlatform") or "").strip() or (
+                    "PS5" if svc == "trophy2" else "PS4"
                 )
-                try:
-                    resp = http.request("GET", url, headers=hdrs)
-                except AdapterError:
-                    continue
-                if resp.status != 200:
-                    continue
-                try:
-                    data = _json_obj(resp)
-                except AdapterError:
-                    continue
-                for t in data.get("titles") or []:
-                    if not isinstance(t, dict):
-                        continue
-                    for tt in t.get("trophyTitles") or []:
-                        if not isinstance(tt, dict):
-                            continue
-                        np_id = str(tt.get("npCommunicationId") or "").strip()
-                        if not np_id:
-                            continue
-                        svc = str(tt.get("npServiceName") or "").strip() or "trophy2"
-                        plat = str(tt.get("trophyTitlePlatform") or "").strip() or (
-                            "PS5" if svc == "trophy2" else "PS4"
-                        )
-                        hit = (np_id, svc, plat)
-                        break
-                    if hit:
-                        break
-                if hit:
-                    break
-            if hit:
-                break
+                return (np_id, svc, plat)
+        return None
+
+    def _match_game(g):
+        nk = _norm_psn_title(g.name)
+        hit = my_titles_by_norm.get(nk) if nk else None
         if hit is None:
-            unmatched += 1
-            continue
+            tids = search_psn_store_title_ids(token, g.name, transport=http)
+            if not tids:
+                return g, None, None
+            top_chunk = tids[:5]
+            if transport is None and len(probe_accounts) > 1:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(probe_accounts))) as pool:
+                    for res in pool.map(lambda acct: _probe_one(acct, top_chunk), probe_accounts):
+                        if res is not None:
+                            hit = res
+                            break
+            else:
+                for acct in probe_accounts:
+                    hit = _probe_one(acct, top_chunk)
+                    if hit is not None:
+                        break
+        if hit is None:
+            return g, None, None
         np_id, svc, plat = hit
         try:
             final_svc, items = fetch_psn_trophy_catalog_only(
                 token, np_id, np_service_name=svc, psn_platform=plat, transport=http
             )
+            return g, (np_id, final_svc, plat), items
         except (AdapterError, ValueError):
+            return g, None, None
+
+    checked = matched = total_defs = unmatched = 0
+    for g in targets:
+        checked += 1
+        _g, meta, items = _match_game(g)
+        if meta is None or not items:
             unmatched += 1
             continue
-        if not items:
-            unmatched += 1
-            continue
+        np_id, final_svc, plat = meta
         with transaction(conn):
             set_external_id(
                 conn,
