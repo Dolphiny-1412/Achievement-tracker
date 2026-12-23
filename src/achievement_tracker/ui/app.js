@@ -1141,6 +1141,11 @@ function renderGameHero() {
     );
     unlinkBtn.classList.toggle("hidden", !hasStoreMatch);
   }
+  const useSideIconBtn = document.getElementById("btn-hero-use-sidebar-icon");
+  if (useSideIconBtn) {
+    const canUseSide = Boolean(game.sidebar_icon && game.sidebar_icon !== game.icon);
+    useSideIconBtn.classList.toggle("hidden", !canUseSide);
+  }
 
   const statsWrap = document.getElementById("game-hero-stats");
   const statItem = (label, val) => {
@@ -3726,6 +3731,26 @@ function wireEvents() {
       inp.click();
     }
   });
+  const btnHeroUseSideIcon = document.getElementById("btn-hero-use-sidebar-icon");
+  if (btnHeroUseSideIcon) {
+    btnHeroUseSideIcon.addEventListener("click", async () => {
+      if (!/^\d+$/.test(state.achGameFilter)) return;
+      const gid = Number(state.achGameFilter);
+      btnHeroUseSideIcon.disabled = true;
+      try {
+        await postAction("/api/actions/set-game-icon", {
+          game_id: gid,
+          use_sidebar_icon: true,
+        });
+        showToast("Updated cover to use the sidebar icon.", true);
+        await refresh({ forceAchievements: false });
+      } catch (err) {
+        showToast(err.message, false);
+      } finally {
+        btnHeroUseSideIcon.disabled = false;
+      }
+    });
+  }
   document.getElementById("hero-icon-file").addEventListener("change", (e) => {
     if (!/^\d+$/.test(state.achGameFilter)) return;
     const gid = Number(state.achGameFilter);

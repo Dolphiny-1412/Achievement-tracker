@@ -98,7 +98,12 @@ from .discovery import (
     steam_library_paths,
     suggest_running_games,
 )
-from .game_icons import cached_icon_aspect, save_custom_game_icon, sync_game_icons
+from .game_icons import (
+    cached_icon_aspect,
+    save_custom_game_icon,
+    sync_game_icons,
+    use_sidebar_icon_as_cover,
+)
 from .gog_local import GogLocalError, sync_gog_local_achievements
 from .guides import GuideRateLimitError, set_achievement_how_to_earn, sync_how_to_earn_for_game
 from .hints import (
@@ -2581,6 +2586,17 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
                 if route == "/api/actions/set-game-icon":
                     raw_gid = _body_int(body, "game_id")
+                    grow = conn.execute("SELECT id FROM games WHERE id = ?", (raw_gid,)).fetchone()
+                    if grow is None:
+                        raise UnknownGameError(f"no game with id {raw_gid}")
+                    if bool(body.get("use_sidebar_icon")):
+                        rel = use_sidebar_icon_as_cover(
+                            conn,
+                            raw_gid,
+                            cache_dir=self.server.db_path.parent / "cache" / "icons",
+                        )
+                        self._send_json(HTTPStatus.OK, {"ok": True, "icon": _local_icon_route(rel)})
+                        return
                     b64_raw = _body_str(body, "data_base64")
                     if "," in b64_raw and b64_raw.lower().startswith("data:"):
                         b64_raw = b64_raw.split(",", 1)[1]
@@ -2588,9 +2604,6 @@ class DashboardHandler(BaseHTTPRequestHandler):
                         img_bytes = base64.b64decode(b64_raw, validate=True)
                     except (binascii.Error, ValueError) as exc:
                         raise ValueError("invalid base64 image payload") from exc
-                    grow = conn.execute("SELECT id FROM games WHERE id = ?", (raw_gid,)).fetchone()
-                    if grow is None:
-                        raise UnknownGameError(f"no game with id {raw_gid}")
                     rel = save_custom_game_icon(
                         conn,
                         raw_gid,

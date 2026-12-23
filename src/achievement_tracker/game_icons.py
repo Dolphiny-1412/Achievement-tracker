@@ -791,3 +791,41 @@ def save_custom_game_icon(
         if cur.rowcount == 0:
             raise ValueError(f"no game with id {game_id}")
     return rel
+
+
+def use_sidebar_icon_as_cover(
+    conn: sqlite3.Connection,
+    game_id: int,
+    *,
+    cache_dir: Path,
+    exe_extractor: Callable[[Path], bytes | None] = extract_exe_icon_png,
+) -> str:
+    """Copy a game's cached sidebar icon (or freshly extracted .exe icon) to its main cover ``icon_path``."""
+    row = conn.execute(
+        "SELECT id, sidebar_icon_path FROM games WHERE id = ?", (game_id,)
+    ).fetchone()
+    if row is None:
+        raise ValueError(f"no game with id {game_id}")
+    side_rel = str(row["sidebar_icon_path"]) if row["sidebar_icon_path"] else None
+    if not (
+        side_rel
+        and side_rel.startswith("games/")
+        and is_safe_cached_relpath(side_rel)
+        and (cache_dir / side_rel).is_file()
+    ):
+        side_rel = None
+        exe_path = _locate_game_exe(conn, game_id)
+        if exe_path is not None:
+            png = exe_extractor(exe_path)
+            if png:
+                side_rel = _save_icon_bytes(
+                    png, key=f"exe:{game_id}:{exe_path}", cache_dir=cache_dir
+                )
+    if side_rel is None:
+        raise ValueError("This game doesn't have a sidebar icon yet — use Change Cover to pick an image.")
+    with transaction(conn):
+        conn.execute(
+            "UPDATE games SET icon_path = ?, sidebar_icon_path = ? WHERE id = ?",
+            (side_rel, side_rel, game_id),
+        )
+    return side_rel
