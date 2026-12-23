@@ -1642,6 +1642,114 @@ def sync_psn_account(
     )
 
 
+def sync_psn_recent_delta(
+    conn: sqlite3.Connection,
+    *,
+    npsso: str,
+    data_dir: Path,
+    recent_limit: int = 10,
+    transport: PsnTransport | None = None,
+    clock: Clock = utc_now,
+) -> PsnSyncSummary:
+    """Fast background delta sync: checks the user's most recent PSN titles in 1 API call.
+
+    Only fetches full trophy lists for titles whose Sony ``earnedTrophies`` count exceeds
+    what is already unlocked in SQLite (or titles not yet registered). Ideal for periodic
+    background polling with minimal API traffic.
+    """
+    require_plugin_enabled(
+        BUILTIN_MANIFESTS["psn"],
+        data_dir=data_dir,
+        required_permission="network:psn",
+    )
+    http = transport or UrllibPsnTransport()
+    token = exchange_npsso_for_access_token(npsso, transport=http)
+    url = f"{_TROPHY_BASE}/users/me/trophyTitles?{urlencode({'limit': max(1, min(recent_limit, 25)), 'offset': 0})}"
+    resp = http.request("GET", url, headers={"Authorization": f"Bearer {token}"})
+    if resp.status in (401, 403):
+        raise AdapterError(f"PSN rejected access token (HTTP {resp.status})")
+    if resp.status != 200:
+        raise AdapterError(f"PSN trophyTitles failed (HTTP {resp.status})")
+    data = _json_obj(resp)
+
+    changed_titles: list[PsnTitle] = []
+    for entry in data.get("trophyTitles") or []:
+        if not isinstance(entry, dict):
+            continue
+        np_id = str(entry.get("npCommunicationId") or "").strip()
+        name = str(entry.get("trophyTitleName") or "").strip()
+        if not np_id or not name:
+            continue
+        earned = entry.get("earnedTrophies") or {}
+        sony_earned = sum(
+            int(earned.get(k) or 0) for k in ("bronze", "silver", "gold", "platinum")
+        )
+        existing_game = find_game_by_external_id(conn, "psn", np_id)
+        needs_fetch = existing_game is None
+        if existing_game is not None:
+            local_earned = int(
+                conn.execute(
+                    """
+                    SELECT COUNT(*) FROM achievement_unlocks u
+                    JOIN achievements a ON a.id = u.achievement_id
+                    WHERE a.game_id = ? AND a.key LIKE ?
+                    """,
+                    (existing_game.id, f"psn_{np_id}_%"),
+                ).fetchone()[0]
+            )
+            if sony_earned > local_earned:
+                needs_fetch = True
+        if needs_fetch:
+            plat = str(entry.get("trophyTitlePlatform") or "PS").strip()
+            service = str(entry.get("npServiceName") or ("trophy2" if "PS5" in plat.upper() else "trophy"))
+            icon = entry.get("trophyTitleIconUrl")
+            changed_titles.append(
+                PsnTitle(
+                    np_communication_id=np_id,
+                    name=name,
+                    platform=plat,
+                    np_service_name=service,
+                    icon_url=str(icon).strip() if isinstance(icon, str) and icon.strip() else None,
+                )
+            )
+
+    created = linked = seen = newly = already = synced = 0
+    for title in changed_titles:
+        try:
+            items = fetch_psn_trophies_for_title(token, title, transport=http)
+        except AdapterError:
+            continue
+        with transaction(conn):
+            gid, was_new = _resolve_or_create_psn_game(conn, title, clock=clock)
+            res = record_imported_achievements(
+                conn,
+                game_id=gid,
+                items=items,
+                source="platform_import",
+                origin="platform_import",
+                verification_level="platform_verified",
+                adapter_id="psn",
+                clock=clock,
+            )
+        synced += 1
+        if was_new:
+            created += 1
+        else:
+            linked += 1
+        seen += res.definitions_seen
+        newly += res.newly_unlocked
+        already += res.already_unlocked
+
+    return PsnSyncSummary(
+        games_synced=synced,
+        games_created=created,
+        games_linked_existing=linked,
+        trophies_seen=seen,
+        newly_unlocked=newly,
+        already_unlocked=already,
+    )
+
+
 # -- Zero-auth offline JSON import --------------------------------------------
 
 

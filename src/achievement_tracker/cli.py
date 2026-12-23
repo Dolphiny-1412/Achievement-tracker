@@ -831,6 +831,170 @@ def _sync_ended_steam_games(
     return total_new
 
 
+def _sync_ended_games_extras(
+    conn: sqlite3.Connection,
+    data_dir: Path,
+    ended_game_ids: Sequence[int],
+) -> int:
+    """Catch local save files, save playtime, and optional online Steam unlocks right when a game exits."""
+    if not ended_game_ids:
+        return 0
+    from .playtime import sync_save_playtime
+    from .unlocks import sync_derived_platinums
+    from .watchers import FileWatchSpec, find_achievement_files_for_game, sync_file_watch_spec
+
+    names = {g.id: g.name for g in list_games(conn)}
+    total_new = 0
+    for gid in dict.fromkeys(ended_game_ids):
+        gname = names.get(gid)
+        if not gname:
+            continue
+        # 1. Auto-discovered local save achievement files (checks all standard save roots + install dir)
+        try:
+            for idx, (fpath, fmt) in enumerate(find_achievement_files_for_game(conn, gid)):
+                spec = FileWatchSpec(id=f"auto_exit_{gid}_{idx}", game=gname, file_path=fpath, format=fmt)
+                synced = sync_file_watch_spec(conn, spec)
+                if synced is not None and synced[2].newly_unlocked > 0:
+                    total_new += synced[2].newly_unlocked
+                    print(
+                        f"synced local save for {gname}: {synced[2].newly_unlocked} new achievement(s)",
+                        flush=True,
+                    )
+        except (OSError, WatcherConfigError, UnknownGameError):
+            pass
+        # 2. Monotonic save-file playtime check
+        try:
+            sync_save_playtime(
+                conn,
+                game_id=gid,
+                search_roots=[] if "PYTEST_CURRENT_TEST" in os.environ else None,
+            )
+        except OSError:
+            pass
+        # 3. Online Steam check for this 1 exited game (catches cloud-first unlocks when API key is saved)
+        if "PYTEST_CURRENT_TEST" not in os.environ:
+            try:
+                api_key = resolve_secret("steam_api_key") or ""
+                sid = find_local_steam_id()
+                if api_key and sid:
+                    links = [e for e in list_external_ids(conn, game_id=gid) if e.platform == "steam"]
+                    for link in links[:1]:
+                        items = fetch_steam_achievements(
+                            api_key=api_key,
+                            steam_id=sid,
+                            app_id=link.external_id,
+                            data_dir=data_dir,
+                        )
+                        if items:
+                            s = record_imported_achievements(
+                                conn,
+                                game_id=gid,
+                                items=items,
+                                source="platform_import",
+                                origin="platform_import",
+                                verification_level="platform_verified",
+                                adapter_id="steam",
+                            )
+                            if s.newly_unlocked > 0:
+                                total_new += s.newly_unlocked
+                                print(
+                                    f"synced online Steam for {gname}: {s.newly_unlocked} new achievement(s)",
+                                    flush=True,
+                                )
+            except (AdapterError, PluginDisabledError, OSError):
+                pass
+    try:
+        sync_derived_platinums(conn)
+    except sqlite3.Error:
+        pass
+    return total_new
+
+
+def _background_auto_sync_worker(db_path: Path, stop: threading.Event) -> None:
+    """Lightweight non-blocking background worker for startup catch-up & periodic delta syncs."""
+    from .adapters.psn import sync_psn_recent_delta
+    from .adapters.steam import link_local_steam_appids
+    from .unlocks import sync_derived_platinums
+    from .watchers import auto_discover_appid_directories
+
+    data_dir = db_path.parent
+    # Brief initial delay so server startup & initial browser load stay instant
+    if stop.wait(5.0):
+        return
+
+    # 1. One-time startup offline catch-up: link local steam_appid.txt, auto-find save folders, read Steam .bin
+    try:
+        conn = open_database(db_path)
+        try:
+            try:
+                link_local_steam_appids(conn)
+            except OSError:
+                pass
+            try:
+                wcfg = load_watcher_config(data_dir)
+                if not wcfg.appid_dirs:
+                    found = auto_discover_appid_directories(conn, include_unlinked=True)
+                    if found:
+                        save_watcher_config(
+                            data_dir,
+                            WatcherConfig(
+                                shadps4_dirs=wcfg.shadps4_dirs,
+                                rpcs3_dirs=wcfg.rpcs3_dirs,
+                                appid_dirs=tuple(p for p, _cnt in found),
+                                file_watchers=wcfg.file_watchers,
+                                scan_install_dirs=wcfg.scan_install_dirs,
+                            ),
+                        )
+            except (OSError, WatcherConfigError):
+                pass
+            # Offline local Steam .bin catch-up for all Steam-linked games (~1.5s, zero network)
+            for link in list_external_ids(conn):
+                if stop.is_set():
+                    return
+                if link.platform != "steam":
+                    continue
+                try:
+                    items = read_local_steam_achievements(link.external_id)
+                except (LocalSteamError, OSError):
+                    continue
+                if items:
+                    record_imported_achievements(
+                        conn,
+                        game_id=link.game_id,
+                        items=items,
+                        source="platform_import",
+                        origin="platform_import",
+                        verification_level="platform_verified",
+                        adapter_id="steam",
+                    )
+            sync_derived_platinums(conn)
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        pass
+
+    # 2. Periodic 5-minute lightweight delta sync (PSN recent 10 titles = 1 API call when nothing changed)
+    while not stop.is_set():
+        try:
+            npsso = resolve_secret("psn_npsso") or ""
+            if npsso and "psn" in load_enabled_plugins(data_dir):
+                conn = open_database(db_path)
+                try:
+                    res = sync_psn_recent_delta(conn, npsso=npsso, data_dir=data_dir, recent_limit=10)
+                    if res.newly_unlocked > 0:
+                        sync_derived_platinums(conn)
+                        print(
+                            f"background PSN sync: {res.newly_unlocked} new trophy/trophies across {res.games_synced} game(s)",
+                            flush=True,
+                        )
+                finally:
+                    conn.close()
+        except (AdapterError, PluginDisabledError, sqlite3.Error, OSError):
+            pass
+        if stop.wait(300.0):
+            break
+
+
 def run_monitor(
     db_path: Path,
     provider: ProcessProvider,
@@ -869,6 +1033,15 @@ def run_monitor(
         )
     conn = open_database(db_path)
     notify_cursor = to_iso(utc_now() - timedelta(milliseconds=1))
+    bg_thread: threading.Thread | None = None
+    if not once and enable_watchers and "PYTEST_CURRENT_TEST" not in os.environ:
+        bg_thread = threading.Thread(
+            target=_background_auto_sync_worker,
+            args=(db_path, stop),
+            name="bg-auto-sync",
+            daemon=True,
+        )
+        bg_thread.start()
     try:
         tracker = SessionTracker(conn, provider, end_grace_seconds=grace)
         recovery = tracker.recover()
@@ -890,7 +1063,36 @@ def run_monitor(
             ):
                 for unlock in evaluate_database(conn, active_rules):
                     print(f"unlocked: {_format_unlock(unlock)}", flush=True)
+            started_gids = [gid for gid, _sid in poll_result.started] if (not poll_result.error and poll_result.started) else []
+            if started_gids and not once and "PYTEST_CURRENT_TEST" not in os.environ:
+                # If a newly launched game has 0 achievements yet, auto-load its catalog in the background
+                def _enrich_started(gids: list[int]) -> None:
+                    try:
+                        c2 = open_database(db_path)
+                        try:
+                            need = [
+                                g
+                                for g in gids
+                                if c2.execute(
+                                    "SELECT 1 FROM achievements WHERE game_id = ? LIMIT 1", (g,)
+                                ).fetchone()
+                                is None
+                            ]
+                            if need:
+                                auto_enrich_game_catalogs(
+                                    c2,
+                                    need,
+                                    data_dir=db_path.parent,
+                                    api_key=resolve_secret("steam_api_key"),
+                                )
+                        finally:
+                            c2.close()
+                    except (AdapterError, PluginDisabledError, sqlite3.Error, OSError):
+                        pass
+
+                threading.Thread(target=_enrich_started, args=(list(started_gids),), daemon=True).start()
             ended_gids = [gid for gid, _sid in poll_result.ended] if (not poll_result.error and poll_result.ended) else []
+            watcher_got_new = False
             if live_watchers is not None and not poll_result.error:
                 active_ids = list(tracker.active_sessions.keys())
                 for hit in live_watchers.poll(
@@ -898,13 +1100,22 @@ def run_monitor(
                     active_game_ids=active_ids,
                     force_game_ids=ended_gids,
                 ):
+                    watcher_got_new = True
                     print(
                         f"live unlock [{hit.source}] {hit.game_name}: "
                         f"{hit.newly_unlocked} new achievement(s)",
                         flush=True,
                     )
+            if watcher_got_new:
+                from .unlocks import sync_derived_platinums
+
+                try:
+                    sync_derived_platinums(conn)
+                except sqlite3.Error:
+                    pass
             if sync_steam_on_exit and ended_gids:
                 _sync_ended_steam_games(conn, ended_gids)
+                _sync_ended_games_extras(conn, db_path.parent, ended_gids)
                 _sync_ended_valorant_if_configured(conn, db_path.parent, ended_gids)
             if active_notifier is not None and not poll_result.error:
                 _, notify_cursor = dispatch_unlock_notifications(
