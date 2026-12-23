@@ -720,3 +720,106 @@ def test_trophy_hunter_planner_and_analytics(tmp_path: Path) -> None:
         conn.close()
 
 
+def test_custom_wav_timeline_ra_sync_and_launch_mode(tmp_path: Path) -> None:
+    from achievement_tracker.adapters import HttpResponse
+    from achievement_tracker.adapters.retroachievements import sync_retroachievements_account
+    from achievement_tracker.notifications import (
+        clear_custom_sound,
+        custom_sound_status,
+        save_custom_sound,
+        scale_wav_volume,
+    )
+    from achievement_tracker.plugins import set_plugin_enabled
+
+    # 1. launch_mode validation
+    s = save_user_settings(tmp_path, {"launch_mode": "browser", "ra_username": "RetroPlayer"})
+    assert s.launch_mode == "browser"
+    assert s.ra_username == "RetroPlayer"
+    with pytest.raises(ValueError):
+        save_user_settings(tmp_path, {"launch_mode": "invalid"})
+
+    # 2. Custom WAV validation, scaling & HTTP upload/download/clear
+    valid_wav = synthesize_trophy_chime_wav("gold", pack="classic", volume=100)
+    saved_path = save_custom_sound(tmp_path, "unlock", valid_wav)
+    assert saved_path.is_file()
+    assert custom_sound_status(tmp_path) == {"unlock": True, "platinum": False}
+    scaled = scale_wav_volume(valid_wav, 25)
+    assert scaled.startswith(b"RIFF") and len(scaled) == len(valid_wav)
+    with pytest.raises(ValueError):
+        save_custom_sound(tmp_path, "unlock", b"not a wav file")
+    assert clear_custom_sound(tmp_path, "unlock") is True
+
+    # 3. RetroAchievements 1-click account sync
+    set_plugin_enabled(tmp_path, "retroachievements", True)
+
+    class _FakeRaFetcher:
+        def get(self, url: str, *, headers=None, timeout: float = 15.0):
+            if "API_GetUserRecentlyPlayedGames" in url:
+                body = json.dumps([{"GameID": 1001, "Title": "Chrono Trigger", "ConsoleName": "SNES"}])
+                return HttpResponse(200, body.encode("utf-8"))
+            body = json.dumps(
+                {
+                    "Achievements": {
+                        "1": {
+                            "ID": 1,
+                            "Title": "Millennial Fair",
+                            "Description": "Visit the fair",
+                            "DateEarnedHardcore": "2026-06-01 10:00:00",
+                            "Points": 10,
+                            "BadgeName": "12345",
+                        }
+                    }
+                }
+            )
+            return HttpResponse(200, body.encode("utf-8"))
+
+    db_path = tmp_path / "tracker.db"
+    conn = open_database(db_path)
+    try:
+        ra_res = sync_retroachievements_account(
+            conn,
+            api_key="test_ra_key",
+            username="RetroPlayer",
+            data_dir=tmp_path,
+            fetcher=_FakeRaFetcher(),
+            clock=_fixed_clock,
+        )
+        assert ra_res.games_synced == 1
+        assert ra_res.games_created == 1
+        assert ra_res.newly_unlocked == 1
+    finally:
+        conn.close()
+
+    # 4. HTTP Timeline + Custom Sound upload/serve/clear endpoints
+    server = make_server(db_path, port=0)
+    port = server.server_address[1]
+    import threading
+
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        base = f"http://127.0.0.1:{port}"
+        csrf = json.loads(urllib.request.urlopen(f"{base}/api/csrf").read())["csrf_token"]
+
+        tl = json.loads(urllib.request.urlopen(f"{base}/api/timeline").read())
+        assert tl["total"] == 1
+        assert tl["items"][0]["title"] == "Millennial Fair"
+        assert tl["items"][0]["month_key"] == "2026-06"
+
+        b64_wav = "data:audio/wav;base64," + base64.b64encode(valid_wav).decode("ascii")
+        req = urllib.request.Request(
+            f"{base}/api/actions/set-custom-sound",
+            data=json.dumps({"slot": "platinum", "data_base64": b64_wav}).encode("utf-8"),
+            headers={"Content-Type": "application/json", "X-CSRF-Token": csrf},
+            method="POST",
+        )
+        up = json.loads(urllib.request.urlopen(req).read())
+        assert up["status"]["platinum"] is True
+        dl_wav = urllib.request.urlopen(f"{base}/api/custom-sound/platinum").read()
+        assert dl_wav == valid_wav
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+

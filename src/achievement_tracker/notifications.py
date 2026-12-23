@@ -265,27 +265,130 @@ def synthesize_trophy_chime_wav(
     return buf.getvalue()
 
 
+MAX_CUSTOM_WAV_BYTES = 2 * 1024 * 1024
+VALID_CUSTOM_SOUND_SLOTS = frozenset({"unlock", "platinum"})
+
+
+def custom_sound_path(data_dir: Path, slot: str) -> Path:
+    s = (slot or "").strip().lower()
+    if s not in VALID_CUSTOM_SOUND_SLOTS:
+        raise ValueError(f"sound slot must be one of {sorted(VALID_CUSTOM_SOUND_SLOTS)}")
+    return Path(data_dir) / "sounds" / f"custom_{s}.wav"
+
+
+def validate_custom_wav_bytes(raw: bytes) -> bytes:
+    """Strictly validate a user-uploaded PCM .wav file (<= 2 MiB, RIFF/WAVE)."""
+    if not raw:
+        raise ValueError("WAV file is empty")
+    if len(raw) > MAX_CUSTOM_WAV_BYTES:
+        raise ValueError("WAV file must be 2 MB or smaller")
+    if not (raw.startswith(b"RIFF") and raw[8:12] == b"WAVE"):
+        raise ValueError("file must be a valid .wav (RIFF/WAVE) audio file")
+    try:
+        with wave.open(io.BytesIO(raw), "rb") as wf:
+            ch = wf.getnchannels()
+            sw = wf.getsampwidth()
+            fr = wf.getframerate()
+            nf = wf.getnframes()
+            if ch not in (1, 2) or sw not in (1, 2) or fr < 8000 or fr > 96000 or nf <= 0:
+                raise ValueError("WAV must be 8-bit or 16-bit PCM mono/stereo (8–96 kHz)")
+            if (nf / fr) > 15.0:
+                raise ValueError("custom unlock sound must be 15 seconds or shorter")
+    except wave.Error as exc:
+        raise ValueError(f"invalid WAV file: {exc}") from exc
+    return raw
+
+
+def save_custom_sound(data_dir: Path, slot: str, raw: bytes) -> Path:
+    """Validate and save a custom .wav file into ``<data_dir>/sounds/``."""
+    clean = validate_custom_wav_bytes(raw)
+    dest = custom_sound_path(data_dir, slot)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_suffix(".wav.tmp")
+    tmp.write_bytes(clean)
+    os.replace(tmp, dest)
+    return dest
+
+
+def clear_custom_sound(data_dir: Path, slot: str) -> bool:
+    dest = custom_sound_path(data_dir, slot)
+    if dest.is_file():
+        dest.unlink(missing_ok=True)
+        return True
+    return False
+
+
+def custom_sound_status(data_dir: Path | None) -> dict[str, bool]:
+    if data_dir is None:
+        return {"unlock": False, "platinum": False}
+    return {
+        "unlock": custom_sound_path(data_dir, "unlock").is_file(),
+        "platinum": custom_sound_path(data_dir, "platinum").is_file(),
+    }
+
+
+def scale_wav_volume(raw: bytes, volume: int) -> bytes:
+    """Scale 16-bit (or 8-bit) PCM WAV samples by perceptual volume (0..100)."""
+    clamped = max(0, min(100, int(volume)))
+    if clamped >= 100:
+        return raw
+    gain = (clamped / 100.0) ** 1.4 if clamped > 0 else 0.0
+    try:
+        with wave.open(io.BytesIO(raw), "rb") as rf:
+            params = rf.getparams()
+            frames = rf.readframes(params.nframes)
+        if params.sampwidth == 2:
+            count = len(frames) // 2
+            samples = struct.unpack(f"<{count}h", frames)
+            scaled = struct.pack(
+                f"<{count}h",
+                *(max(-32767, min(32767, int(s * gain))) for s in samples),
+            )
+        elif params.sampwidth == 1:
+            scaled = bytes(
+                max(0, min(255, int(128 + (b - 128) * gain))) for b in frames
+            )
+        else:
+            return raw
+        out = io.BytesIO()
+        with wave.open(out, "wb") as wf:
+            wf.setparams(params)
+            wf.writeframes(scaled)
+        return out.getvalue()
+    except (wave.Error, struct.error):
+        return raw
+
+
 def play_trophy_chime(
     grade: str | None,
     *,
     sound_enabled: bool = True,
     sound_pack: str = "classic",
     sound_volume: int = 75,
+    data_dir: Path | None = None,
     blocking: bool = False,
 ) -> bool:
-    """Play the native tiered trophy chime on Windows via stdlib ``winsound``.
-
-    Python's ``winsound`` forbids combining ``SND_MEMORY`` with ``SND_ASYNC``,
-    so non-blocking playback runs ``winsound.PlaySound(wav, SND_MEMORY)`` on a
-    tiny daemon thread.
-    """
+    """Play the native tiered trophy chime (or user custom .wav) on Windows via stdlib ``winsound``."""
     vol = max(0, min(100, int(sound_volume)))
     if not sound_enabled or vol <= 0 or sys.platform != "win32" or "PYTEST_CURRENT_TEST" in os.environ:
         return False
     try:
         import winsound  # type: ignore[import-not-found]
 
-        wav_data = synthesize_trophy_chime_wav(grade, pack=sound_pack, volume=vol)
+        wav_data: bytes | None = None
+        if data_dir is not None:
+            g_low = (grade or "").strip().lower()
+            slot = "platinum" if g_low == "platinum" else "unlock"
+            cand = custom_sound_path(data_dir, slot)
+            if not cand.is_file() and slot == "platinum":
+                cand = custom_sound_path(data_dir, "unlock")
+            if cand.is_file():
+                try:
+                    wav_data = scale_wav_volume(cand.read_bytes(), vol)
+                except OSError:
+                    wav_data = None
+        if wav_data is None:
+            wav_data = synthesize_trophy_chime_wav(grade, pack=sound_pack, volume=vol)
         if blocking:
             winsound.PlaySound(wav_data, winsound.SND_MEMORY)
             return True
@@ -515,6 +618,7 @@ def _show_win32_overlay_popup(
     play_chime: bool = True,
     sound_pack: str = "classic",
     sound_volume: int = 75,
+    data_dir: Path | None = None,
     hold_ms: int | None = None,
     position: str = "bottom-right",
 ) -> bool:
@@ -814,7 +918,11 @@ def _show_win32_overlay_popup(
         user32.UpdateWindow(hwnd)
         if play_chime:
             play_trophy_chime(
-                grade, sound_enabled=True, sound_pack=sound_pack, sound_volume=sound_volume
+                grade,
+                sound_enabled=True,
+                sound_pack=sound_pack,
+                sound_volume=sound_volume,
+                data_dir=data_dir,
             )
         user32.SetTimer(hwnd, 1, tick_ms, None)
         msg = wintypes.MSG()
@@ -880,6 +988,7 @@ class WindowsOverlayNotifier:
                         play_chime=sound_on,
                         sound_pack=spack,
                         sound_volume=svol,
+                        data_dir=self._data_dir,
                         position=pos,
                     )
             except Exception:
@@ -904,6 +1013,7 @@ class WindowsOverlayNotifier:
                 play_chime=sound_on,
                 sound_pack=spack,
                 sound_volume=svol,
+                data_dir=self._data_dir,
                 position=pos,
             )
         if mode != "desktop":

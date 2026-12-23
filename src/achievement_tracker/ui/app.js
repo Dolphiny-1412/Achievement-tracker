@@ -115,6 +115,13 @@ const state = {
   friends: [],
   selectedFriendId: null,
   friendCompare: null,
+  timelineItems: [],
+  timelineTotal: 0,
+  timelinePlats: 0,
+  timelineHasMore: false,
+  timelineGrade: "all",
+  timelineGame: "all",
+  customSounds: { unlock: false, platinum: false },
   achGameFilter: "all",
   achPlatformFilter: "all",
   achSourceFilter: "all",
@@ -145,8 +152,10 @@ const state = {
     default_ach_sort: "default",
     notification_mode: "desktop",
     notification_position: "bottom-right",
+    launch_mode: "app",
     discord_rpc_enabled: false,
     discord_app_id: "",
+    ra_username: "",
     game_folders: [],
   },
   revealedHiddenIds: new Set(),
@@ -238,9 +247,31 @@ function playUnlockSound(grade, packOverride, volOverride) {
   try {
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
     if (!AudioCtx) return;
+    const g = String(grade || "").toLowerCase();
+    const cs = state.customSounds || { unlock: false, platinum: false };
+    const customSlot = g === "platinum" && cs.platinum ? "platinum" : cs.unlock ? "unlock" : null;
+    if (customSlot) {
+      fetch(`/api/custom-sound/${customSlot}`, { cache: "no-store", credentials: "same-origin" })
+        .then((r) => (r.ok ? r.arrayBuffer() : null))
+        .then((buf) => {
+          if (!buf) return;
+          const ctx = new AudioCtx();
+          return ctx.decodeAudioData(buf).then((decoded) => {
+            const src = ctx.createBufferSource();
+            src.buffer = decoded;
+            const gn = ctx.createGain();
+            gn.gain.value = masterGain;
+            src.connect(gn);
+            gn.connect(ctx.destination);
+            src.onended = () => ctx.close().catch(() => {});
+            src.start(0);
+          });
+        })
+        .catch(() => {});
+      return;
+    }
     const ctx = new AudioCtx();
     const now = ctx.currentTime;
-    const g = String(grade || "").toLowerCase();
     const pack = String(packOverride || (state.settings && state.settings.sound_pack) || "classic").toLowerCase();
     const packProfiles = {
       classic: { wave: null, pitch: 1.0, vol: 1.0 },
@@ -1527,6 +1558,7 @@ function syncGameSelects() {
   };
 
   populate("ach-game-filter", true, true, true);
+  populate("timeline-game-filter", true, false, true);
   populate("manual-ach-game", false, true, true);
   populate("rename-game-select", false, false, true);
   populate("merge-source-select", false, false, true);
@@ -2796,6 +2828,9 @@ function switchTab(target) {
       fetchAchievements().catch((err) => showToast(err.message, false));
     }
   }
+  if (target === "timeline") {
+    fetchTimeline({ append: false }).catch((err) => showToast(err.message, false));
+  }
   if (target === "manage") {
     loadPluginsStatus().catch(() => {});
     loadWatchers().catch(() => {});
@@ -2807,6 +2842,7 @@ function switchTab(target) {
   if (target === "settings") {
     loadUserSettings().catch(() => {});
     loadStartupStatus().catch(() => {});
+    loadCustomSoundsStatus().catch(() => {});
   }
 }
 
@@ -2901,6 +2937,7 @@ function applyUserSettings(s, { applySort = false } = {}) {
   };
   setVal("set-profile-name", state.settings.profile_name || "");
   setVal("set-theme", state.settings.theme || "dark-modern");
+  setVal("set-launch-mode", state.settings.launch_mode || "app");
   setVal("set-date-format", state.settings.date_format || "dd/mm/yyyy");
   setVal("set-default-sort", state.settings.default_ach_sort || "default");
   setVal("set-notification-mode", state.settings.notification_mode || "desktop");
@@ -2911,6 +2948,10 @@ function applyUserSettings(s, { applySort = false } = {}) {
   const svolLbl = document.getElementById("set-sound-volume-val");
   if (svolLbl) svolLbl.textContent = `${svol}%`;
   setVal("set-discord-app-id", state.settings.discord_app_id || "");
+  const raUserIn = document.getElementById("ra-username");
+  if (raUserIn && state.settings.ra_username && !raUserIn.value) {
+    raUserIn.value = state.settings.ra_username;
+  }
   setChk("set-keep-spoilers", state.settings.keep_revealed_spoilers !== false);
   setChk("set-show-progress", state.settings.show_progress_bars !== false);
   setChk("set-sound-enabled", state.settings.sound_enabled !== false);
@@ -3451,6 +3492,106 @@ async function openFriendCompare(friendId) {
   } catch (err) {
     showToast(err.message, false);
   }
+}
+
+function renderCustomSoundsStatus() {
+  const cs = state.customSounds || { unlock: false, platinum: false };
+  const uStat = document.getElementById("custom-unlock-wav-status");
+  const uClr = document.getElementById("btn-clear-custom-unlock");
+  if (uStat) uStat.textContent = cs.unlock ? "Custom .wav active ✓" : "Using sound pack";
+  if (uClr) uClr.classList.toggle("hidden", !cs.unlock);
+  const pStat = document.getElementById("custom-platinum-wav-status");
+  const pClr = document.getElementById("btn-clear-custom-platinum");
+  if (pStat) pStat.textContent = cs.platinum ? "Custom .wav active ✓" : "Using sound pack";
+  if (pClr) pClr.classList.toggle("hidden", !cs.platinum);
+}
+
+async function loadCustomSoundsStatus() {
+  try {
+    const data = await getJson("/api/custom-sounds");
+    state.customSounds = {
+      unlock: Boolean(data.unlock),
+      platinum: Boolean(data.platinum),
+    };
+    renderCustomSoundsStatus();
+  } catch {
+    // Non-fatal
+  }
+}
+
+function renderTimeline() {
+  const feed = document.getElementById("timeline-feed");
+  const note = document.getElementById("timeline-count-note");
+  const moreWrap = document.getElementById("timeline-more-wrap");
+  if (!feed) return;
+  if (note) {
+    note.textContent = `(${state.timelineTotal.toLocaleString()} logged · ${state.timelinePlats} Platinum${state.timelinePlats === 1 ? "" : "s"})`;
+  }
+  const items = state.timelineItems || [];
+  if (items.length === 0) {
+    feed.replaceChildren(el("p", "No unlocked achievements match this filter yet.", "muted small"));
+  } else {
+    const groups = new Map();
+    for (const item of items) {
+      const k = item.month_key || "unknown";
+      if (!groups.has(k)) {
+        groups.set(k, { label: item.month_label || k, items: [] });
+      }
+      groups.get(k).items.push(item);
+    }
+    const sections = [];
+    for (const grp of groups.values()) {
+      const sec = el("div", null, "timeline-month");
+      const head = el("div", null, "timeline-month-head");
+      head.appendChild(el("span", grp.label));
+      head.appendChild(el("span", `${grp.items.length} earned`, "small muted"));
+      sec.appendChild(head);
+      const list = el("div", null, "timeline-list");
+      for (const u of grp.items) {
+        const rowBtn = el("button", null, "timeline-item");
+        rowBtn.type = "button";
+        rowBtn.appendChild(makeAchIconNode(u.icon, u.source, true, true));
+        const body = el("div", null, "timeline-item-body");
+        body.appendChild(el("div", u.title, "ach-title"));
+        const meta = el("div", null, "ach-meta");
+        meta.appendChild(el("span", u.game_name || "Global", "badge"));
+        if (u.grade) meta.appendChild(el("span", u.grade.toUpperCase(), `badge grade-${u.grade}`));
+        if (typeof u.rarity_percent === "number") {
+          meta.appendChild(el("span", `${u.rarity_percent.toFixed(1)}%`, "badge muted"));
+        }
+        if (typeof u.xp === "number" && u.xp > 0) {
+          meta.appendChild(el("span", `+${u.xp} XP`, "badge xp-pill"));
+        }
+        body.appendChild(meta);
+        rowBtn.appendChild(body);
+        rowBtn.appendChild(el("div", fmtTime(u.unlocked_at), "timeline-item-when"));
+        rowBtn.addEventListener("click", () => openAchievementModal(u));
+        list.appendChild(rowBtn);
+      }
+      sec.appendChild(list);
+      sections.push(sec);
+    }
+    feed.replaceChildren(...sections);
+  }
+  if (moreWrap) {
+    moreWrap.classList.toggle("hidden", !state.timelineHasMore);
+  }
+}
+
+async function fetchTimeline({ append = false } = {}) {
+  const offset = append ? state.timelineItems.length : 0;
+  const params = new URLSearchParams();
+  params.set("limit", "100");
+  params.set("offset", String(offset));
+  if (state.timelineGrade !== "all") params.set("grade", state.timelineGrade);
+  if (state.timelineGame !== "all") params.set("game_id", state.timelineGame);
+  const data = await getJson(`/api/timeline?${params.toString()}`);
+  const fresh = Array.isArray(data.items) ? data.items : [];
+  state.timelineItems = append ? state.timelineItems.concat(fresh) : fresh;
+  state.timelineTotal = data.total || state.timelineItems.length;
+  state.timelinePlats = data.platinum_count || 0;
+  state.timelineHasMore = Boolean(data.has_more);
+  renderTimeline();
 }
 
 function renderAnalytics() {
@@ -5217,6 +5358,7 @@ function wireEvents() {
     const payload = {
       profile_name: String(document.getElementById("set-profile-name").value || "").trim(),
       theme: String(document.getElementById("set-theme").value || "dark-modern"),
+      launch_mode: String((document.getElementById("set-launch-mode") && document.getElementById("set-launch-mode").value) || "app"),
       accent_color: String((state.settings && state.settings.accent_color) || ""),
       date_format: String(document.getElementById("set-date-format").value || "dd/mm/yyyy"),
       default_ach_sort: String(document.getElementById("set-default-sort").value || "default"),
@@ -5268,6 +5410,123 @@ function wireEvents() {
           });
         } catch {
           playUnlockSound("gold", pack, vol);
+        }
+      }
+    });
+  }
+
+  const wireCustomWav = (slot, uploadBtnId, clearBtnId, fileInputId) => {
+    const upBtn = document.getElementById(uploadBtnId);
+    const clrBtn = document.getElementById(clearBtnId);
+    const inp = document.getElementById(fileInputId);
+    if (upBtn && inp) {
+      upBtn.addEventListener("click", () => {
+        inp.value = "";
+        inp.click();
+      });
+      inp.addEventListener("change", (e) => {
+        const input = e.currentTarget;
+        const file = input.files && input.files[0];
+        if (!file) return;
+        if (file.size > 2 * 1024 * 1024) {
+          showToast("Custom .wav file must be 2 MB or smaller.", false);
+          input.value = "";
+          return;
+        }
+        const reader = new FileReader();
+        reader.onload = async () => {
+          try {
+            const res = await postAction("/api/actions/set-custom-sound", {
+              slot,
+              data_base64: String(reader.result || ""),
+            });
+            state.customSounds = res.status || state.customSounds;
+            renderCustomSoundsStatus();
+            showToast(`Saved custom ${slot} sound (.wav)! Click Preview to hear it.`, true);
+          } catch (err) {
+            showToast(err.message, false);
+          } finally {
+            input.value = "";
+          }
+        };
+        reader.readAsDataURL(file);
+      });
+    }
+    if (clrBtn) {
+      clrBtn.addEventListener("click", async () => {
+        clrBtn.disabled = true;
+        try {
+          const res = await postAction("/api/actions/set-custom-sound", { slot, clear: true });
+          state.customSounds = res.status || state.customSounds;
+          renderCustomSoundsStatus();
+          showToast(`Cleared custom ${slot} sound (back to sound pack).`, true);
+        } catch (err) {
+          showToast(err.message, false);
+        } finally {
+          clrBtn.disabled = false;
+        }
+      });
+    }
+  };
+  wireCustomWav("unlock", "btn-upload-custom-unlock", "btn-clear-custom-unlock", "custom-unlock-wav-file");
+  wireCustomWav("platinum", "btn-upload-custom-platinum", "btn-clear-custom-platinum", "custom-platinum-wav-file");
+
+  const tlGradeSel = document.getElementById("timeline-grade-filter");
+  if (tlGradeSel) {
+    tlGradeSel.addEventListener("change", (e) => {
+      state.timelineGrade = e.target.value;
+      fetchTimeline({ append: false }).catch((err) => showToast(err.message, false));
+    });
+  }
+  const tlGameSel = document.getElementById("timeline-game-filter");
+  if (tlGameSel) {
+    tlGameSel.addEventListener("change", (e) => {
+      state.timelineGame = e.target.value;
+      fetchTimeline({ append: false }).catch((err) => showToast(err.message, false));
+    });
+  }
+  const btnTlMore = document.getElementById("btn-timeline-more");
+  if (btnTlMore) {
+    btnTlMore.addEventListener("click", () => {
+      fetchTimeline({ append: true }).catch((err) => showToast(err.message, false));
+    });
+  }
+
+  const formRaSync = document.getElementById("form-ra-sync");
+  if (formRaSync) {
+    formRaSync.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const btn = document.getElementById("btn-sync-ra");
+      const info = document.getElementById("ra-connect-info");
+      const user = String((document.getElementById("ra-username") && document.getElementById("ra-username").value) || "").trim();
+      if (!user) {
+        showToast("Enter your RetroAchievements username first.", false);
+        return;
+      }
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = "Syncing RA...";
+      }
+      if (info) info.textContent = `Syncing recently played RetroAchievements games for ${user}...`;
+      try {
+        const res = await postAction("/api/actions/import-ra", {
+          username: user,
+          cache_icons: true,
+        });
+        const msg =
+          `RetroAchievements (${res.username}): ${res.games_synced} game(s) (${res.games_created} new), ` +
+          `${res.definitions_seen} achievements (${res.newly_unlocked} newly unlocked, ${res.icons_downloaded} icons cached).`;
+        if (info) info.textContent = msg;
+        showToast(msg, true);
+        await loadPluginsStatus();
+        await refresh({ forceAchievements: true });
+      } catch (err) {
+        if (info) info.textContent = err.message;
+        showToast(err.message, false);
+      } finally {
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = "Sync RetroAchievements";
         }
       }
     });
@@ -5978,6 +6237,7 @@ loadUserSettings({ applySort: true }).then(() => {
 });
 loadHoyolabZzzStatus();
 loadFriends();
+loadCustomSoundsStatus();
 const initialGame = new URLSearchParams(window.location.search).get("game");
 if (initialGame && /^\d+$/.test(initialGame)) {
   state.achGameFilter = initialGame;

@@ -30,6 +30,7 @@ VALID_ACH_SORTS = frozenset({"default", "recent", "rarity", "common", "grade", "
 VALID_NOTIFICATION_MODES = frozenset({"desktop", "web", "off"})
 VALID_NOTIFICATION_POSITIONS = frozenset({"bottom-right", "bottom-left", "top-right", "top-left"})
 VALID_SOUND_PACKS = frozenset({"classic", "playstation", "xbox", "retro", "soft"})
+VALID_LAUNCH_MODES = frozenset({"app", "browser"})
 _HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
 _DISCORD_APP_ID_RE = re.compile(r"^\d{17,20}$")
 
@@ -49,8 +50,10 @@ class UserSettings:
     default_ach_sort: str = "default"
     notification_mode: str = "desktop"
     notification_position: str = "bottom-right"
+    launch_mode: str = "app"
     discord_rpc_enabled: bool = False
     discord_app_id: str = ""
+    ra_username: str = ""
     game_folders: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
@@ -164,6 +167,23 @@ def _coerce_settings(updates: Mapping[str, Any], *, base: UserSettings) -> UserS
         else:
             raise ValueError("discord_app_id must be empty or a 17–20 digit Discord Application ID")
 
+    launch_mode = base.launch_mode
+    if "launch_mode" in updates:
+        v = str(updates["launch_mode"] or "").strip().lower()
+        if v not in VALID_LAUNCH_MODES:
+            raise ValueError(f"launch_mode must be one of {sorted(VALID_LAUNCH_MODES)}")
+        launch_mode = v
+
+    ra_username = base.ra_username
+    if "ra_username" in updates:
+        raw_ra = updates["ra_username"]
+        if raw_ra is None:
+            ra_username = ""
+        elif isinstance(raw_ra, str):
+            ra_username = raw_ra.strip()[:40]
+        else:
+            raise ValueError("ra_username must be a string")
+
     game_folders = base.game_folders
     if "game_folders" in updates:
         raw_gf = updates["game_folders"]
@@ -195,8 +215,10 @@ def _coerce_settings(updates: Mapping[str, Any], *, base: UserSettings) -> UserS
         default_ach_sort=default_ach_sort,
         notification_mode=notification_mode,
         notification_position=notification_position,
+        launch_mode=launch_mode,
         discord_rpc_enabled=_bool_field("discord_rpc_enabled", base.discord_rpc_enabled),
         discord_app_id=discord_app_id,
+        ra_username=ra_username,
         game_folders=game_folders,
     )
 

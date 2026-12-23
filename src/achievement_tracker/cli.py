@@ -432,9 +432,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("startup_action", choices=["status", "enable", "disable"])
     p.add_argument("--port", type=int, default=8765)
 
-    p = sub.add_parser("serve", help="open the local dashboard in a browser tab")
+    p = sub.add_parser("serve", help="open the local dashboard in a standalone app window or browser tab")
     p.add_argument("--port", type=int, default=8765)
     p.add_argument("--no-browser", action="store_true")
+    p.add_argument("--browser-tab", action="store_true", help="open in a normal browser tab instead of a standalone app window")
     p.add_argument("--with-monitor", action="store_true", help="also run the process monitor")
     p.add_argument("--with-connector", action="store_true", help="also run the loopback TCP connector server")
     p.add_argument("--connector-port", type=int, default=8766)
@@ -2198,9 +2199,13 @@ def _cmd_serve(args, db_path: Path, factory: ProviderFactory) -> int:
         print(f"connector at 127.0.0.1:{cport}  (handshake: {handshake_path})", flush=True)
     print(f"dashboard at {url}  (database: {db_path}); press Ctrl+C to stop", flush=True)
     if not args.no_browser:
-        import webbrowser
+        from .browser_auth import open_dashboard_window
+        from .settings import load_user_settings
 
-        webbrowser.open(url)
+        want_app = not getattr(args, "browser_tab", False) and (
+            load_user_settings(db_path.parent).launch_mode == "app"
+        )
+        open_dashboard_window(url, app_window=want_app)
     try:
         server.serve_forever(poll_interval=0.5)
     except KeyboardInterrupt:

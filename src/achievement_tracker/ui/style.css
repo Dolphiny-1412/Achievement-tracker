@@ -2278,3 +2278,72 @@ tr:last-child td { border-bottom: none; }
   text-align: right;
   font-variant-numeric: tabular-nums;
 }
+.custom-wav-box {
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+}
+.custom-wav-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.timeline-feed {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  margin-top: 12px;
+}
+.timeline-month {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.timeline-month-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-weight: 700;
+  font-size: 0.92rem;
+  color: var(--accent);
+  padding-bottom: 4px;
+  border-bottom: 1px solid var(--line);
+}
+.timeline-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-left: 14px;
+  border-left: 2px solid var(--line-bright);
+}
+.timeline-item {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  text-align: left;
+  color: inherit;
+  cursor: pointer;
+  width: 100%;
+}
+.timeline-item:hover {
+  border-color: var(--accent);
+}
+.timeline-item-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.timeline-item-when {
+  flex-shrink: 0;
+  text-align: right;
+  font-size: 0.78rem;
+  color: var(--muted);
+}

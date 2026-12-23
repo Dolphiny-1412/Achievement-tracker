@@ -79,6 +79,28 @@ def find_chromium_browser() -> Path | None:
     return None
 
 
+def open_dashboard_window(url: str, *, app_window: bool = True) -> bool:
+    """Open the dashboard either as a sleek standalone desktop app window or a browser tab."""
+    if app_window and sys.platform == "win32":
+        browser = find_chromium_browser()
+        if browser is not None:
+            try:
+                creation_flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                subprocess.Popen(
+                    [str(browser), f"--app={url}", "--window-size=1280,840"],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=creation_flags,
+                )
+                return True
+            except OSError:
+                pass
+    import webbrowser
+
+    return bool(webbrowser.open(url))
+
+
 def _pick_free_loopback_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))

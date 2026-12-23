@@ -53,6 +53,7 @@ from .adapters.psn import (
     sync_psn_rarity_for_database,
     sync_psn_trophy_groups_for_database,
 )
+from .adapters.retroachievements import sync_retroachievements_account
 from .adapters.steam import (
     auto_enrich_game_catalogs,
     fetch_owned_steam_appids,
@@ -320,6 +321,8 @@ ACTION_ROUTES = frozenset(
         "/api/actions/delete-friend",
         "/api/actions/import-old-data",
         "/api/actions/preview-sound",
+        "/api/actions/set-custom-sound",
+        "/api/actions/import-ra",
     }
 )
 VALID_GAME_STATUSES = frozenset({"playing", "completed", "backlog", "on_hold", "dropped"})
@@ -1738,6 +1741,103 @@ def build_achievements(
     }
 
 
+def build_timeline(
+    conn: sqlite3.Connection,
+    *,
+    grade: str | None = None,
+    game_id: int | None = None,
+    limit: int = 120,
+    offset: int = 0,
+    clock: Clock = utc_now,
+) -> dict[str, Any]:
+    """Build a chronological Trophy Timeline feed grouped by month/year."""
+    excluded_ids = {
+        int(r[0])
+        for r in conn.execute(
+            "SELECT id FROM games WHERE category = 'app' OR coalesce(hidden, 0) = 1"
+        )
+    }
+    game_names = {int(r["id"]): str(r["name"]) for r in conn.execute("SELECT id, name FROM games")}
+    deduped = load_deduplicated_achievements(conn, game_id=game_id)
+    grade_f = (grade or "").strip().lower()
+    valid_grades = {"platinum", "gold", "silver", "bronze"}
+
+    unlocked_items: list[dict[str, Any]] = []
+    platinum_count = 0
+    for item in deduped:
+        gid = int(item["game_id"]) if item.get("game_id") is not None else None
+        if gid is not None and gid in excluded_ids:
+            continue
+        if not item.get("unlocked") or not item.get("unlocked_at"):
+            continue
+        g_eff = str(item.get("grade") or "").strip().lower()
+        if g_eff == "platinum":
+            platinum_count += 1
+        if grade_f in valid_grades and g_eff != grade_f:
+            continue
+        unlocked_items.append(item)
+
+    unlocked_items.sort(
+        key=lambda x: (str(x["unlocked_at"]), int(x["achievement_id"])),
+        reverse=True,
+    )
+    total = len(unlocked_items)
+    sliced = unlocked_items[offset : offset + limit]
+
+    entries: list[dict[str, Any]] = []
+    for r in sliced:
+        gid = int(r["game_id"]) if r.get("game_id") is not None else None
+        uat = str(r["unlocked_at"])
+        month_key = uat[:7]
+        try:
+            month_label = from_iso(uat).strftime("%B %Y")
+        except ValueError:
+            month_label = month_key
+        entries.append(
+            {
+                "achievement_id": int(r["achievement_id"]),
+                "game_id": gid,
+                "game_name": game_names.get(gid) if gid is not None else "Global",
+                "key": r.get("key"),
+                "title": r["title"],
+                "description": r.get("description"),
+                "how_to_earn": r.get("how_to_earn"),
+                "how_to_earn_source": r.get("how_to_earn_source"),
+                "source": r["source"],
+                "platform": r.get("platform"),
+                "platforms": r.get("platforms", []),
+                "unlocked_platforms": r.get("unlocked_platforms", []),
+                "grade": r.get("grade"),
+                "grade_inferred": bool(r.get("grade_inferred")),
+                "rarity_percent": r.get("rarity_percent"),
+                "xp": (
+                    xp_for_achievement(None if r.get("grade_inferred") else r.get("grade"), r.get("rarity_percent"))
+                    if is_xp_eligible(str(r["source"]), r.get("verification_level"))
+                    else 0
+                ),
+                "icon": _local_icon_route(r.get("icon_path")),
+                "unlocked": True,
+                "unlocked_at": uat,
+                "verification_level": r.get("verification_level"),
+                "origin": r.get("origin"),
+                "is_hidden": bool(r.get("is_hidden")),
+                "missable": bool(r.get("missable")),
+                "pinned": bool(r.get("pinned")),
+                "month_key": month_key,
+                "month_label": month_label,
+            }
+        )
+
+    return {
+        "generated_at": to_iso(clock()),
+        "total": total,
+        "platinum_count": platinum_count,
+        "offset": offset,
+        "has_more": (offset + len(entries)) < total,
+        "items": entries,
+    }
+
+
 def build_v1_games(
     conn: sqlite3.Connection,
     *,
@@ -2112,6 +2212,39 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     parts.query,
                 )
                 return
+        if route == "/api/timeline":
+            def _handle_timeline(conn: sqlite3.Connection, q: dict[str, list[str]]) -> dict[str, Any]:
+                lim = _int_param(q, "limit", 120, 1, 500)
+                off = _int_param(q, "offset", 0, 0, 100000)
+                grd = (q.get("grade") or ["all"])[0]
+                raw_g = (q.get("game_id") or ["all"])[0]
+                gid = int(raw_g) if raw_g.isdigit() else None
+                return build_timeline(
+                    conn,
+                    grade=grd,
+                    game_id=gid,
+                    limit=lim,
+                    offset=off,
+                    clock=self.server.clock,
+                )
+
+            self._api_read(_handle_timeline, parts.query)
+            return
+        if route == "/api/custom-sounds":
+            from .notifications import custom_sound_status
+
+            self._send_json(HTTPStatus.OK, custom_sound_status(self.server.db_path.parent))
+            return
+        if route in ("/api/custom-sound/unlock", "/api/custom-sound/platinum"):
+            from .notifications import custom_sound_path
+
+            slot = route.rsplit("/", 1)[-1]
+            spath = custom_sound_path(self.server.db_path.parent, slot)
+            if not spath.is_file():
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "no custom sound uploaded"})
+                return
+            self._send(HTTPStatus.OK, spath.read_bytes(), "audio/wav")
+            return
         if route == "/api/collections":
             self._api_read(
                 lambda conn, _q: {
@@ -2427,7 +2560,11 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return
         if route == "/api/actions/import-hints":
             max_bytes = MAX_HINT_IMPORT_BODY_BYTES
-        elif route in ("/api/actions/set-game-icon", "/api/actions/import-friend"):
+        elif route in (
+            "/api/actions/set-game-icon",
+            "/api/actions/import-friend",
+            "/api/actions/set-custom-sound",
+        ):
             max_bytes = MAX_ICON_UPLOAD_BODY_BYTES
         else:
             max_bytes = MAX_ACTION_BODY_BYTES
@@ -2513,11 +2650,41 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 from .notifications import play_trophy_chime
 
                 played = play_trophy_chime(
-                    grade, sound_enabled=True, sound_pack=pack, sound_volume=vol
+                    grade,
+                    sound_enabled=True,
+                    sound_pack=pack,
+                    sound_volume=vol,
+                    data_dir=self.server.db_path.parent,
                 )
                 self._send_json(
                     HTTPStatus.OK,
                     {"ok": True, "played": played, "sound_pack": pack, "sound_volume": vol},
+                )
+                return
+
+            if route == "/api/actions/set-custom-sound":
+                from .notifications import clear_custom_sound, custom_sound_status, save_custom_sound
+
+                slot = _body_str(body, "slot").lower()
+                data_dir = self.server.db_path.parent
+                if bool(body.get("clear")):
+                    clear_custom_sound(data_dir, slot)
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {"ok": True, "slot": slot, "status": custom_sound_status(data_dir)},
+                    )
+                    return
+                b64_raw = _body_str(body, "data_base64")
+                if "," in b64_raw and b64_raw.lower().startswith("data:"):
+                    b64_raw = b64_raw.split(",", 1)[1]
+                try:
+                    wav_bytes = base64.b64decode(b64_raw, validate=True)
+                except (binascii.Error, ValueError) as exc:
+                    raise ValueError("invalid base64 WAV payload") from exc
+                save_custom_sound(data_dir, slot, wav_bytes)
+                self._send_json(
+                    HTTPStatus.OK,
+                    {"ok": True, "slot": slot, "status": custom_sound_status(data_dir)},
                 )
                 return
 
@@ -5039,6 +5206,51 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     fid = _body_int(body, "friend_id")
                     removed_name = delete_friend_profile(conn, fid)
                     self._send_json(HTTPStatus.OK, {"ok": True, "deleted": removed_name})
+                    return
+                if route == "/api/actions/import-ra":
+                    data_dir = self.server.db_path.parent
+                    api_key = resolve_secret("ra_api_key", store=self.server.credential_store) or ""
+                    if not api_key:
+                        raise AdapterError(
+                            "RetroAchievements API key not saved yet — paste your Web API key above first."
+                        )
+                    us = load_user_settings(data_dir)
+                    ra_user = (_body_opt_str(body, "username") or us.ra_username or "").strip()
+                    if not ra_user:
+                        raise ValueError("Enter your RetroAchievements username first.")
+                    if ra_user != us.ra_username:
+                        save_user_settings(data_dir, {"ra_username": ra_user})
+                        _save_account_profile(data_dir, "retroachievements", ra_user)
+                    res = sync_retroachievements_account(
+                        conn,
+                        api_key=api_key,
+                        username=ra_user,
+                        data_dir=data_dir,
+                        count=25,
+                        clock=self.server.clock,
+                    )
+                    icons_dl = 0
+                    if bool(body.get("cache_icons", True)) and res.definitions_seen > 0:
+                        ic = cache_icons_for_database(
+                            conn,
+                            cache_dir=data_dir / "cache" / "icons",
+                            platform="retroachievements",
+                            limit=200,
+                        )
+                        icons_dl = ic.downloaded
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "username": res.username,
+                            "games_synced": res.games_synced,
+                            "games_created": res.games_created,
+                            "definitions_seen": res.definitions_seen,
+                            "newly_unlocked": res.newly_unlocked,
+                            "already_unlocked": res.already_unlocked,
+                            "icons_downloaded": icons_dl,
+                        },
+                    )
                     return
             finally:
                 conn.close()

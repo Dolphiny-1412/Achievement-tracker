@@ -390,6 +390,15 @@ def import_portable_data(
             configs_copied += 1
 
     icons_copied = _copy_icons(src_data / "cache" / "icons", dst_data / "cache" / "icons")
+    src_sounds = src_data / "sounds"
+    if src_sounds.is_dir():
+        dst_sounds = dst_data / "sounds"
+        for fn in ("custom_unlock.wav", "custom_platinum.wav"):
+            sf = src_sounds / fn
+            if sf.is_file():
+                dst_sounds.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(sf, dst_sounds / fn)
+                configs_copied += 1
     return PortableImportSummary(
         source_data_dir=src_data,
         target_data_dir=dst_data,

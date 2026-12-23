@@ -302,11 +302,18 @@ def run_windows_tray(
         finally:
             user32.DestroyMenu(menu)
 
+    def _open_dash() -> None:
+        from .browser_auth import open_dashboard_window
+        from .settings import load_user_settings
+
+        want_app = load_user_settings(icon_path.parent).launch_mode == "app"
+        open_dashboard_window(dashboard_url, app_window=want_app)
+
     def _wnd_proc(hwnd: int, msg: int, wparam: int, lparam: int) -> int:
         if msg == WM_TRAYICON:
             event = lparam & 0xFFFF
             if event in (WM_LBUTTONUP, WM_LBUTTONDBLCLK):
-                webbrowser.open(dashboard_url)
+                _open_dash()
                 return 0
             if event == WM_RBUTTONUP:
                 _show_menu(hwnd)
@@ -314,7 +321,7 @@ def run_windows_tray(
         elif msg == WM_COMMAND:
             cmd = wparam & 0xFFFF
             if cmd == ID_OPEN:
-                webbrowser.open(dashboard_url)
+                _open_dash()
             elif cmd == ID_EVALUATE:
                 try:
                     on_evaluate()

@@ -27,6 +27,7 @@
       <nav class="side-nav" aria-label="Primary views">
         <button type="button" class="nav-btn tab active" data-tab="overview">Overview</button>
         <button type="button" class="nav-btn tab" data-tab="achievements">All Achievements</button>
+        <button type="button" class="nav-btn tab" data-tab="timeline">Timeline</button>
         <button type="button" class="nav-btn tab" data-tab="manage">Manage &amp; Sync</button>
         <button type="button" class="nav-btn tab" data-tab="settings">Settings</button>
       </nav>
@@ -468,6 +469,34 @@
         </section>
       </div>
 
+      <!-- TROPHY TIMELINE VIEW -->
+      <div id="tab-timeline" class="tab-panel hidden">
+        <section class="panel-glass">
+          <div class="section-head">
+            <div>
+              <h2 class="compact-title">Trophy Timeline <span id="timeline-count-note" class="muted small"></span></h2>
+              <p class="muted small">Every achievement and Platinum you've earned in chronological order.</p>
+            </div>
+            <div class="filters">
+              <select id="timeline-grade-filter" class="input compact-select" aria-label="Filter timeline by grade">
+                <option value="all">All grades</option>
+                <option value="platinum">Platinums only</option>
+                <option value="gold">Gold</option>
+                <option value="silver">Silver</option>
+                <option value="bronze">Bronze</option>
+              </select>
+              <select id="timeline-game-filter" class="input compact-select" aria-label="Filter timeline by game">
+                <option value="all">All games</option>
+              </select>
+            </div>
+          </div>
+          <div id="timeline-feed" class="timeline-feed"></div>
+          <div id="timeline-more-wrap" class="more-wrap hidden">
+            <button type="button" id="btn-timeline-more" class="btn">Load older trophies</button>
+          </div>
+        </section>
+      </div>
+
       <!-- MANAGE & SYNC VIEW -->
       <div id="tab-manage" class="tab-panel hidden">
         <div class="manage-grid">
@@ -732,6 +761,13 @@
                         <button type="button" id="btn-disconnect-retroachievements" class="btn hidden">Disconnect</button>
                       </form>
                     </li>
+                    <li>
+                      <strong>Enter your RetroAchievements username &amp; sync:</strong>
+                      <form id="form-ra-sync" class="account-step-form sub-step">
+                        <input id="ra-username" name="username" class="input" placeholder="RetroAchievements username" aria-label="RetroAchievements username">
+                        <button type="submit" id="btn-sync-ra" class="btn primary">Sync RetroAchievements</button>
+                      </form>
+                    </li>
                   </ol>
                   <p id="ra-connect-info" class="muted small"></p>
                 </div>
@@ -938,6 +974,12 @@
                     <button type="button" id="btn-reset-accent" class="btn btn-tiny">Reset</button>
                   </div>
                 </div>
+                <label>Window mode (on launch &amp; tray)
+                  <select id="set-launch-mode" name="launch_mode" class="input">
+                    <option value="app">Desktop App Window (Recommended)</option>
+                    <option value="browser">Regular Browser Tab</option>
+                  </select>
+                </label>
                 <label>Date format
                   <select id="set-date-format" name="date_format" class="input">
                     <option value="dd/mm/yyyy">DD/MM/YYYY (e.g. 15/12/2026)</option>
@@ -1016,6 +1058,21 @@
                     <span id="set-sound-volume-val" class="small muted volume-val">75%</span>
                   </div>
                 </label>
+                <div class="stack custom-wav-box">
+                  <span class="small muted">Custom unlock sounds (.wav, optional, up to 2 MB)</span>
+                  <div class="custom-wav-row">
+                    <button type="button" id="btn-upload-custom-unlock" class="btn btn-tiny">Upload Unlock .wav</button>
+                    <button type="button" id="btn-clear-custom-unlock" class="btn btn-tiny hidden">Clear</button>
+                    <span id="custom-unlock-wav-status" class="small muted">Using sound pack</span>
+                    <input type="file" id="custom-unlock-wav-file" class="hidden" accept=".wav,audio/wav,audio/x-wav" aria-label="Upload custom unlock WAV">
+                  </div>
+                  <div class="custom-wav-row">
+                    <button type="button" id="btn-upload-custom-platinum" class="btn btn-tiny">Upload Platinum .wav</button>
+                    <button type="button" id="btn-clear-custom-platinum" class="btn btn-tiny hidden">Clear</button>
+                    <span id="custom-platinum-wav-status" class="small muted">Using sound pack</span>
+                    <input type="file" id="custom-platinum-wav-file" class="hidden" accept=".wav,audio/wav,audio/x-wav" aria-label="Upload custom Platinum WAV">
+                  </div>
+                </div>
                 <label class="setting-toggle">
                   <input type="checkbox" id="set-combine-playtime" name="combine_platform_playtime" checked>
                   <span>
