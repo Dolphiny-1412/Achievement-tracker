@@ -1004,6 +1004,17 @@ function renderOverview() {
   );
   const gCount = summary.game_count !== undefined ? summary.game_count : summary.games.length;
   document.getElementById("game-count").textContent = String(gCount);
+  const wiz = document.getElementById("first-run-wizard");
+  if (wiz) {
+    let dismissed = false;
+    try { dismissed = localStorage.getItem("at_setup_dismissed_v1") === "1"; } catch {}
+    if (!dismissed && (gCount === 0 || state.wizardActive)) {
+      state.wizardActive = true;
+      wiz.classList.remove("hidden");
+    } else if (dismissed || (gCount > 0 && !state.wizardActive)) {
+      wiz.classList.add("hidden");
+    }
+  }
   const appNote = document.getElementById("app-count-note");
   if (appNote) {
     const aCount = summary.app_count || 0;
@@ -6375,6 +6386,161 @@ function wireEvents() {
   const btnSyncHoyo = document.getElementById("btn-sync-hoyolab-zzz");
   if (btnSyncHoyo) {
     btnSyncHoyo.addEventListener("click", () => syncHoyolabZzzNow(btnSyncHoyo, "Sync ZZZ Summary"));
+  }
+
+  // First-Run Setup Wizard controls (visible on brand-new 0-game installs)
+  const wizCard = document.getElementById("first-run-wizard");
+  const wizDismiss = document.getElementById("btn-wizard-dismiss");
+  const wizScanGames = document.getElementById("btn-wizard-scan-games");
+  const wizPickFolder = document.getElementById("btn-wizard-pick-folder");
+  const wizSteamKeyless = document.getElementById("btn-wizard-steam-keyless");
+  const wizSignInSteam = document.getElementById("btn-wizard-signin-steam");
+  const wizSignInPsn = document.getElementById("btn-wizard-signin-psn");
+  const wizScanSaves = document.getElementById("btn-wizard-scan-saves");
+  const wizFinish = document.getElementById("btn-wizard-finish");
+  const wizInfo1 = document.getElementById("wizard-step1-info");
+  const wizInfo2 = document.getElementById("wizard-step2-info");
+  const wizInfo3 = document.getElementById("wizard-step3-info");
+
+  function closeSetupWizard() {
+    state.wizardActive = false;
+    try { localStorage.setItem("at_setup_dismissed_v1", "1"); } catch {}
+    if (wizCard) wizCard.classList.add("hidden");
+  }
+  if (wizDismiss) {
+    wizDismiss.addEventListener("click", closeSetupWizard);
+  }
+  if (wizScanGames) {
+    wizScanGames.addEventListener("click", async () => {
+      wizScanGames.disabled = true;
+      wizScanGames.textContent = "Scanning...";
+      if (wizInfo1) wizInfo1.textContent = "Scanning Steam, Epic, Xbox, Ubisoft, Battle.net, GOG, Riot & common folders...";
+      try {
+        const res = await postAction("/api/actions/scan-library", {
+          steam: true, epic: true, xbox: true, ubisoft: true, battlenet: true, gog: true, riot: true,
+          add: true, by_folder: true,
+        });
+        const msg = `Found ${res.found} game(s), added ${res.added} new!`;
+        if (wizInfo1) wizInfo1.textContent = msg;
+        showToast(msg, true);
+        await refresh({ forceAchievements: true });
+      } catch (err) {
+        if (wizInfo1) wizInfo1.textContent = err.message;
+        showToast(err.message, false);
+      } finally {
+        wizScanGames.disabled = false;
+        wizScanGames.textContent = "Scan PC for Games";
+      }
+    });
+  }
+  if (wizPickFolder) {
+    wizPickFolder.addEventListener("click", async () => {
+      wizPickFolder.disabled = true;
+      try {
+        const picked = await postAction("/api/actions/browse-folder", { title: "Choose your Games folder" });
+        if (picked && picked.path) {
+          if (wizInfo1) wizInfo1.textContent = `Scanning ${picked.path}...`;
+          const res = await postAction("/api/actions/scan-library", {
+            folder: picked.path, add: true, by_folder: true, common_folders: false,
+          });
+          const msg = `Added ${res.added} game(s) from ${picked.path}!`;
+          if (wizInfo1) wizInfo1.textContent = msg;
+          showToast(msg, true);
+          await refresh({ forceAchievements: true });
+        }
+      } catch (err) {
+        if (wizInfo1) wizInfo1.textContent = err.message;
+        showToast(err.message, false);
+      } finally {
+        wizPickFolder.disabled = false;
+      }
+    });
+  }
+  if (wizSteamKeyless) {
+    wizSteamKeyless.addEventListener("click", async () => {
+      wizSteamKeyless.disabled = true;
+      try {
+        await postAction("/api/actions/toggle-plugin", { plugin_id: "steam", enabled: true });
+        const msg = "Steam achievement lists enabled (no login needed)!";
+        if (wizInfo2) wizInfo2.textContent = msg;
+        showToast(msg, true);
+        await loadPlugins();
+      } catch (err) {
+        if (wizInfo2) wizInfo2.textContent = err.message;
+        showToast(err.message, false);
+      } finally {
+        wizSteamKeyless.disabled = false;
+      }
+    });
+  }
+  if (wizSignInSteam) {
+    wizSignInSteam.addEventListener("click", async () => {
+      wizSignInSteam.disabled = true;
+      if (wizInfo2) wizInfo2.textContent = "Opening Steam sign-in window...";
+      try {
+        const res = await postAction("/api/actions/browser-signin", { provider: "steam" });
+        const msg = res.connected
+          ? `Connected Steam${res.account_label ? ` (${res.account_label})` : ""}!`
+          : "Steam sign-in cancelled.";
+        if (wizInfo2) wizInfo2.textContent = msg;
+        showToast(msg, Boolean(res.connected));
+        await loadPlugins();
+      } catch (err) {
+        if (wizInfo2) wizInfo2.textContent = err.message;
+        showToast(err.message, false);
+      } finally {
+        wizSignInSteam.disabled = false;
+      }
+    });
+  }
+  if (wizSignInPsn) {
+    wizSignInPsn.addEventListener("click", async () => {
+      wizSignInPsn.disabled = true;
+      if (wizInfo2) wizInfo2.textContent = "Opening PlayStation sign-in window...";
+      try {
+        const res = await postAction("/api/actions/browser-signin", { provider: "psn" });
+        const msg = res.connected
+          ? `Connected PlayStation${res.account_label ? ` (${res.account_label})` : ""}!`
+          : "PlayStation sign-in cancelled.";
+        if (wizInfo2) wizInfo2.textContent = msg;
+        showToast(msg, Boolean(res.connected));
+        await loadPlugins();
+      } catch (err) {
+        if (wizInfo2) wizInfo2.textContent = err.message;
+        showToast(err.message, false);
+      } finally {
+        wizSignInPsn.disabled = false;
+      }
+    });
+  }
+  if (wizScanSaves) {
+    wizScanSaves.addEventListener("click", () => {
+      switchTab("manage");
+      const perm = document.getElementById("device-scan-permission");
+      if (perm) {
+        perm.classList.remove("hidden");
+        perm.scrollIntoView({ behavior: "smooth", block: "center" });
+      }
+    });
+  }
+  if (wizFinish) {
+    wizFinish.addEventListener("click", async () => {
+      wizFinish.disabled = true;
+      wizFinish.textContent = "Syncing...";
+      if (wizInfo3) wizInfo3.textContent = "Syncing achievements, playtime, and artwork...";
+      try {
+        await postAction("/api/actions/sync-all", {});
+        closeSetupWizard();
+        showToast("Setup complete — your library is ready!", true);
+        await refresh({ forceAchievements: true });
+      } catch (err) {
+        if (wizInfo3) wizInfo3.textContent = err.message;
+        showToast(err.message, false);
+      } finally {
+        wizFinish.disabled = false;
+        wizFinish.textContent = "Finish & Sync Everything";
+      }
+    });
   }
   const btnHeroSyncHoyo = document.getElementById("btn-hero-sync-hoyolab");
   if (btnHeroSyncHoyo) {

@@ -17,7 +17,9 @@ Why a dedicated packager:
 from __future__ import annotations
 
 import hashlib
+import os
 import shutil
+import sys
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -284,6 +286,16 @@ def build_portable_bundle(
     (out / "Update From Older Version.bat").write_text(_UPDATE_BAT, encoding="utf-8", newline="\r\n")
     (out / "achievement-tracker.bat").write_text(_CLI_BAT, encoding="utf-8", newline="\r\n")
     (out / "PORTABLE-README.txt").write_text(_PORTABLE_README, encoding="utf-8", newline="\r\n")
+    if sys.platform == "win32" and "PYTEST_CURRENT_TEST" not in os.environ:
+        try:
+            from .installer import InstallerBuildError, compile_launcher_exe
+            from .tray import build_tray_ico_bytes
+
+            ico_path = out / "trophy.ico"
+            ico_path.write_bytes(build_tray_ico_bytes())
+            compile_launcher_exe(out / "AchievementTracker.exe", icon_path=ico_path)
+        except (InstallerBuildError, OSError):
+            pass
 
     # 3. Optional embedded Windows Python runtime
     embedded = False

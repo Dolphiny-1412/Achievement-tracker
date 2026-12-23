@@ -123,8 +123,15 @@ def build_startup_command(
     port: int = 8765,
     db_path: Path | None = None,
 ) -> str:
-    """Build the command line stored in HKCU\\...\\Run using ``pythonw.exe`` if present."""
+    """Build the command line stored in HKCU\\...\\Run using native ``AchievementTracker.exe`` or ``pythonw.exe``."""
     exe = (python_exe or Path(sys.executable)).resolve()
+    if python_exe is None and db_path is None:
+        native_launcher = exe.parent.parent / "AchievementTracker.exe"
+        if native_launcher.is_file():
+            cmd = f'"{native_launcher}" --tray'
+            if port != 8765:
+                cmd += f" --port {port}"
+            return cmd
     pythonw = exe.with_name("pythonw.exe")
     launcher = pythonw if pythonw.is_file() else exe
     parts = [f'"{launcher}"', "-m", "achievement_tracker"]

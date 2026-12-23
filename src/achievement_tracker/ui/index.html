@@ -108,6 +108,55 @@
           <div id="playing-hero-list" class="playing-hero-list"></div>
         </section>
 
+        <section id="first-run-wizard" class="panel-glass wizard-card hidden" aria-label="First-time setup wizard">
+          <div class="section-head">
+            <div>
+              <h2 class="compact-title">Welcome to Achievement Tracker</h2>
+              <p class="muted small">Set up your library in 3 quick steps — everything stays private on your PC.</p>
+            </div>
+            <button type="button" id="btn-wizard-dismiss" class="btn small-btn">Skip for now</button>
+          </div>
+          <div class="wizard-steps">
+            <div class="wizard-step">
+              <div class="wizard-step-num">1</div>
+              <div class="wizard-step-body">
+                <strong>Find Your PC Games</strong>
+                <p class="muted small">Auto-detect Steam, Epic, Xbox, Ubisoft, Battle.net, GOG, Riot, and common game folders.</p>
+                <div class="btn-row">
+                  <button type="button" id="btn-wizard-scan-games" class="btn primary small-btn">Scan PC for Games</button>
+                  <button type="button" id="btn-wizard-pick-folder" class="btn small-btn">Pick a Folder...</button>
+                </div>
+                <p id="wizard-step1-info" class="small muted"></p>
+              </div>
+            </div>
+            <div class="wizard-step">
+              <div class="wizard-step-num">2</div>
+              <div class="wizard-step-body">
+                <strong>Connect Your Accounts (Optional)</strong>
+                <p class="muted small">Sync official trophies &amp; achievements, or enable Steam lists with zero login.</p>
+                <div class="btn-row">
+                  <button type="button" id="btn-wizard-steam-keyless" class="btn small-btn">Enable Steam Lists (No Login)</button>
+                  <button type="button" id="btn-wizard-signin-steam" class="btn small-btn">Sign in with Steam</button>
+                  <button type="button" id="btn-wizard-signin-psn" class="btn small-btn">Sign in with PlayStation</button>
+                </div>
+                <p id="wizard-step2-info" class="small muted"></p>
+              </div>
+            </div>
+            <div class="wizard-step">
+              <div class="wizard-step-num">3</div>
+              <div class="wizard-step-body">
+                <strong>Find Local Save Files &amp; Sync</strong>
+                <p class="muted small">Ask permission to scan your PC read-only for any local achievement files, then sync everything.</p>
+                <div class="btn-row">
+                  <button type="button" id="btn-wizard-scan-saves" class="btn small-btn">Scan PC for Save Files</button>
+                  <button type="button" id="btn-wizard-finish" class="btn primary small-btn">Finish &amp; Sync Everything</button>
+                </div>
+                <p id="wizard-step3-info" class="small muted"></p>
+              </div>
+            </div>
+          </div>
+        </section>
+
         <section id="xp-banner" class="xp-banner panel-glass" aria-label="Player experience and rank">
           <div class="xp-left">
             <div class="xp-level-badge" id="xp-level">Lv. 1</div>

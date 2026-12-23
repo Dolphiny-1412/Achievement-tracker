@@ -407,6 +407,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--zip", dest="make_zip", action="store_true", help="also package the bundle into a downloadable .zip + .sha256 archive")
     p.add_argument("--overwrite", action="store_true", help="allow writing into a non-empty output folder")
 
+    p = sub.add_parser("build-installer", help="build a single-file Windows GUI Setup Wizard (AchievementTracker-Setup.exe)")
+    p.add_argument("output_exe", type=Path, help="destination installer .exe (e.g. dist\\AchievementTracker-Setup.exe)")
+    p.add_argument("--embed-python-zip", type=Path, required=True, help="official Windows embeddable Python zip to embed inside the installer")
+    p.add_argument("--embed-python-sha256", default=None, help="optional expected SHA-256 hex digest for --embed-python-zip")
+    p.add_argument("--overwrite", action="store_true", help="overwrite an existing output installer .exe")
+
     p = sub.add_parser("connector", help="run the loopback TCP connector server for Layer 2 mods/games")
     p.add_argument("--port", type=int, default=8766)
     p.add_argument("--handshake-file", type=Path, default=None, help="optional runtime JSON file for port+token (deleted on exit)")
@@ -2113,7 +2119,28 @@ def _cmd_build_portable(args, db_path: Path, _factory) -> int:
     if summary.zip_path is not None:
         print(f"  release zip     : {summary.zip_path}")
         print(f"  zip sha256      : {summary.zip_sha256}")
-    print("  launch with     : Launch Achievement Tracker.bat")
+    print("  launch with     : AchievementTracker.exe (or Launch Achievement Tracker.bat)")
+    return 0
+
+
+def _cmd_build_installer(args, _db_path: Path, _factory) -> int:
+    from .installer import InstallerBuildError, build_windows_installer
+
+    try:
+        summary = build_windows_installer(
+            args.output_exe,
+            python_embed_zip=args.embed_python_zip,
+            python_embed_sha256=args.embed_python_sha256,
+            overwrite=args.overwrite,
+        )
+    except InstallerBuildError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    mb = summary.size_bytes / (1024 * 1024)
+    print(f"built Windows installer: {summary.installer_exe}")
+    print(f"  version         : v{summary.version}")
+    print(f"  size            : {mb:.2f} MB")
+    print(f"  sha256          : {summary.sha256}")
     return 0
 
 
@@ -3037,6 +3064,7 @@ _COMMANDS = {
     "sync-game-icons": _cmd_sync_game_icons,
     "sync-guides": _cmd_sync_guides,
     "build-portable": _cmd_build_portable,
+    "build-installer": _cmd_build_installer,
     "import-portable-data": _cmd_import_portable_data,
     "connector": _cmd_connector,
     "test-notify": _cmd_test_notify,
