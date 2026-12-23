@@ -1973,7 +1973,7 @@ async function ensureCsrfToken() {
   return state.csrfToken;
 }
 
-async function postAction(url, body) {
+async function postAction(url, body, _retried = false) {
   const token = await ensureCsrfToken();
   const res = await fetch(url, {
     method: "POST",
@@ -1985,6 +1985,10 @@ async function postAction(url, body) {
     body: JSON.stringify(body),
   });
   const data = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
+  if (res.status === 403 && !_retried && /csrf/i.test(String(data.error || ""))) {
+    state.csrfToken = null;
+    return postAction(url, body, true);
+  }
   if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
   return data;
 }

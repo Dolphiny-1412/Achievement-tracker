@@ -1218,6 +1218,7 @@ def sync_psn_rarity_for_database(
     data_dir: Path,
     game_id: int | None = None,
     limit: int | None = None,
+    only_missing: bool = False,
     transport: PsnTransport | None = None,
     max_workers: int = 6,
 ) -> tuple[int, int]:
@@ -1227,6 +1228,22 @@ def sync_psn_rarity_for_database(
         data_dir=data_dir,
         required_permission="network:psn",
     )
+    missing_gids: set[int] | None = None
+    if only_missing:
+        missing_gids = {
+            int(r[0])
+            for r in conn.execute(
+                """
+                SELECT DISTINCT game_id FROM achievements
+                WHERE game_id IS NOT NULL
+                  AND source = 'platform_import'
+                  AND lower(coalesce(platform, '')) = 'psn'
+                  AND rarity_percent IS NULL
+                """
+            )
+        }
+        if not missing_gids:
+            return 0, 0
     http = transport or UrllibPsnTransport()
     token = exchange_npsso_for_access_token(npsso, transport=http)
     titles = fetch_psn_titles(token, transport=http)
@@ -1239,6 +1256,8 @@ def sync_psn_rarity_for_database(
         if target is None:
             continue
         if game_id is not None and target.id != game_id:
+            continue
+        if missing_gids is not None and target.id not in missing_gids:
             continue
         work.append((target.id, title))
     if limit is not None:
@@ -1318,6 +1337,7 @@ def sync_psn_hidden_and_descriptions(
     npsso: str,
     data_dir: Path,
     game_id: int | None = None,
+    only_missing: bool = False,
     transport: PsnTransport | None = None,
     max_workers: int = 6,
 ) -> tuple[int, int]:
@@ -1329,11 +1349,25 @@ def sync_psn_hidden_and_descriptions(
         data_dir=data_dir,
         required_permission="network:psn",
     )
-    http = transport or UrllibPsnTransport()
-    token = exchange_npsso_for_access_token(npsso, transport=http)
     links = [e for e in list_external_ids(conn, game_id=game_id) if e.platform == "psn"]
+    if only_missing and links:
+        missing_gids = {
+            int(r[0])
+            for r in conn.execute(
+                """
+                SELECT DISTINCT game_id FROM achievements
+                WHERE game_id IS NOT NULL
+                  AND source = 'platform_import'
+                  AND lower(coalesce(platform, '')) = 'psn'
+                  AND (description IS NULL OR trim(description) = '')
+                """
+            )
+        }
+        links = [e for e in links if e.game_id in missing_gids]
     if not links:
         return 0, 0
+    http = transport or UrllibPsnTransport()
+    token = exchange_npsso_for_access_token(npsso, transport=http)
 
     def _fetch_one(link):
         svc = None
@@ -1455,6 +1489,7 @@ def sync_psn_account(
     title_filter: str = "",
     transport: PsnTransport | None = None,
     clock: Clock = utc_now,
+    max_workers: int = 6,
 ) -> PsnSyncSummary:
     """Sync all (or filtered) PSN trophy titles and trophies into SQLite."""
     require_plugin_enabled(
@@ -1462,19 +1497,36 @@ def sync_psn_account(
         data_dir=data_dir,
         required_permission="network:psn",
     )
-    token = exchange_npsso_for_access_token(npsso, transport=transport)
-    titles = fetch_psn_titles(token, transport=transport)
+    http = transport or UrllibPsnTransport()
+    token = exchange_npsso_for_access_token(npsso, transport=http)
+    titles = fetch_psn_titles(token, transport=http)
     needle = title_filter.strip().casefold()
     if needle:
         titles = [t for t in titles if needle in t.name.casefold()]
+
+    def _fetch_title(title: PsnTitle) -> tuple[PsnTitle, list[ImportedAchievement] | None]:
+        try:
+            return title, fetch_psn_trophies_for_title(token, title, transport=http)
+        except AdapterError:
+            if len(titles) == 1:
+                raise
+            return title, None
+
+    if transport is None and len(titles) > 1 and max_workers > 1:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(max_workers, len(titles))) as pool:
+            fetched = list(pool.map(_fetch_title, titles))
+    else:
+        fetched = [_fetch_title(title) for title in titles]
 
     created = 0
     linked = 0
     seen = 0
     newly = 0
     already = 0
-    for title in titles:
-        items = fetch_psn_trophies_for_title(token, title, transport=transport)
+    synced = 0
+    for title, items in fetched:
+        if items is None:
+            continue
         with transaction(conn):
             gid, was_new = _resolve_or_create_psn_game(conn, title, clock=clock)
             res = record_imported_achievements(
@@ -1487,6 +1539,7 @@ def sync_psn_account(
                 adapter_id="psn",
                 clock=clock,
             )
+        synced += 1
         if was_new:
             created += 1
         else:
@@ -1496,7 +1549,7 @@ def sync_psn_account(
         already += res.already_unlocked
 
     return PsnSyncSummary(
-        games_synced=len(titles),
+        games_synced=synced,
         games_created=created,
         games_linked_existing=linked,
         trophies_seen=seen,
@@ -1628,7 +1681,9 @@ def sync_psn_trophy_groups_for_database(
     npsso: str,
     data_dir: Path,
     game_id: int | None = None,
+    only_missing: bool = False,
     transport: PsnTransport | None = None,
+    max_workers: int = 6,
 ) -> tuple[int, int]:
     """Backfill official PSN trophy groups (Base Game vs DLC/Chapters) for PSN-linked games.
 
@@ -1646,6 +1701,8 @@ def sync_psn_trophy_groups_for_database(
         WHERE e.platform = 'psn'
     """
     params: tuple = ()
+    if only_missing:
+        sql += " AND a.group_id IS NULL"
     if game_id is not None:
         sql += " AND e.game_id = ?"
         params = (game_id,)
@@ -1672,6 +1729,8 @@ def sync_psn_trophy_groups_for_database(
         "SELECT DISTINCT game_id, key FROM achievements "
         "WHERE game_id IS NOT NULL AND lower(coalesce(platform, '')) = 'psn' AND key LIKE 'psn_%'"
     )
+    if only_missing:
+        key_sql += " AND group_id IS NULL"
     key_params: tuple = ()
     if game_id is not None:
         key_sql += " AND game_id = ?"
@@ -1691,9 +1750,8 @@ def sync_psn_trophy_groups_for_database(
     token = exchange_npsso_for_access_token(npsso, transport=http)
     hdrs = {"Authorization": f"Bearer {token}", "Accept-Language": "en-US"}
 
-    updated_game_ids: set[int] = set()
-    rows_updated = 0
-    for (gid, np_id), svc_hint in targets.items():
+    def _fetch_groups(item: tuple[tuple[int, str], str]) -> tuple[int, list[tuple[str, str, int, int, str]]]:
+        (gid, np_id), svc_hint = item
         svcs = [svc_hint, "trophy" if svc_hint == "trophy2" else "trophy2"]
         def_doc: dict[str, Any] | None = None
         resolved_svc = svc_hint
@@ -1714,7 +1772,7 @@ def sync_psn_trophy_groups_for_database(
                     def_doc = None
                 break
         if def_doc is None:
-            continue
+            return gid, []
         group_names = fetch_psn_trophy_groups(
             token, np_id, np_service_name=resolved_svc, transport=http
         )
@@ -1728,6 +1786,18 @@ def sync_psn_trophy_groups_for_database(
                 continue
             key = f"psn_{np_id}_{tid}"
             updates.append((grp_id, grp_name or "Base Game", 1 if is_dlc else 0, gid, key))
+        return gid, updates
+
+    target_items = list(targets.items())
+    if transport is None and len(target_items) > 1 and max_workers > 1:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(max_workers, len(target_items))) as pool:
+            fetched = list(pool.map(_fetch_groups, target_items))
+    else:
+        fetched = [_fetch_groups(it) for it in target_items]
+
+    updated_game_ids: set[int] = set()
+    rows_updated = 0
+    for gid, updates in fetched:
         if updates:
             with transaction(conn):
                 cur = conn.executemany(

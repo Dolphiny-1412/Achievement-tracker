@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import concurrent.futures
 import hmac
 import json
 import os
@@ -54,6 +55,7 @@ from .adapters.psn import (
 )
 from .adapters.steam import (
     auto_enrich_game_catalogs,
+    fetch_owned_steam_appids,
     fetch_steam_achievements,
     fetch_steam_schema_only,
     search_steam_app_by_title,
@@ -460,9 +462,9 @@ def make_server(
 
 
 def _read_connection(db_path: Path) -> sqlite3.Connection:
-    conn = sqlite3.connect(str(db_path), isolation_level=None)
+    conn = sqlite3.connect(str(db_path), timeout=30.0, isolation_level=None)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA busy_timeout = 5000")
+    conn.execute("PRAGMA busy_timeout = 30000")
     conn.execute("PRAGMA query_only = ON")
     return conn
 
@@ -2792,6 +2794,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     )
                     return
                 if route == "/api/actions/sync-metadata":
+                    only_missing = bool(body.get("only_missing", True))
                     games_upd = 0
                     rows_upd = 0
                     ran_any = False
@@ -2801,6 +2804,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                             conn,
                             data_dir=self.server.db_path.parent,
                             api_key=resolve_secret("steam_api_key"),
+                            only_missing=only_missing,
                         )
                         games_upd += sg
                         rows_upd += sr
@@ -2811,12 +2815,18 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     if npsso:
                         try:
                             pg, pr = sync_psn_hidden_and_descriptions(
-                                conn, npsso=npsso, data_dir=self.server.db_path.parent
+                                conn,
+                                npsso=npsso,
+                                data_dir=self.server.db_path.parent,
+                                only_missing=only_missing,
                             )
                             games_upd += pg
                             rows_upd += pr
                             _gg, gr = sync_psn_trophy_groups_for_database(
-                                conn, npsso=npsso, data_dir=self.server.db_path.parent
+                                conn,
+                                npsso=npsso,
+                                data_dir=self.server.db_path.parent,
+                                only_missing=only_missing,
                             )
                             rows_upd += gr
                             ran_any = True
@@ -3040,7 +3050,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     icons_dl = 0
                     if bool(body.get("cache_icons", True)):
                         icons_dir = data_dir / "cache" / "icons"
-                        ic = cache_icons_for_database(conn, cache_dir=icons_dir, platform="psn")
+                        ic = cache_icons_for_database(
+                            conn, cache_dir=icons_dir, platform="psn", limit=250
+                        )
                         icons_dl = ic.downloaded
                         try:
                             sync_game_icons(conn, cache_dir=icons_dir, download_remote=True)
@@ -3079,24 +3091,51 @@ class DashboardHandler(BaseHTTPRequestHandler):
                         for link in list_external_ids(conn)
                         if link.platform == "steam" and link.game_id in names_by_id
                     ]
-                    total_defs = total_new = total_already = synced_games = 0
-                    for gid, _gname, aid in targets:
+                    owned_appids = fetch_owned_steam_appids(
+                        api_key, steam_id, data_dir=data_dir
+                    )
+                    if owned_appids:
+                        targets = [t for t in targets if t[2] in owned_appids]
+                    has_steam_defs = {
+                        int(r[0])
+                        for r in conn.execute(
+                            "SELECT DISTINCT game_id FROM achievements WHERE game_id IS NOT NULL "
+                            "AND source = 'platform_import' AND lower(coalesce(platform, '')) = 'steam'"
+                        )
+                    }
+                    def _fetch_steam_one(
+                        item: tuple[int, str, str],
+                    ) -> tuple[int, list[Any] | None]:
+                        gid_i, _gname_i, aid_i = item
                         try:
-                            items = fetch_steam_achievements(
+                            return gid_i, fetch_steam_achievements(
                                 api_key=api_key,
                                 steam_id=steam_id,
-                                app_id=aid,
+                                app_id=aid_i,
                                 data_dir=data_dir,
                             )
                         except PrivacyBlockedError:
+                            if gid_i in has_steam_defs:
+                                return gid_i, None
                             try:
-                                items = fetch_steam_schema_only(
-                                    api_key=api_key, app_id=aid, data_dir=data_dir
+                                return gid_i, fetch_steam_schema_only(
+                                    api_key=api_key, app_id=aid_i, data_dir=data_dir
                                 )
                             except AdapterError:
-                                continue
+                                return gid_i, None
                         except AdapterError:
-                            continue
+                            return gid_i, None
+
+                    if len(targets) > 1:
+                        with concurrent.futures.ThreadPoolExecutor(
+                            max_workers=min(8, len(targets))
+                        ) as pool:
+                            fetched_steam = list(pool.map(_fetch_steam_one, targets))
+                    else:
+                        fetched_steam = [_fetch_steam_one(it) for it in targets]
+
+                    total_defs = total_new = total_already = synced_games = 0
+                    for gid, items in fetched_steam:
                         if not items:
                             continue
                         s = record_imported_achievements(
@@ -3119,7 +3158,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                         pass
                     if bool(body.get("cache_icons", True)):
                         cache_icons_for_database(
-                            conn, cache_dir=data_dir / "cache" / "icons", platform="steam"
+                            conn, cache_dir=data_dir / "cache" / "icons", platform="steam", limit=200
                         )
                     am_steam = auto_merge_duplicate_games(conn, clock=self.server.clock)
                     sync_derived_platinums(conn, clock=self.server.clock)
@@ -3244,31 +3283,39 @@ class DashboardHandler(BaseHTTPRequestHandler):
                         except (AdapterError, PluginDisabledError):
                             pass
 
-                    # 3. Global unlock rates (%) + hidden descriptions & DLC groups (best-effort)
+                    # 3. Missing global unlock rates (%) + hidden descriptions & DLC groups (incremental & fast)
                     rarity_upd = 0
                     meta_upd = 0
                     try:
-                        _, sr = sync_steam_rarity_for_database(conn, data_dir=data_dir)
+                        _, sr = sync_steam_rarity_for_database(
+                            conn, data_dir=data_dir, only_missing=True
+                        )
                         rarity_upd += sr
                     except (AdapterError, PluginDisabledError):
                         pass
                     try:
                         _, sm = sync_steam_descriptions_and_hidden(
-                            conn, data_dir=data_dir, api_key=steam_key
+                            conn, data_dir=data_dir, api_key=steam_key, only_missing=True
                         )
                         meta_upd += sm
                     except (AdapterError, PluginDisabledError):
                         pass
                     if npsso:
                         try:
-                            _, pr = sync_psn_rarity_for_database(conn, npsso=npsso, data_dir=data_dir)
+                            _, pr = sync_psn_rarity_for_database(
+                                conn, npsso=npsso, data_dir=data_dir, only_missing=True
+                            )
                             rarity_upd += pr
                         except (AdapterError, PluginDisabledError):
                             pass
                         try:
-                            _, pm = sync_psn_hidden_and_descriptions(conn, npsso=npsso, data_dir=data_dir)
+                            _, pm = sync_psn_hidden_and_descriptions(
+                                conn, npsso=npsso, data_dir=data_dir, only_missing=True
+                            )
                             meta_upd += pm
-                            _, pg = sync_psn_trophy_groups_for_database(conn, npsso=npsso, data_dir=data_dir)
+                            _, pg = sync_psn_trophy_groups_for_database(
+                                conn, npsso=npsso, data_dir=data_dir, only_missing=True
+                            )
                             meta_upd += pg
                         except (AdapterError, PluginDisabledError):
                             pass
@@ -3287,7 +3334,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                         pass
                     ic_dl = 0
                     try:
-                        ic = cache_icons_for_database(conn, cache_dir=icons_dir)
+                        ic = cache_icons_for_database(conn, cache_dir=icons_dir, limit=200)
                         ic_dl = ic.downloaded
                     except (OSError, AdapterError):
                         pass
@@ -4471,8 +4518,15 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
         except BackupError as exc:
             self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
-        except sqlite3.Error:
-            self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "database error"})
+        except sqlite3.Error as exc:
+            msg = str(exc).lower()
+            if "locked" in msg or "busy" in msg:
+                self._send_json(
+                    HTTPStatus.SERVICE_UNAVAILABLE,
+                    {"error": "Another sync is currently finishing — wait a few seconds and try again."},
+                )
+            else:
+                self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "database error"})
         except Exception as exc:
             self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc) or "unexpected server error"})
 

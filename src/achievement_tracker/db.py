@@ -46,10 +46,10 @@ def connect(path: str | Path) -> sqlite3.Connection:
     target = str(path)
     if target != ":memory:":
         Path(target).parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(target, isolation_level=None, check_same_thread=True)
+    conn = sqlite3.connect(target, timeout=30.0, isolation_level=None, check_same_thread=True)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
-    conn.execute("PRAGMA busy_timeout = 5000")
+    conn.execute("PRAGMA busy_timeout = 30000")
     if target != ":memory:":
         conn.execute("PRAGMA journal_mode = WAL")
     return conn

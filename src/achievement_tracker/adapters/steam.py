@@ -29,6 +29,7 @@ STEAM_STORE_HOST = "store.steampowered.com"
 _SCHEMA_URL = f"https://{STEAM_HOST}/ISteamUserStats/GetSchemaForGame/v2/"
 _PLAYER_URL = f"https://{STEAM_HOST}/ISteamUserStats/GetPlayerAchievements/v1/"
 _GLOBAL_PCT_URL = f"https://{STEAM_HOST}/ISteamUserStats/GetGlobalAchievementPercentagesForApp/v2/"
+_OWNED_GAMES_URL = f"https://{STEAM_HOST}/IPlayerService/GetOwnedGames/v1/"
 _GAME_ACHIEVEMENTS_V1_URL = f"https://{STEAM_HOST}/IPlayerService/GetGameAchievements/v1/"
 _STORE_SEARCH_URL = f"https://{STEAM_STORE_HOST}/api/storesearch/"
 _VERSION_SUFFIX_RE = re.compile(r"[\s._-]+v?\d+(?:\.\d+)+.*$", re.IGNORECASE)
@@ -430,6 +431,46 @@ def _parse_schema(data: dict[str, Any]) -> dict[str, tuple[str, str | None, str 
     return result
 
 
+def fetch_owned_steam_appids(
+    api_key: str,
+    steam_id: str,
+    *,
+    data_dir: Path,
+    fetcher: HttpFetcher | None = None,
+) -> set[str] | None:
+    """Return the set of numeric Steam AppIDs owned/played by ``steam_id``, or None if private/unavailable."""
+    require_plugin_enabled(
+        BUILTIN_MANIFESTS["steam"],
+        data_dir=data_dir,
+        required_permission="network:steam",
+    )
+    if not api_key.strip() or not steam_id.strip():
+        return None
+    http = fetcher or UrllibFetcher(frozenset({STEAM_HOST}))
+    q = urlencode(
+        {
+            "key": api_key.strip(),
+            "steamid": steam_id.strip(),
+            "include_played_free_games": "1",
+            "format": "json",
+        }
+    )
+    try:
+        resp = http.get(f"{_OWNED_GAMES_URL}?{q}", timeout=15.0)
+    except AdapterError:
+        return None
+    if resp.status != 200:
+        return None
+    try:
+        doc = parse_json_body(resp)
+    except AdapterError:
+        return None
+    games = (doc.get("response") or {}).get("games")
+    if not isinstance(games, list) or not games:
+        return None
+    return {str(g["appid"]) for g in games if isinstance(g, dict) and str(g.get("appid") or "").isdigit()}
+
+
 def fetch_steam_global_rarity(
     app_id: int | str,
     *,
@@ -479,7 +520,9 @@ def sync_steam_rarity_for_database(
     data_dir: Path,
     game_id: int | None = None,
     limit: int | None = None,
+    only_missing: bool = False,
     rarity_fn=None,
+    max_workers: int = 8,
 ) -> tuple[int, int]:
     """Backfill ``rarity_percent`` for Steam-linked games. Returns ``(games_updated, rows_updated)``."""
     from ..db import transaction
@@ -491,13 +534,40 @@ def sync_steam_rarity_for_database(
         for e in list_external_ids(conn, game_id=game_id)
         if e.platform == "steam"
     ]
+    if only_missing and links:
+        missing_gids = {
+            int(r[0])
+            for r in conn.execute(
+                """
+                SELECT DISTINCT game_id FROM achievements
+                WHERE game_id IS NOT NULL
+                  AND source = 'platform_import'
+                  AND lower(coalesce(platform, '')) = 'steam'
+                  AND rarity_percent IS NULL
+                """
+            )
+        }
+        links = [e for e in links if e.game_id in missing_gids]
     if limit is not None:
         links = links[: max(0, limit)]
+    if not links:
+        return 0, 0
+
+    def _fetch_one(link):
+        try:
+            return link, fetch_fn(link.external_id, data_dir=data_dir)
+        except (AdapterError, ValueError):
+            return link, {}
+
+    if rarity_fn is None and len(links) > 1 and max_workers > 1:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(max_workers, len(links))) as pool:
+            results = list(pool.map(_fetch_one, links))
+    else:
+        results = [_fetch_one(link) for link in links]
 
     games_updated = 0
     rows_updated = 0
-    for link in links:
-        pct_map = fetch_fn(link.external_id, data_dir=data_dir)
+    for link, pct_map in results:
         if not pct_map:
             continue
         changed_game = 0
@@ -582,6 +652,7 @@ def sync_steam_descriptions_and_hidden(
     data_dir: Path,
     api_key: str | None = None,
     game_id: int | None = None,
+    only_missing: bool = False,
     fetcher: HttpFetcher | None = None,
     max_workers: int = 8,
 ) -> tuple[int, int]:
@@ -599,6 +670,20 @@ def sync_steam_descriptions_and_hidden(
         for e in list_external_ids(conn, game_id=game_id)
         if e.platform == "steam"
     ]
+    if only_missing and links:
+        missing_gids = {
+            int(r[0])
+            for r in conn.execute(
+                """
+                SELECT DISTINCT game_id FROM achievements
+                WHERE game_id IS NOT NULL
+                  AND source = 'platform_import'
+                  AND lower(coalesce(platform, '')) = 'steam'
+                  AND (description IS NULL OR trim(description) = '' OR rarity_percent IS NULL)
+                """
+            )
+        }
+        links = [e for e in links if e.game_id in missing_gids]
     if not links:
         return 0, 0
 

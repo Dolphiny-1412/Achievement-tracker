@@ -1668,7 +1668,18 @@ def _cmd_serve(args, db_path: Path, factory: ProviderFactory) -> int:
 
     rules = _load_rules_arg(args.rules) if (args.with_monitor and args.rules is not None) else None
     open_database(db_path).close()  # create/migrate before anything reads it
-    server = make_server(db_path, port=args.port)
+    try:
+        server = make_server(db_path, port=args.port)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 10048 or exc.errno in (48, 98, 10048):
+            print(
+                f"Achievement Tracker is already running on http://127.0.0.1:{args.port}/ "
+                "(check your Windows System Tray or another terminal window and quit it first, "
+                "or pass --port <number>).",
+                file=sys.stderr,
+            )
+            return 1
+        raise
     port = server.server_address[1]
     url = f"http://127.0.0.1:{port}/"
     stop = threading.Event()
@@ -2009,7 +2020,18 @@ def _cmd_tray(args, db_path: Path, factory: ProviderFactory) -> int:
 
     rules = _load_rules_arg(args.rules) if args.rules is not None else None
     open_database(db_path).close()
-    server = make_server(db_path, port=args.port)
+    try:
+        server = make_server(db_path, port=args.port)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 10048 or exc.errno in (48, 98, 10048):
+            print(
+                f"Achievement Tracker is already running on http://127.0.0.1:{args.port}/ "
+                "(check your Windows System Tray or another terminal window and quit it first, "
+                "or pass --port <number>).",
+                file=sys.stderr,
+            )
+            return 1
+        raise
     port = server.server_address[1]
     url = f"http://127.0.0.1:{port}/"
     stop = threading.Event()
