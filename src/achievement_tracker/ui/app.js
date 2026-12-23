@@ -4881,30 +4881,164 @@ function wireEvents() {
     }
   });
   const btnAutoFindAppid = document.getElementById("btn-auto-find-appid-dirs");
+  const permBox = document.getElementById("device-scan-permission");
+  const btnPermConfirm = document.getElementById("btn-device-scan-confirm");
+  const btnPermCancel = document.getElementById("btn-device-scan-cancel");
+  const scanResultsWrap = document.getElementById("device-scan-results");
+
+  function renderDeviceScanResults(res) {
+    if (!scanResultsWrap) return;
+    const matched = res.matched_files || [];
+    const unmatched = res.unmatched_files || [];
+    if (matched.length === 0 && unmatched.length === 0) {
+      scanResultsWrap.replaceChildren();
+      scanResultsWrap.classList.add("hidden");
+      return;
+    }
+    const nodes = [];
+    if (matched.length > 0) {
+      nodes.push(el("div", `Auto-linked & synced (${matched.length})`, "small muted"));
+      for (const m of matched) {
+        const card = el("div", "", "device-scan-card");
+        const head = el("div", "", "device-scan-card-head");
+        head.append(
+          el("strong", m.game_name || m.folder_hint, "small"),
+          el(
+            "span",
+            `${m.unlocked_count}/${m.entries_total} unlocked` +
+              (m.newly_unlocked > 0 ? ` · +${m.newly_unlocked} new` : ""),
+            "badge"
+          )
+        );
+        card.append(head, el("div", m.path, "device-scan-path"));
+        nodes.push(card);
+      }
+    }
+    if (unmatched.length > 0) {
+      nodes.push(
+        el(
+          "div",
+          `Found on PC — choose a game to link (${unmatched.length})`,
+          "small muted"
+        )
+      );
+      const gamesSorted = [...(state.games || [])]
+        .filter((g) => (g.category || "game") !== "app" && !g.hidden)
+        .sort((a, b) => a.name.localeCompare(b.name));
+      for (const u of unmatched) {
+        const card = el("div", "", "device-scan-card");
+        const head = el("div", "", "device-scan-card-head");
+        const when = u.modified_at ? ` · updated ${fmtDate(u.modified_at)}` : "";
+        head.append(
+          el("strong", u.folder_hint || "Achievement file", "small"),
+          el("span", `${u.unlocked_count}/${u.entries_total} unlocked${when}`, "badge")
+        );
+        const linkRow = el("div", "", "device-scan-link-row");
+        const sel = document.createElement("select");
+        sel.className = "input compact-select";
+        sel.setAttribute("aria-label", `Choose game for ${u.folder_hint || u.path}`);
+        const opt0 = document.createElement("option");
+        opt0.value = "";
+        opt0.textContent = "Choose a game...";
+        sel.append(opt0);
+        for (const g of gamesSorted) {
+          const opt = document.createElement("option");
+          opt.value = g.name;
+          opt.textContent = g.name;
+          sel.append(opt);
+        }
+        const btnLink = el("button", "Link & Sync", "btn small-btn primary");
+        btnLink.type = "button";
+        const rowStatus = el("span", "", "small muted");
+        btnLink.addEventListener("click", async () => {
+          const chosen = sel.value;
+          if (!chosen) {
+            showToast("Pick a game from the dropdown first.", false);
+            return;
+          }
+          btnLink.disabled = true;
+          btnLink.textContent = "Linking...";
+          try {
+            const lr = await postAction("/api/actions/add-watch-file", {
+              game: chosen,
+              file_path: u.path,
+              format: u.format || "auto",
+              sync: true,
+            });
+            const lmsg = `Linked to ${chosen} (${lr.newly_unlocked} newly unlocked, ${lr.definitions_seen} entries).`;
+            rowStatus.textContent = lmsg;
+            btnLink.textContent = "Linked ✓";
+            sel.disabled = true;
+            showToast(lmsg, true);
+            await loadWatchers();
+            await refresh({ forceAchievements: true });
+          } catch (err) {
+            btnLink.disabled = false;
+            btnLink.textContent = "Link & Sync";
+            showToast(err.message, false);
+          }
+        });
+        linkRow.append(sel, btnLink, rowStatus);
+        card.append(head, el("div", u.path, "device-scan-path"), linkRow);
+        nodes.push(card);
+      }
+    }
+    scanResultsWrap.replaceChildren(...nodes);
+    scanResultsWrap.classList.remove("hidden");
+  }
+
   if (btnAutoFindAppid) {
-    btnAutoFindAppid.addEventListener("click", async () => {
+    btnAutoFindAppid.addEventListener("click", () => {
+      if (permBox) {
+        permBox.classList.remove("hidden");
+      }
+    });
+  }
+  if (btnPermCancel && permBox) {
+    btnPermCancel.addEventListener("click", () => {
+      permBox.classList.add("hidden");
+    });
+  }
+  if (btnPermConfirm) {
+    btnPermConfirm.addEventListener("click", async () => {
       const info = document.getElementById("appid-dir-info");
-      btnAutoFindAppid.disabled = true;
-      btnAutoFindAppid.textContent = "Scanning...";
-      if (info) info.textContent = "Scanning standard Windows folders for local achievement directories...";
+      if (permBox) permBox.classList.add("hidden");
+      if (btnAutoFindAppid) {
+        btnAutoFindAppid.disabled = true;
+        btnAutoFindAppid.textContent = "Scanning PC...";
+      }
+      if (info) {
+        info.textContent =
+          "Scanning AppData, LocalAppData, LocalLow, ProgramData, Documents, Saved Games, and game folders...";
+      }
       try {
-        const res = await postAction("/api/actions/auto-find-appid-dirs", { add: true, sync: true });
-        const foundCount = (res.found || []).length;
-        const addedCount = (res.added_dirs || []).length;
-        const msg =
-          foundCount > 0
-            ? `Auto-find found ${foundCount} folder(s) (${addedCount} newly added): synced ${res.games_synced} game(s), ${res.total_newly_unlocked} newly unlocked.`
-            : "No local AppID achievement folders found in standard Windows directories.";
+        const res = await postAction("/api/actions/scan-device-achievement-files", {
+          permission_granted: true,
+        });
+        const total = res.total_found || 0;
+        const matched = res.matched_count || 0;
+        const unmatched = res.unmatched_count || 0;
+        let msg;
+        if (total === 0) {
+          msg = "No local achievement files found in standard Windows or game folders.";
+        } else {
+          msg =
+            `Found ${total} achievement file(s): ${matched} auto-linked (${res.total_newly_unlocked} newly unlocked)` +
+            (unmatched > 0 ? `, ${unmatched} ready to link below.` : ".");
+        }
         if (info) info.textContent = msg;
-        showToast(msg, foundCount > 0);
+        renderDeviceScanResults(res);
+        showToast(msg, total > 0);
         await loadWatchers();
         if (res.total_newly_unlocked > 0) await refresh({ forceAchievements: true });
       } catch (err) {
         if (info) info.textContent = err.message;
         showToast(err.message, false);
       } finally {
-        btnAutoFindAppid.disabled = false;
-        btnAutoFindAppid.textContent = "Auto-Find Folders";
+        if (btnAutoFindAppid) {
+          btnAutoFindAppid.disabled = false;
+          btnAutoFindAppid.textContent = "Scan PC for Achievement Files";
+        }
       }
     });
   }

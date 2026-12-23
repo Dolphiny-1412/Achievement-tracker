@@ -552,12 +552,21 @@
 
           <section class="panel">
             <h2>Local Save Folders</h2>
-            <p class="muted small">Automatically finds local achievement folders on this PC and tracks new unlocks live while you play.</p>
+            <p class="muted small">Ask permission to scan this PC read-only for any local achievement files (<code>achievements.json</code>, <code>.ini</code>, <code>.txt</code>) and track unlocks live.</p>
             <div class="stack">
               <div class="btn-row">
-                <button type="button" id="btn-auto-find-appid-dirs" class="btn primary">Auto-Find Folders</button>
+                <button type="button" id="btn-auto-find-appid-dirs" class="btn primary">Scan PC for Achievement Files</button>
+              </div>
+              <div id="device-scan-permission" class="device-scan-prompt hidden" role="region" aria-label="Device scan permission request">
+                <p class="small"><strong>Allow read-only scan of this device?</strong></p>
+                <p class="muted small">The tracker will scan standard Windows folders (<code>AppData</code>, <code>LocalAppData</code>, <code>LocalLow</code>, <code>ProgramData</code>, <code>Public\Documents</code>, <code>Documents</code>, <code>Saved Games</code>) and your game folders read-only to find any achievement files. No files are modified or uploaded.</p>
+                <div class="btn-row">
+                  <button type="button" id="btn-device-scan-confirm" class="btn primary small-btn">Allow &amp; Scan PC</button>
+                  <button type="button" id="btn-device-scan-cancel" class="btn small-btn">Cancel</button>
+                </div>
               </div>
               <p id="appid-dir-info" class="muted small"></p>
+              <div id="device-scan-results" class="stack device-scan-results hidden"></div>
             </div>
             <label class="toggle-row sub-form">
               <input type="checkbox" id="chk-scan-install-dirs">

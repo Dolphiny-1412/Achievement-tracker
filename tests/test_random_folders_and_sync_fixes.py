@@ -29,6 +29,7 @@ from achievement_tracker.unlocks import record_imported_achievements
 from achievement_tracker.watchers import (
     FileWatchSpec,
     evaluate_file_watch_spec,
+    scan_device_achievement_files,
     sync_file_watch_spec,
 )
 
@@ -315,4 +316,97 @@ def test_import_steam_auto_registers_uninstalled_played_owned_games(tmp_path: Pa
     ext = conn.execute("SELECT external_id FROM game_external_ids WHERE platform = 'steam'").fetchone()
     assert ext is not None and ext[0] == "367520"
     conn.close()
+
+
+def test_scan_device_achievement_files_matches_and_surfaces_coop_480(tmp_path: Path) -> None:
+    from achievement_tracker.registry import add_executable
+
+    conn = open_database(tmp_path / "tracker.db")
+    gid_hk = add_game(conn, "Hollow Knight")
+    set_external_id(conn, gid_hk, "steam", "367520")
+    gid_cup = add_game(conn, "Cuphead")
+    cup_dir = tmp_path / "MyGames" / "Cuphead"
+    cup_dir.mkdir(parents=True)
+    add_executable(conn, gid_cup, install_dir=str(cup_dir))
+    gid_cel = add_game(conn, "Celeste")
+
+    fake_appdata = tmp_path / "AppData"
+    # 1. Matched by Steam AppID
+    (fake_appdata / "Saves" / "367520").mkdir(parents=True)
+    (fake_appdata / "Saves" / "367520" / "achievements.json").write_text(
+        json.dumps({"ACH_1": {"earned_time": 1712345678}, "ACH_2": {"earned": False}}),
+        encoding="utf-8",
+    )
+    # 2. Matched by install_dir
+    (cup_dir / "achievements.ini").write_text("[ACH_BOSS]\nHaveAchieved=1\n", encoding="utf-8")
+    # 3. Matched by parent folder name
+    (fake_appdata / "Celeste").mkdir(parents=True)
+    (fake_appdata / "Celeste" / "achievements.json").write_text(
+        json.dumps({"ACH_SUMMIT": {"earned": True}}),
+        encoding="utf-8",
+    )
+    # 4. Unmatched Spacewar co-op 480 file -> must still be surfaced with unlocked count!
+    (fake_appdata / "Saves" / "480").mkdir(parents=True)
+    (fake_appdata / "Saves" / "480" / "achievements.json").write_text(
+        json.dumps({"NR_BOSS_1": {"earned": True}, "NR_BOSS_2": {"earned": True}}),
+        encoding="utf-8",
+    )
+
+    hits = scan_device_achievement_files(conn, search_roots=[fake_appdata])
+    by_reason = {(h.matched_game_name, h.match_reason): h for h in hits}
+    assert ("Hollow Knight", "steam_appid") in by_reason
+    assert by_reason[("Hollow Knight", "steam_appid")].unlocked_count == 1
+    assert ("Cuphead", "install_dir") in by_reason
+    assert by_reason[("Cuphead", "install_dir")].unlocked_count == 1
+    assert ("Celeste", "folder_name") in by_reason
+    assert by_reason[("Celeste", "folder_name")].unlocked_count == 1
+
+    unmatched = [h for h in hits if h.matched_game_id is None]
+    assert len(unmatched) == 1
+    assert unmatched[0].appid_hint == "480"
+    assert unmatched[0].unlocked_count == 2
+    conn.close()
+
+
+def test_scan_device_endpoint_requires_explicit_permission(tmp_path: Path) -> None:
+    import threading
+    from urllib.error import HTTPError
+
+    db_path = tmp_path / "tracker.db"
+    open_database(db_path).close()
+    server = make_server(db_path, port=0)
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        with urlopen(f"http://127.0.0.1:{port}/api/csrf", timeout=10) as r:
+            csrf = json.loads(r.read().decode("utf-8"))["csrf_token"]
+        # Calling without permission_granted=true must be rejected with HTTP 400
+        req = Request(
+            f"http://127.0.0.1:{port}/api/actions/scan-device-achievement-files",
+            data=json.dumps({}).encode("utf-8"),
+            headers={"Content-Type": "application/json", "X-CSRF-Token": csrf},
+            method="POST",
+        )
+        with pytest.raises(HTTPError) as exc_info:
+            urlopen(req, timeout=10)
+        assert exc_info.value.code == HTTPStatus.BAD_REQUEST
+
+        # Calling with permission_granted=true succeeds cleanly
+        with patch("achievement_tracker.server.scan_device_achievement_files", return_value=[]):
+            req_ok = Request(
+                f"http://127.0.0.1:{port}/api/actions/scan-device-achievement-files",
+                data=json.dumps({"permission_granted": True}).encode("utf-8"),
+                headers={"Content-Type": "application/json", "X-CSRF-Token": csrf},
+                method="POST",
+            )
+            with urlopen(req_ok, timeout=10) as resp:
+                assert resp.status == HTTPStatus.OK
+                doc = json.loads(resp.read().decode("utf-8"))
+        assert doc["ok"] is True
+        assert doc["total_found"] == 0
+    finally:
+        server.shutdown()
+        server.server_close()
+
 

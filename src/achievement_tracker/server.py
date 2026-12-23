@@ -223,6 +223,7 @@ from .watchers import (
     link_local_steam_appids,
     load_watcher_config,
     save_watcher_config,
+    scan_device_achievement_files,
     sync_appid_directory,
     sync_file_watch_spec,
     sync_install_dir_achievements,
@@ -303,6 +304,7 @@ ACTION_ROUTES = frozenset(
         "/api/actions/add-appid-dir",
         "/api/actions/remove-appid-dir",
         "/api/actions/auto-find-appid-dirs",
+        "/api/actions/scan-device-achievement-files",
         "/api/actions/find-game-achievement-file",
         "/api/actions/browse-achievement-file",
         "/api/actions/browse-folder",
@@ -5122,6 +5124,155 @@ class DashboardHandler(BaseHTTPRequestHandler):
                             "scan_install_dirs": scan_flag,
                             "games_synced": synced_games,
                             "total_newly_unlocked": total_new,
+                        },
+                    )
+                    return
+                if route == "/api/actions/scan-device-achievement-files":
+                    if body.get("permission_granted") is not True:
+                        raise ValueError(
+                            "permission required: please confirm the device scan prompt before scanning"
+                        )
+                    data_dir = self.server.db_path.parent
+                    try:
+                        link_local_steam_appids(conn, clock=self.server.clock)
+                    except OSError:
+                        pass
+                    extra_folders = [
+                        Path(p)
+                        for p in load_user_settings(data_dir).game_folders
+                        if isinstance(p, str) and p.strip()
+                    ]
+                    found_files = scan_device_achievement_files(
+                        conn,
+                        extra_game_folders=extra_folders,
+                    )
+                    cfg = load_watcher_config(data_dir)
+                    appid_dirs_list = list(cfg.appid_dirs)
+                    appid_dirs_norm = {
+                        str(p.expanduser().resolve()).casefold() for p in appid_dirs_list
+                    }
+                    watchers_list = list(cfg.file_watchers)
+                    watcher_paths_norm = {
+                        str(fw.file_path.expanduser().resolve()).casefold() for fw in watchers_list
+                    }
+                    watcher_ids = {fw.id for fw in watchers_list}
+                    added_appid_dirs: list[str] = []
+                    watchers_added = 0
+                    matched_out: list[dict[str, Any]] = []
+                    unmatched_out: list[dict[str, Any]] = []
+                    total_new = 0
+                    synced_game_ids: set[int] = set()
+
+                    for item in found_files:
+                        # Remember any discovered numeric AppID parent folder (excluding Spacewar 480)
+                        if item.appid_parent is not None and item.appid_hint != "480":
+                            try:
+                                p_res = item.appid_parent.resolve()
+                                pk = str(p_res).casefold()
+                            except OSError:
+                                p_res = item.appid_parent
+                                pk = str(item.appid_parent).casefold()
+                            if pk not in appid_dirs_norm:
+                                appid_dirs_list.append(p_res)
+                                appid_dirs_norm.add(pk)
+                                added_appid_dirs.append(str(p_res))
+
+                        if item.matched_game_id is not None and item.matched_game_name:
+                            # Persist a live file watcher for install-dir / folder-name matches
+                            if item.match_reason in ("install_dir", "folder_name"):
+                                fp_key = str(item.file_path).casefold()
+                                if fp_key not in watcher_paths_norm:
+                                    slug = (
+                                        _SLUG_RE.sub("_", item.matched_game_name.casefold()).strip("_")[:36]
+                                        or "game"
+                                    )
+                                    base_wid = f"dev_{slug}_{item.format}"
+                                    wid = base_wid
+                                    n_suffix = 2
+                                    while wid in watcher_ids:
+                                        wid = f"{base_wid}_{n_suffix}"
+                                        n_suffix += 1
+                                    watchers_list.append(
+                                        FileWatchSpec(
+                                            id=wid,
+                                            game=item.matched_game_name,
+                                            file_path=item.file_path,
+                                            format=item.format,
+                                        )
+                                    )
+                                    watcher_paths_norm.add(fp_key)
+                                    watcher_ids.add(wid)
+                                    watchers_added += 1
+
+                            newly = 0
+                            try:
+                                spec = FileWatchSpec(
+                                    id=f"devscan_{item.matched_game_id}",
+                                    game=item.matched_game_name,
+                                    file_path=item.file_path,
+                                    format=item.format,
+                                )
+                                synced = sync_file_watch_spec(conn, spec, clock=self.server.clock)
+                                if synced is not None:
+                                    newly = synced[2].newly_unlocked
+                                    total_new += newly
+                                    synced_game_ids.add(item.matched_game_id)
+                            except (OSError, WatcherConfigError, UnknownGameError):
+                                pass
+
+                            matched_out.append(
+                                {
+                                    "game_id": item.matched_game_id,
+                                    "game_name": item.matched_game_name,
+                                    "match_reason": item.match_reason,
+                                    "path": str(item.file_path),
+                                    "format": item.format,
+                                    "folder_hint": item.folder_hint,
+                                    "entries_total": item.entries_total,
+                                    "unlocked_count": item.unlocked_count,
+                                    "newly_unlocked": newly,
+                                    "modified_at": item.modified_at,
+                                }
+                            )
+                        else:
+                            unmatched_out.append(
+                                {
+                                    "path": str(item.file_path),
+                                    "format": item.format,
+                                    "appid_hint": item.appid_hint,
+                                    "folder_hint": item.folder_hint,
+                                    "entries_total": item.entries_total,
+                                    "unlocked_count": item.unlocked_count,
+                                    "modified_at": item.modified_at,
+                                }
+                            )
+
+                    if added_appid_dirs or watchers_added > 0:
+                        save_watcher_config(
+                            data_dir,
+                            WatcherConfig(
+                                shadps4_dirs=cfg.shadps4_dirs,
+                                rpcs3_dirs=cfg.rpcs3_dirs,
+                                appid_dirs=tuple(appid_dirs_list),
+                                file_watchers=tuple(watchers_list),
+                                scan_install_dirs=True,
+                            ),
+                        )
+                    if total_new > 0:
+                        sync_derived_platinums(conn, clock=self.server.clock)
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "total_found": len(found_files),
+                            "matched_count": len(matched_out),
+                            "unmatched_count": len(unmatched_out),
+                            "games_synced": len(synced_game_ids),
+                            "total_newly_unlocked": total_new,
+                            "added_appid_dirs": added_appid_dirs,
+                            "watchers_added": watchers_added,
+                            "matched_files": matched_out[:50],
+                            "unmatched_files": unmatched_out[:50],
                         },
                     )
                     return

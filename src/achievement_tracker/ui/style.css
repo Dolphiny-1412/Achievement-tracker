@@ -2347,3 +2347,49 @@ tr:last-child td { border-bottom: none; }
   font-size: 0.78rem;
   color: var(--muted);
 }
+
+/* Device achievement file permission prompt & scan results */
+.device-scan-prompt {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--accent);
+  background: var(--bg);
+}
+.device-scan-results {
+  gap: 8px;
+}
+.device-scan-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+}
+.device-scan-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.device-scan-path {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.76rem;
+  color: var(--muted);
+  word-break: break-all;
+}
+.device-scan-link-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.device-scan-link-row select {
+  flex: 1 1 200px;
+  min-width: 160px;
+}

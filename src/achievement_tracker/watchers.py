@@ -1194,6 +1194,323 @@ def find_achievement_files_for_game(
     return found
 
 
+@dataclass(frozen=True)
+class DiscoveredAchievementFile:
+    file_path: Path
+    format: str
+    appid_hint: str | None
+    appid_parent: Path | None
+    folder_hint: str
+    matched_game_id: int | None
+    matched_game_name: str | None
+    match_reason: str | None
+    entries_total: int
+    unlocked_count: int
+    modified_at: str | None
+
+
+_GENERIC_SAVE_PARENTS: frozenset[str] = frozenset(
+    {
+        "stats",
+        "settings",
+        "saves",
+        "save",
+        "savedata",
+        "local",
+        "remote",
+        "user",
+        "profile",
+        "storage",
+        "steam_settings",
+        "steamdata",
+        "appdata",
+        "roaming",
+        "localappdata",
+        "locallow",
+        "programdata",
+        "documents",
+        "my games",
+        "saved games",
+        "public",
+        "users",
+        "games",
+        "pc games",
+        "game",
+        "bin",
+        "win64",
+        "x64",
+        "binaries",
+    }
+)
+_GAME_ASSET_SKIP_DIRS: frozenset[str] = frozenset(
+    {
+        "content",
+        "movies",
+        "movie",
+        "video",
+        "videos",
+        "audio",
+        "sound",
+        "sounds",
+        "music",
+        "textures",
+        "meshes",
+        "models",
+        "shaders",
+        "paks",
+        "pak",
+        "assets",
+        "resources",
+        "localization",
+        "locales",
+        "logs",
+        "crashdumps",
+        "__pycache__",
+        ".git",
+        "node_modules",
+    }
+)
+_TXT_KEY_LINE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.\-]{1,95}(?:\s*=\s*\S+)?$")
+
+
+def _norm_folder_match_key(name: str) -> str:
+    return _NORM_KEY_RE.sub("", name.strip().casefold())
+
+
+def scan_device_achievement_files(
+    conn: sqlite3.Connection,
+    *,
+    search_roots: Sequence[Path] | None = None,
+    extra_game_folders: Sequence[Path] = (),
+    max_depth: int = 5,
+    max_dirs: int = 18000,
+) -> list[DiscoveredAchievementFile]:
+    """Read-only scan across standard Windows user-data roots and game folders for ALL achievement files.
+
+    Strictly read-only and purely structural (matches generic ``achievements.(json|ini|txt)``
+    filenames with zero hardcoded third-party tool names or paths). Automatically matches files
+    by Steam AppID folder, game install folder, or parent folder name, and ALSO surfaces any
+    unmatched files (such as co-op ``480`` or unlinked AppIDs) with their unlocked counts so the
+    user can link them in 1 click.
+    """
+    from .registry import normalize_path
+
+    # 1. Build lookup indices from current library
+    appid_to_game: dict[str, tuple[int, str]] = {}
+    for row in conn.execute(
+        """
+        SELECT e.external_id, g.id, g.name
+        FROM game_external_ids e
+        JOIN games g ON g.id = e.game_id
+        WHERE lower(e.platform) = 'steam' AND g.category = 'game' AND g.hidden = 0
+        """
+    ):
+        aid = str(row["external_id"] or "").strip()
+        if aid.isdigit() and aid != "480":
+            appid_to_game[aid] = (int(row["id"]), str(row["name"]))
+
+    install_dirs: list[tuple[str, int, str]] = []
+    seen_install_roots: set[str] = set()
+    install_root_paths: list[Path] = []
+    for row in conn.execute(
+        """
+        SELECT DISTINCT g.id, g.name, ge.install_dir
+        FROM games g
+        JOIN game_executables ge ON ge.game_id = g.id
+        WHERE g.category = 'game' AND g.hidden = 0 AND ge.excluded = 0
+          AND ge.install_dir IS NOT NULL AND trim(ge.install_dir) != ''
+        """
+    ):
+        raw_dir = str(row["install_dir"] or "").strip()
+        if not raw_dir or raw_dir.startswith("{DRIVE}:"):
+            continue
+        p = Path(raw_dir)
+        norm = normalize_path(raw_dir)
+        if norm:
+            install_dirs.append((norm, int(row["id"]), str(row["name"])))
+            if norm not in seen_install_roots:
+                seen_install_roots.add(norm)
+                install_root_paths.append(p)
+    install_dirs.sort(key=lambda t: len(t[0]), reverse=True)
+
+    game_name_norm: dict[str, tuple[int, str]] = {}
+    for row in conn.execute("SELECT id, name FROM games WHERE category = 'game' AND hidden = 0"):
+        gid, gname = int(row["id"]), str(row["name"])
+        nk = _norm_folder_match_key(gname)
+        if len(nk) >= 4:
+            game_name_norm.setdefault(nk, (gid, gname))
+    for row in conn.execute(
+        """
+        SELECT a.game_id, g.name, a.alias
+        FROM game_aliases a
+        JOIN games g ON g.id = a.game_id
+        WHERE g.category = 'game' AND g.hidden = 0
+        """
+    ):
+        nk = _norm_folder_match_key(str(row["alias"] or ""))
+        if len(nk) >= 4:
+            game_name_norm.setdefault(nk, (int(row["game_id"]), str(row["name"])))
+
+    # 2. Collect candidate files (bounded depth + dir budget)
+    raw_hits: list[tuple[Path, str]] = []
+    seen_files: set[str] = set()
+    dirs_visited = 0
+
+    def _walk(base: Path, *, limit_depth: int, skip_names: frozenset[str]) -> None:
+        nonlocal dirs_visited
+        try:
+            if not base.is_dir():
+                return
+        except OSError:
+            return
+        stack: list[tuple[Path, int]] = [(base, 0)]
+        while stack and dirs_visited < max_dirs:
+            cur, depth = stack.pop()
+            dirs_visited += 1
+            try:
+                entries = list(cur.iterdir())
+            except OSError:
+                continue
+            for ent in entries:
+                try:
+                    if ent.is_symlink():
+                        continue
+                    if ent.is_file():
+                        fmt = _ACHIEVEMENT_FILENAMES.get(ent.name.lower())
+                        if not fmt:
+                            continue
+                        try:
+                            if ent.stat().st_size > MAX_WATCH_FILE_BYTES:
+                                continue
+                            rk = str(ent.resolve()).casefold()
+                        except OSError:
+                            continue
+                        if rk not in seen_files:
+                            seen_files.add(rk)
+                            raw_hits.append((ent.resolve(), fmt))
+                    elif ent.is_dir() and depth < limit_depth:
+                        low = ent.name.lower()
+                        if not low.startswith(".") and low not in skip_names:
+                            stack.append((ent, depth + 1))
+                except OSError:
+                    continue
+
+    roots = list(search_roots) if search_roots is not None else default_achievement_search_roots()
+    for r in roots:
+        _walk(r, limit_depth=max_depth, skip_names=_AUTO_SCAN_SKIP_DIRS)
+
+    game_scan_dirs: list[Path] = list(install_root_paths)
+    for gf in extra_game_folders:
+        try:
+            if gf.is_dir():
+                game_scan_dirs.append(gf)
+        except OSError:
+            continue
+    for gd in game_scan_dirs:
+        _walk(gd, limit_depth=4, skip_names=_AUTO_SCAN_SKIP_DIRS | _GAME_ASSET_SKIP_DIRS)
+
+    # 3. Classify & preview each found file read-only
+    results: list[DiscoveredAchievementFile] = []
+    for fpath, fmt in raw_hits:
+        try:
+            st = fpath.stat()
+            content = fpath.read_bytes()
+            mod_iso = to_iso(datetime.fromtimestamp(st.st_mtime, tz=timezone.utc))
+        except OSError:
+            continue
+
+        # Guard against unrelated plain-text notes named achievement.txt in Documents
+        if fmt == "txt_lines":
+            text_lines = [
+                ln.strip()
+                for ln in _decode_text_bytes(content).splitlines()
+                if ln.strip() and not ln.strip().startswith(("#", ";"))
+            ]
+            if not text_lines or not all(_TXT_KEY_LINE_RE.match(ln) for ln in text_lines[:10]):
+                continue
+
+        spec = FileWatchSpec(id="scan_preview", game="_preview", file_path=fpath, format=fmt)
+        items = evaluate_file_watch_spec(spec, content)
+        entries_total = len(items)
+        unlocked_count = sum(1 for it in items if it.achieved)
+
+        # Look up to 3 parent dirs for a numeric AppID folder (e.g. <parent>/2622380/stats/achievements.json)
+        appid_hint: str | None = None
+        appid_parent: Path | None = None
+        parents = list(fpath.parents)[:4]
+        for p in parents[:3]:
+            if p.name.isdigit() and 3 <= len(p.name) <= 9:
+                appid_hint = p.name
+                appid_parent = p.parent
+                break
+
+        # Skip totally empty/unrecognized files unless inside a numeric AppID folder
+        if entries_total == 0 and appid_hint is None:
+            continue
+
+        matched_gid: int | None = None
+        matched_gname: str | None = None
+        match_reason: str | None = None
+
+        if appid_hint and appid_hint in appid_to_game:
+            matched_gid, matched_gname = appid_to_game[appid_hint]
+            match_reason = "steam_appid"
+
+        if matched_gid is None:
+            norm_f = normalize_path(str(fpath))
+            for norm_id, gid, gname in install_dirs:
+                if norm_f.startswith(norm_id + "/"):
+                    matched_gid, matched_gname = gid, gname
+                    match_reason = "install_dir"
+                    break
+
+        if matched_gid is None:
+            for p in parents[:3]:
+                low_p = p.name.strip().lower()
+                if not low_p or low_p in _GENERIC_SAVE_PARENTS or p.name.isdigit():
+                    continue
+                nk = _norm_folder_match_key(p.name)
+                if nk in game_name_norm:
+                    matched_gid, matched_gname = game_name_norm[nk]
+                    match_reason = "folder_name"
+                    break
+
+        if appid_hint:
+            folder_hint = f"AppID {appid_hint}" + (" (Co-op / Spacewar)" if appid_hint == "480" else "")
+        else:
+            named_parent = next(
+                (p.name for p in parents[:3] if p.name and p.name.lower() not in _GENERIC_SAVE_PARENTS),
+                fpath.parent.name,
+            )
+            folder_hint = named_parent or fpath.parent.name
+
+        results.append(
+            DiscoveredAchievementFile(
+                file_path=fpath,
+                format=fmt,
+                appid_hint=appid_hint,
+                appid_parent=appid_parent,
+                folder_hint=folder_hint,
+                matched_game_id=matched_gid,
+                matched_game_name=matched_gname,
+                match_reason=match_reason,
+                entries_total=entries_total,
+                unlocked_count=unlocked_count,
+                modified_at=mod_iso,
+            )
+        )
+
+    results.sort(
+        key=lambda r: (
+            0 if r.matched_game_id is not None else 1,
+            -r.unlocked_count,
+            -(0 if not r.modified_at else int(from_iso(r.modified_at).timestamp())),
+            str(r.file_path).casefold(),
+        )
+    )
+    return results
+
+
 def _create_topmost_dialog_owner() -> int:
     """Create a tiny hidden ``WS_EX_TOPMOST`` owner window so native dialogs open on top of the browser."""
     user32 = ctypes.windll.user32
