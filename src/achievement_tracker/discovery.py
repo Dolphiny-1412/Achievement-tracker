@@ -554,6 +554,267 @@ def find_exes(folder: Path, *, max_depth: int = 5) -> tuple[list[Path], list[Pat
 _VERSION_TAIL = re.compile(
     r"[\s._-]+(v\d+(?:\.\d+)*|build[\s._-]*\d+|incl[\s._-].*)$", re.IGNORECASE
 )
+_ALNUM_ONLY_RE = re.compile(r"[^a-z0-9]+")
+_EXE_SHIPPING_TAIL_RE = re.compile(
+    r"(?:[-_\s]+(?:win64|win32|x64|x86|shipping|retail|release|dx11|dx12|vulkan|64bit|32bit))+$",
+    re.IGNORECASE,
+)
+_GENERIC_FOLDER_NAMES = frozenset(
+    {
+        "new folder",
+        "folder",
+        "game",
+        "games",
+        "my games",
+        "pc games",
+        "installed games",
+        "idk",
+        "maybe",
+        "stuff",
+        "misc",
+        "miscellaneous",
+        "random",
+        "other",
+        "others",
+        "test",
+        "temp",
+        "tmp",
+        "download",
+        "downloads",
+        "desktop",
+        "backup",
+        "backups",
+        "archive",
+        "archives",
+        "old",
+        "new",
+        "untitled",
+        "extracted",
+        "repack",
+        "repacks",
+        "portable",
+        "pc",
+        "win64",
+        "win32",
+        "x64",
+        "x86",
+        "bin",
+        "binaries",
+        "retail",
+        "release",
+        "build",
+        "files",
+        "data",
+        "app",
+        "apps",
+        "play",
+        "played",
+        "playing",
+        "backlog",
+        "coop",
+        "co-op",
+        "multiplayer",
+        "singleplayer",
+        "indie",
+        "rpg",
+        "fps",
+        "action",
+        "horror",
+        "asdf",
+        "qwerty",
+        "aaa",
+        "zzz",
+        "xxx",
+    }
+)
+_GENERIC_EXE_STEMS = frozenset(
+    {
+        "game",
+        "client",
+        "main",
+        "app",
+        "start",
+        "run",
+        "play",
+        "launcher",
+        "bootstrap",
+        "shipping",
+        "win64",
+        "x64",
+        "bin",
+        "retail",
+        "release",
+        "engine",
+        "ue4game",
+        "ue5game",
+        "unity",
+        "nw",
+        "electron",
+        "index",
+        "b1",
+    }
+)
+_GENERIC_ENGINE_DIR_NAMES = frozenset(
+    {
+        "game",
+        "build",
+        "app",
+        "data",
+        "client",
+        "main",
+        "win64",
+        "win32",
+        "x64",
+        "x86",
+        "engine",
+        "ue4game",
+        "ue5game",
+        "project",
+        "sandbox",
+        "demo",
+        "retail",
+        "release",
+    }
+)
+
+
+def _alnum_fold(text: str) -> str:
+    return _ALNUM_ONLY_RE.sub("", text.casefold())
+
+
+def _humanize_camel_name(raw: str) -> str:
+    """Turn jammed CamelCase / underscored / shipping executable names into clean titles."""
+    s = raw.strip()
+    s = _EXE_SHIPPING_TAIL_RE.sub("", s).strip(" ._-")
+    if not s:
+        return raw.strip()
+    if "_" in s and " " not in s:
+        s = s.replace("_", " ")
+    if " " not in s and any(c.islower() for c in s) and any(c.isupper() for c in s):
+        s = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", s)
+        s = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1 \2", s)
+    s = re.sub(r"\s+", " ", s).strip(" ._-")
+    return s or raw.strip()
+
+
+def looks_like_random_or_generic_folder(name: str | None) -> bool:
+    """Return True when a folder name looks generic (``New folder (2)``, ``idk``) or random gibberish."""
+    if not name:
+        return True
+    s = name.strip()
+    if not s:
+        return True
+    low = re.sub(r"\s+", " ", s.lower())
+    # Strip trailing copy numbers like "new folder (2)", "stuff 3", "game_1"
+    stripped_copy = re.sub(r"[\s._-]*(?:\(\d+\)|\d+)$", "", low).strip(" ._-()")
+    if low in _GENERIC_FOLDER_NAMES or stripped_copy in _GENERIC_FOLDER_NAMES:
+        return True
+    alnum = _alnum_fold(s)
+    if len(alnum) <= 2 or alnum.isdigit():
+        return True
+    # Pure hex / hash-like IDs (e.g. "a8f9c2d1", "9f3b1e")
+    if len(alnum) >= 6 and " " not in s and all(c in "0123456789abcdef" for c in alnum) and any(c.isdigit() for c in alnum):
+        return True
+    # Single token with random-looking digits mixed into short/gibberish letters (e.g. "xyz123", "a1b2c3", "dfg89h")
+    if " " not in s:
+        alpha_only = re.sub(r"[^a-z]", "", low)
+        has_digits = any(c.isdigit() for c in alnum)
+        if alpha_only and len(alpha_only) >= 5 and not any(v in alpha_only for v in "aeiouy"):
+            return True
+        if has_digits and alpha_only and len(alpha_only) <= 4 and not re.search(r"(?:^|[^0-9])(?:2|3|4|5|6|7|8|9|10|20\d\d|64)$", low):
+            return True
+        # Repeating single char or keyboard mash like "asdfgh", "qwerty12"
+        if alpha_only and len(set(alpha_only)) <= 2 and len(alpha_only) >= 3:
+            return True
+    return False
+
+
+def _read_local_steam_title(appid: str, *, steam_root: Path | None = None) -> str | None:
+    """Resolve an official game title offline from local Steam ``appmanifest`` or ``UserGameStatsSchema``."""
+    aid = str(appid).strip()
+    if not aid.isdigit():
+        return None
+    if steam_root is None and "PYTEST_CURRENT_TEST" in os.environ:
+        return None
+    for lib in steam_library_paths(steam_root):
+        acf = lib / "steamapps" / f"appmanifest_{aid}.acf"
+        if acf.is_file():
+            try:
+                parsed = parse_vdf(acf.read_text(encoding="utf-8", errors="replace"))
+                state = parsed.get("appstate", {})
+                if isinstance(state, dict):
+                    name = str(state.get("name") or "").strip()
+                    if name:
+                        return name
+            except OSError:
+                pass
+    # Also check local Steam UserGameStatsSchema_<appid>.bin ("gamename")
+    try:
+        from .steam_local import _find_stats_dir, parse_binary_vdf
+
+        sdir = _find_stats_dir(steam_root)
+        if sdir is not None:
+            schema_bin = sdir / f"UserGameStatsSchema_{aid}.bin"
+            if schema_bin.is_file():
+                parsed_bin = parse_binary_vdf(schema_bin.read_bytes())
+                top = (
+                    parsed_bin.get(aid)
+                    if isinstance(parsed_bin.get(aid), dict)
+                    else (next(iter(parsed_bin.values())) if parsed_bin else None)
+                )
+                if isinstance(top, dict):
+                    gname = str(top.get("gamename") or top.get("name") or "").strip()
+                    if gname and not gname.isdigit():
+                        return gname
+    except Exception:
+        pass
+    return None
+
+
+def _infer_engine_title(game_dir: Path | None, primary_exe: Path | None = None) -> tuple[str, str] | None:
+    """Infer a folder-name-independent title from Unity ``*_Data``, Unreal ``*-Win64-Shipping``, or Xbox config."""
+    if game_dir is not None:
+        # 1. Xbox / GDK MicrosoftGame.config
+        for cfg in (game_dir / "MicrosoftGame.config", game_dir / "Content" / "MicrosoftGame.config"):
+            if cfg.is_file():
+                try:
+                    root_xml = ET.fromstring(cfg.read_text(encoding="utf-8-sig", errors="replace"))
+                    vis = root_xml.find(".//ShellVisuals")
+                    if vis is not None:
+                        dname = (vis.attrib.get("DefaultDisplayName") or "").strip()
+                        if dname and not dname.lower().startswith("ms-resource:"):
+                            return dname, "xbox_config"
+                except (OSError, ET.ParseError):
+                    pass
+
+        # 2. Unity `<GameName>_Data` folder (at root or 1 level inside a zip wrapper)
+        search_dirs = [game_dir]
+        try:
+            for ch in sorted(game_dir.iterdir(), key=lambda p: p.name.lower())[:12]:
+                if ch.is_dir() and not ch.name.startswith("."):
+                    search_dirs.append(ch)
+        except OSError:
+            pass
+        for d in search_dirs:
+            try:
+                for ent in sorted(d.iterdir(), key=lambda p: p.name.lower()):
+                    if ent.is_dir() and ent.name.lower().endswith("_data") and len(ent.name) > 5:
+                        raw_stem = ent.name[:-5].strip(" ._-")
+                        cleaned = _humanize_camel_name(raw_stem)
+                        if cleaned and _alnum_fold(cleaned) not in _GENERIC_ENGINE_DIR_NAMES and len(_alnum_fold(cleaned)) >= 3:
+                            return cleaned, "unity_data"
+            except OSError:
+                continue
+
+    # 3. Unreal `<Project>-Win64-Shipping.exe`
+    if primary_exe is not None:
+        low_name = primary_exe.name.lower()
+        if "shipping" in low_name and primary_exe.suffix.lower() == ".exe":
+            cleaned = _humanize_camel_name(primary_exe.stem)
+            fold = _alnum_fold(cleaned)
+            if cleaned and len(fold) >= 4 and fold not in _GENERIC_ENGINE_DIR_NAMES and fold not in _GENERIC_EXE_STEMS:
+                return cleaned, "unreal_shipping"
+    return None
 
 
 def clean_folder_title(name: str) -> str:
@@ -576,11 +837,19 @@ def resolve_title(
     *,
     manifest_title: str | None = None,
     top_folder_name: str | None = None,
+    game_dir: Path | None = None,
+    steam_appid: str | None = None,
+    steam_root: Path | None = None,
     pe_reader=read_pe_version_strings,
 ) -> tuple[str, str]:
     """Resolve a human-readable game title without network calls."""
     if manifest_title and manifest_title.strip():
         return manifest_title.strip(), "manifest"
+
+    if steam_appid:
+        local_steam_name = _read_local_steam_title(steam_appid, steam_root=steam_root)
+        if local_steam_name:
+            return local_steam_name, "steam_local"
 
     if exe_path is not None:
         cat = KNOWN_CATALOG.get(exe_path.name.lower())
@@ -588,22 +857,52 @@ def resolve_title(
             return cat, "catalog"
 
     clean_folder = clean_folder_title(top_folder_name) if top_folder_name else None
+    folder_is_random = looks_like_random_or_generic_folder(clean_folder)
 
     if exe_path is not None:
         pe = pe_reader(exe_path)
         for field_name in ("ProductName", "FileDescription"):
             val = pe.get(field_name)
             if is_usable_pe_title(val):
-                # Prefer a spaced folder name over jammed CamelCase PE strings.
-                if clean_folder and " " not in val and " " in clean_folder:
+                # Prefer a spaced folder name ONLY when it is the spaced form of the same title
+                if (
+                    clean_folder
+                    and not folder_is_random
+                    and " " not in val
+                    and " " in clean_folder
+                    and _alnum_fold(clean_folder) == _alnum_fold(val)
+                ):
                     break
+                if folder_is_random and " " not in val:
+                    return _humanize_camel_name(val), f"pe:{field_name}"
                 return val, f"pe:{field_name}"
+
+    engine_hit = _infer_engine_title(game_dir, exe_path)
+    if engine_hit is not None:
+        eng_title, eng_src = engine_hit
+        if (
+            folder_is_random
+            or not clean_folder
+            or _alnum_fold(clean_folder) != _alnum_fold(eng_title)
+        ):
+            # When the folder name looks random/generic OR differs completely from Unity *_Data / Xbox config,
+            # prefer the engine's embedded game title (keep spaced folder if it matches the same letters).
+            if folder_is_random or not clean_folder or eng_src in ("xbox_config", "unity_data"):
+                if clean_folder and not folder_is_random and _alnum_fold(clean_folder) == _alnum_fold(eng_title):
+                    return clean_folder, "top_folder"
+                return eng_title, eng_src
+
+    if folder_is_random and exe_path is not None:
+        cand_exe = _humanize_camel_name(exe_path.stem)
+        fold_exe = _alnum_fold(cand_exe)
+        if cand_exe and len(fold_exe) >= 3 and fold_exe not in _GENERIC_EXE_STEMS:
+            return cand_exe, "exe_stem"
 
     if clean_folder:
         return clean_folder, "top_folder"
 
     if exe_path is not None:
-        return exe_path.stem, "exe_stem"
+        return _humanize_camel_name(exe_path.stem), "exe_stem"
     return "Unknown Game", "unknown"
 
 
@@ -1654,10 +1953,154 @@ _SKIP_PARENT_SCAN_DIRS = frozenset(
 )
 
 
+_ENGINE_SUBDIR_NAMES = frozenset(
+    {
+        "engine",
+        "binaries",
+        "bin",
+        "x64",
+        "x86",
+        "win64",
+        "win32",
+        "content",
+        "data",
+        "assets",
+        "game",
+        "retail",
+        "release",
+        "redist",
+        "_redist",
+        "_commonredist",
+        "directx",
+        "steam_settings",
+        "steamdata",
+        "saves",
+        "save",
+        "logs",
+        "plugins",
+        "mods",
+        "dlc",
+        "movies",
+        "audio",
+        "sound",
+    }
+)
+
+
+def _dir_has_any_game_exe(folder: Path) -> bool:
+    exes, _ = find_exes(folder, max_depth=3)
+    return bool(exes)
+
+
+def _register_game_candidate(
+    result: ScanResult,
+    game_dir: Path,
+    *,
+    title_folder_hint: str,
+    label: str,
+    pe_reader,
+) -> None:
+    exes, ignored = find_exes(game_dir)
+    if not exes:
+        reason = (
+            f"only ignored exes: {[p.name for p in ignored[:5]]}"
+            if ignored
+            else "no .exe files found"
+        )
+        result.skipped.append(SkippedEntry(game_dir.name, game_dir, reason))
+        return
+    primary = exes[0]
+    gog_title = _read_gog_title(game_dir)
+    local_appid = _read_local_steam_appid(game_dir, primary)
+    title, src = resolve_title(
+        primary,
+        manifest_title=gog_title,
+        top_folder_name=title_folder_hint,
+        game_dir=game_dir,
+        steam_appid=local_appid,
+        pe_reader=pe_reader,
+    )
+    if is_non_game_app(title, exe_name=primary.name, steam_appid=local_appid):
+        result.skipped.append(SkippedEntry(title, game_dir, "non-game app / launcher"))
+        return
+    result.games.append(
+        DiscoveredGame(
+            title=title,
+            title_source=src,
+            launcher="GOG" if gog_title else label,
+            install_dir=game_dir,
+            primary_exe=primary,
+            candidate_exes=tuple(exes[:6]),
+            steam_appid=local_appid,
+        )
+    )
+
+
+def _scan_subfolder_entry(
+    sub: Path,
+    result: ScanResult,
+    *,
+    label: str,
+    pe_reader,
+    depth: int = 0,
+) -> None:
+    """Classify ``sub`` as a single game, a zip wrapper around 1 game, or a category folder of 2+ games."""
+    if _looks_like_single_game_dir(sub):
+        _register_game_candidate(result, sub, title_folder_hint=sub.name, label=label, pe_reader=pe_reader)
+        return
+
+    if depth < 2:
+        try:
+            entries = sorted(sub.iterdir())
+        except OSError:
+            entries = []
+        direct_files = [p for p in entries if p.is_file()]
+        child_dirs = [
+            p
+            for p in entries
+            if p.is_dir() and not p.name.startswith(".") and p.name.lower() not in _SKIP_PARENT_SCAN_DIRS
+        ]
+        child_names_low = {p.name.lower() for p in child_dirs}
+        has_engine_layout = (
+            "engine" in child_names_low
+            or "binaries" in child_names_low
+            or any(n.endswith("_data") for n in child_names_low)
+        )
+        if not has_engine_layout and child_dirs:
+            non_engine_children = [
+                c
+                for c in child_dirs
+                if c.name.lower() not in _ENGINE_SUBDIR_NAMES
+                and c.name.lower() not in IGNORED_DIRS
+            ]
+            # Check how many child dirs look like distinct games
+            game_children = [
+                c
+                for c in non_engine_children
+                if _looks_like_single_game_dir(c) or _dir_has_any_game_exe(c)
+            ]
+            # Case A: Category / random grouping folder with 2+ separate games inside (e.g. D:\Games\New folder\GameA + GameB)
+            if len(game_children) >= 2:
+                for gc in game_children:
+                    _scan_subfolder_entry(gc, result, label=label, pe_reader=pe_reader, depth=depth + 1)
+                return
+            # Case B: Single-game zip/random wrapper folder (e.g. D:\Games\xyz123\Hollow Knight\Hollow Knight.exe)
+            if len(game_children) == 1 and len(non_engine_children) == 1 and not direct_files:
+                inner = game_children[0]
+                hint = inner.name if (
+                    looks_like_random_or_generic_folder(sub.name)
+                    or not looks_like_random_or_generic_folder(inner.name)
+                ) else sub.name
+                _register_game_candidate(result, inner, title_folder_hint=hint, label=label, pe_reader=pe_reader)
+                return
+
+    _register_game_candidate(result, sub, title_folder_hint=sub.name, label=label, pe_reader=pe_reader)
+
+
 def scan_folder(
     folder: str | Path, *, label: str = "Folder", pe_reader=read_pe_version_strings
 ) -> ScanResult:
-    """Scan either a parent games directory (one game per subfolder) or a single game folder."""
+    """Scan either a parent games directory (one game per subfolder, incl. category subfolders) or a single game folder."""
     root = Path(folder)
     result = ScanResult()
     try:
@@ -1669,26 +2112,8 @@ def scan_folder(
 
     # If the user picked an individual game folder directly (e.g. D:\Games\Elden Ring), register it as 1 game!
     if _looks_like_single_game_dir(root):
-        exes, ignored = find_exes(root)
-        if exes:
-            primary = exes[0]
-            title, src = resolve_title(primary, top_folder_name=root.name, pe_reader=pe_reader)
-            local_appid = _read_local_steam_appid(root, primary)
-            if is_non_game_app(title, exe_name=primary.name, steam_appid=local_appid):
-                result.skipped.append(SkippedEntry(title, root, "non-game app / launcher"))
-                return result
-            result.games.append(
-                DiscoveredGame(
-                    title=title,
-                    title_source=src,
-                    launcher=label,
-                    install_dir=root,
-                    primary_exe=primary,
-                    candidate_exes=tuple(exes[:6]),
-                    steam_appid=local_appid,
-                )
-            )
-            return result
+        _register_game_candidate(result, root, title_folder_hint=root.name, label=label, pe_reader=pe_reader)
+        return result
 
     for sub in children:
         try:
@@ -1699,35 +2124,7 @@ def scan_folder(
             continue
         if sub.name.lower() in _SKIP_PARENT_SCAN_DIRS or sub.name.startswith("."):
             continue
-        exes, ignored = find_exes(sub)
-        if not exes:
-            reason = (
-                f"only ignored exes: {[p.name for p in ignored[:5]]}"
-                if ignored
-                else "no .exe files found"
-            )
-            result.skipped.append(SkippedEntry(sub.name, sub, reason))
-            continue
-        primary = exes[0]
-        gog_title = _read_gog_title(sub)
-        local_appid = _read_local_steam_appid(sub, primary)
-        title, src = resolve_title(
-            primary, manifest_title=gog_title, top_folder_name=sub.name, pe_reader=pe_reader
-        )
-        if is_non_game_app(title, exe_name=primary.name, steam_appid=local_appid):
-            result.skipped.append(SkippedEntry(title, sub, "non-game app / launcher"))
-            continue
-        result.games.append(
-            DiscoveredGame(
-                title=title,
-                title_source=src,
-                launcher="GOG" if gog_title else label,
-                install_dir=sub,
-                primary_exe=primary,
-                candidate_exes=tuple(exes[:6]),
-                steam_appid=local_appid,
-            )
-        )
+        _scan_subfolder_entry(sub, result, label=label, pe_reader=pe_reader, depth=0)
     return result
 
 

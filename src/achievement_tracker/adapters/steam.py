@@ -33,6 +33,7 @@ _OWNED_GAMES_URL = f"https://{STEAM_HOST}/IPlayerService/GetOwnedGames/v1/"
 _PLAYER_SUMMARIES_URL = f"https://{STEAM_HOST}/ISteamUser/GetPlayerSummaries/v2/"
 _GAME_ACHIEVEMENTS_V1_URL = f"https://{STEAM_HOST}/IPlayerService/GetGameAchievements/v1/"
 _STORE_SEARCH_URL = f"https://{STEAM_STORE_HOST}/api/storesearch/"
+_STORE_APPDETAILS_URL = f"https://{STEAM_STORE_HOST}/api/appdetails"
 _VERSION_SUFFIX_RE = re.compile(r"[\s._-]+v?\d+(?:\.\d+)+.*$", re.IGNORECASE)
 _EDITION_NOISE_RE = re.compile(
     r"\b(?:incl\.?\s*all\s*dlc|all\s*dlc|goty|game\s+of\s+the\s+year(?:\s+edition)?|"
@@ -213,6 +214,35 @@ class CatalogEnrichSummary:
     unmatched: int
 
 
+def fetch_steam_app_name(
+    app_id: int | str,
+    *,
+    data_dir: Path,
+    fetcher: HttpFetcher | None = None,
+) -> str | None:
+    """Fetch a game's official Steam title by numeric AppID (keyless, public Store API)."""
+    require_plugin_enabled(
+        BUILTIN_MANIFESTS["steam"],
+        data_dir=data_dir,
+        required_permission="network:steam",
+    )
+    aid = _validate_id(app_id, "app_id")
+    http = fetcher or UrllibFetcher(frozenset({STEAM_STORE_HOST}))
+    url = f"{_STORE_APPDETAILS_URL}?{urlencode({'appids': aid, 'filters': 'basic', 'l': 'english'})}"
+    resp = http.get(url, timeout=10.0)
+    if resp.status != 200:
+        return None
+    doc = parse_json_body(resp)
+    entry = doc.get(aid)
+    if not isinstance(entry, dict) or not entry.get("success"):
+        return None
+    inner = entry.get("data")
+    if not isinstance(inner, dict):
+        return None
+    name = str(inner.get("name") or "").strip()
+    return name or None
+
+
 def auto_enrich_game_catalogs(
     conn,
     game_ids: list[int],
@@ -238,13 +268,16 @@ def auto_enrich_game_catalogs(
     """
     import time
 
-    from ..discovery import _read_local_steam_appid
+    from ..discovery import _read_local_steam_appid, looks_like_random_or_generic_folder
     from ..plugins import PluginDisabledError, load_enabled_plugins
     from ..registry import (
         RegistryError,
+        add_alias,
+        find_game,
         find_game_by_external_id,
         list_external_ids,
         list_games,
+        rename_game,
         set_external_id,
     )
     from ..steam_local import LocalSteamError, read_local_steam_achievements
@@ -305,6 +338,28 @@ def auto_enrich_game_catalogs(
                         except RegistryError:
                             pass
                         break
+
+        # Step 0.5: If the game's title looks like a random/generic folder name and we have a verified Steam AppID,
+        # upgrade its display name to the official Steam title (keeping the old name as an alias).
+        if appid and steam_enabled and looks_like_random_or_generic_folder(game.name):
+            try:
+                official_name = fetch_steam_app_name(appid, data_dir=data_dir)
+            except (AdapterError, PluginDisabledError, OSError, ValueError):
+                official_name = None
+            if (
+                official_name
+                and official_name.casefold() != game.name.casefold()
+                and find_game(conn, official_name) is None
+            ):
+                old_name = game.name
+                try:
+                    rename_game(conn, gid, official_name)
+                    try:
+                        add_alias(conn, gid, old_name)
+                    except RegistryError:
+                        pass
+                except RegistryError:
+                    pass
 
         # Step 1: Offline local Steam .bin check (zero network, zero key)
         if appid and existing_defs == 0:

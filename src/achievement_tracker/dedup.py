@@ -128,6 +128,7 @@ def deduplicate_catalog_rows(rows: Sequence[Mapping[str, Any]]) -> list[dict[str
     index_by_desc: dict[tuple[int, str], list[int]] = {}
     # Map (game_id, ach_key.casefold()) -> group index (only for platform_import)
     index_by_ach_key: dict[tuple[int, str], int] = {}
+    index_by_norm_ach_key: dict[tuple[int, str], int] = {}
     deferred_connectors: list[dict[str, Any]] = []
 
     def _try_place(
@@ -186,6 +187,9 @@ def deduplicate_catalog_rows(rows: Sequence[Mapping[str, Any]]) -> list[dict[str
                     index_by_desc[dkey].append(placed_idx)
             if raw_key:
                 index_by_ach_key.setdefault((int(gid), raw_key), placed_idx)
+                norm_k = re.sub(r"[^a-z0-9]+", "", raw_key)
+                if norm_k:
+                    index_by_norm_ach_key.setdefault((int(gid), norm_k), placed_idx)
         elif source == "game_connector" and gid is not None:
             deferred_connectors.append(item)
         else:
@@ -197,10 +201,13 @@ def deduplicate_catalog_rows(rows: Sequence[Mapping[str, Any]]) -> list[dict[str
     for conn_item in deferred_connectors:
         gid = int(conn_item["game_id"])
         raw_key = str(conn_item.get("key") or "").strip().casefold()
+        norm_k = re.sub(r"[^a-z0-9]+", "", raw_key) if raw_key else ""
         norm_title = normalize_achievement_title(str(conn_item.get("title") or ""))
         target_idx: int | None = None
         if raw_key and (gid, raw_key) in index_by_ach_key:
             target_idx = index_by_ach_key[(gid, raw_key)]
+        elif norm_k and (gid, norm_k) in index_by_norm_ach_key:
+            target_idx = index_by_norm_ach_key[(gid, norm_k)]
         elif norm_title and (gid, norm_title) in index_by_key:
             target_idx = index_by_key[(gid, norm_title)][0]
         if target_idx is not None:

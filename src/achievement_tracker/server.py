@@ -3667,6 +3667,11 @@ class DashboardHandler(BaseHTTPRequestHandler):
                         raise AdapterError(
                             "Could not auto-detect your Steam ID on this PC — enter your 17-digit SteamID64."
                         )
+                    # Link any local steam_appid.txt / .ini files before syncing Steam games
+                    try:
+                        link_local_steam_appids(conn, clock=self.server.clock)
+                    except OSError:
+                        pass
                     names_by_id = {g.id: g.name for g in list_games(conn)}
                     targets = [
                         (link.game_id, names_by_id[link.game_id], link.external_id)
@@ -3687,7 +3692,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     }
                     def _fetch_steam_one(
                         item: tuple[int, str, str],
-                    ) -> tuple[int, list[Any] | None]:
+                    ) -> tuple[int, list[Any] | None, str]:
                         gid_i, _gname_i, aid_i = item
                         try:
                             return gid_i, fetch_steam_achievements(
@@ -3695,18 +3700,25 @@ class DashboardHandler(BaseHTTPRequestHandler):
                                 steam_id=steam_id,
                                 app_id=aid_i,
                                 data_dir=data_dir,
-                            )
+                            ), "online"
                         except PrivacyBlockedError:
+                            # Privacy blocked online -> fall back to local Steam .bin cache first so real unlocks still import!
+                            try:
+                                local_items = read_local_steam_achievements(aid_i, steam_id=steam_id)
+                            except (LocalSteamError, ValueError, OSError):
+                                local_items = []
+                            if local_items:
+                                return gid_i, local_items, "local_fallback"
                             if gid_i in has_steam_defs:
-                                return gid_i, None
+                                return gid_i, None, "privacy_blocked"
                             try:
                                 return gid_i, fetch_steam_schema_only(
                                     api_key=api_key, app_id=aid_i, data_dir=data_dir
-                                )
+                                ), "privacy_schema_only"
                             except AdapterError:
-                                return gid_i, None
+                                return gid_i, None, "privacy_blocked"
                         except AdapterError:
-                            return gid_i, None
+                            return gid_i, None, "error"
 
                     if len(targets) > 1:
                         with concurrent.futures.ThreadPoolExecutor(
@@ -3717,7 +3729,14 @@ class DashboardHandler(BaseHTTPRequestHandler):
                         fetched_steam = [_fetch_steam_one(it) for it in targets]
 
                     total_defs = total_new = total_already = synced_games = 0
-                    for gid, items in fetched_steam:
+                    privacy_blocked = 0
+                    local_fallback_games = 0
+                    for gid, items, status in fetched_steam:
+                        if status in ("privacy_blocked", "privacy_schema_only"):
+                            privacy_blocked += 1
+                        elif status == "local_fallback":
+                            local_fallback_games += 1
+                            privacy_blocked += 1
                         if not items:
                             continue
                         s = record_imported_achievements(
@@ -3753,6 +3772,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
                             "definitions": total_defs,
                             "newly_unlocked": total_new,
                             "already_unlocked": total_already,
+                            "privacy_blocked": privacy_blocked,
+                            "local_fallback_games": local_fallback_games,
                             "duplicates_merged": am_steam.games_removed,
                         },
                     )
@@ -3804,14 +3825,14 @@ class DashboardHandler(BaseHTTPRequestHandler):
                                     local_saves_new += ssum.newly_unlocked
                             except (OSError, WatcherConfigError):
                                 continue
-                        if wcfg.scan_install_dirs:
-                            try:
-                                for _gid, _gn, ssum in sync_install_dir_achievements(
-                                    conn, clock=self.server.clock
-                                ):
-                                    local_saves_new += ssum.newly_unlocked
-                            except OSError:
-                                pass
+                        # Always check each game's own install folder (fast O(1) stat checks per game)
+                        try:
+                            for _gid, _gn, ssum in sync_install_dir_achievements(
+                                conn, clock=self.server.clock
+                            ):
+                                local_saves_new += ssum.newly_unlocked
+                        except OSError:
+                            pass
                     except (OSError, WatcherConfigError):
                         pass
                     if "PYTEST_CURRENT_TEST" not in os.environ:
@@ -3831,22 +3852,26 @@ class DashboardHandler(BaseHTTPRequestHandler):
                         except (OSError, sqlite3.Error):
                             pass
 
-                    # 1. Offline local Steam achievements (keyless)
+                    # 1. Offline local Steam achievements (keyless) + online Steam unlocks when connected
                     steam_local_new = 0
                     steam_local_games = 0
+                    steam_privacy_blocked = 0
                     names_by_id = {g.id: g.name for g in list_games(conn)}
-                    for link in list_external_ids(conn):
-                        if link.platform != "steam" or link.game_id not in names_by_id:
-                            continue
+                    steam_targets_all = [
+                        (link.game_id, link.external_id)
+                        for link in list_external_ids(conn)
+                        if link.platform == "steam" and link.game_id in names_by_id
+                    ]
+                    for gid_l, aid_l in steam_targets_all:
                         try:
-                            items = read_local_steam_achievements(link.external_id)
+                            items = read_local_steam_achievements(aid_l)
                         except (LocalSteamError, ValueError, OSError):
                             continue
                         if not items:
                             continue
                         s = record_imported_achievements(
                             conn,
-                            game_id=link.game_id,
+                            game_id=gid_l,
                             items=items,
                             source="platform_import",
                             origin="platform_import",
@@ -3856,6 +3881,49 @@ class DashboardHandler(BaseHTTPRequestHandler):
                         )
                         steam_local_games += 1
                         steam_local_new += s.newly_unlocked
+
+                    if (
+                        "PYTEST_CURRENT_TEST" not in os.environ
+                        and steam_key
+                        and "steam" in load_enabled_plugins(data_dir)
+                        and steam_targets_all
+                    ):
+                        local_sid = find_local_steam_id()
+                        if local_sid:
+                            def _sync_all_steam_online(pair: tuple[int, str]) -> tuple[int, list[Any] | None, bool]:
+                                g_i, a_i = pair
+                                try:
+                                    return g_i, fetch_steam_achievements(
+                                        api_key=steam_key,
+                                        steam_id=local_sid,
+                                        app_id=a_i,
+                                        data_dir=data_dir,
+                                    ), False
+                                except PrivacyBlockedError:
+                                    return g_i, None, True
+                                except (AdapterError, PluginDisabledError, OSError):
+                                    return g_i, None, False
+
+                            with concurrent.futures.ThreadPoolExecutor(
+                                max_workers=min(8, len(steam_targets_all))
+                            ) as pool:
+                                online_res = list(pool.map(_sync_all_steam_online, steam_targets_all))
+                            for g_i, o_items, p_blocked in online_res:
+                                if p_blocked:
+                                    steam_privacy_blocked += 1
+                                if not o_items:
+                                    continue
+                                s_on = record_imported_achievements(
+                                    conn,
+                                    game_id=g_i,
+                                    items=o_items,
+                                    source="platform_import",
+                                    origin="platform_import",
+                                    verification_level="platform_verified",
+                                    adapter_id="steam",
+                                    clock=self.server.clock,
+                                )
+                                steam_local_new += s_on.newly_unlocked
 
                     # 2. Combined Steam + PSN + Save-file playtime (strictly monotonic, never drops)
                     pt_steam = sync_steam_playtime(
@@ -3946,6 +4014,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                             "local_saves_new": local_saves_new,
                             "steam_local_games": steam_local_games,
                             "steam_local_new": steam_local_new,
+                            "steam_privacy_blocked": steam_privacy_blocked,
                             "playtime_steam_hours": round(pt_steam.total_hours_synced, 1),
                             "playtime_save_hours": round(pt_save_hours, 1),
                             "playtime_psn_hours": round(pt_psn_hours, 1),
@@ -4009,10 +4078,18 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     save_files_synced = 0
                     steam_defs = 0
                     steam_newly_linked = False
+                    steam_privacy_blocked = False
                     psn_defs = 0
                     guides_matched = 0
                     game_icon_updated = False
                     icons_dl = 0
+
+                    # 0. Link local steam_appid.txt / .ini inside this game's folder first (works even for random folder names)
+                    if not auto_match_disabled:
+                        try:
+                            link_local_steam_appids(conn, clock=self.server.clock)
+                        except OSError:
+                            pass
 
                     # 1. Steam catalog / schema sync FIRST (skipped if user unlinked a wrong store match)
                     if not auto_match_disabled:
@@ -4044,15 +4121,43 @@ class DashboardHandler(BaseHTTPRequestHandler):
                         except (OSError, AdapterError, PluginDisabledError):
                             pass
 
-                    # 3. Local Steam .bin + ALL local save files (explicit watchers, watched AppID
-                    #    folders, game install folder, and auto-discovered AppID save files)
+                    # 3. Online Steam unlocks (when connected) + Local Steam .bin + ALL local save files
                     steam_links = [
                         link.external_id
                         for link in list_external_ids(conn)
                         if link.game_id == gid and link.platform == "steam"
                     ]
                     steam_link_set = set(steam_links)
+                    local_sid = (
+                        find_local_steam_id()
+                        if ("steam" in enabled_plugins and steam_key and "PYTEST_CURRENT_TEST" not in os.environ)
+                        else None
+                    )
                     for aid in steam_links:
+                        if local_sid and steam_key:
+                            try:
+                                online_items = fetch_steam_achievements(
+                                    api_key=steam_key,
+                                    steam_id=local_sid,
+                                    app_id=aid,
+                                    data_dir=data_dir,
+                                )
+                                if online_items:
+                                    res_on = record_imported_achievements(
+                                        conn,
+                                        game_id=gid,
+                                        items=online_items,
+                                        source="platform_import",
+                                        origin="platform_import",
+                                        verification_level="platform_verified",
+                                        adapter_id="steam",
+                                        clock=self.server.clock,
+                                    )
+                                    newly_unlocked += res_on.newly_unlocked
+                            except PrivacyBlockedError:
+                                steam_privacy_blocked = True
+                            except (OSError, AdapterError, PluginDisabledError):
+                                pass
                         try:
                             items = read_local_steam_achievements(aid)
                             if items:
@@ -4216,6 +4321,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                             "save_files_synced": save_files_synced,
                             "save_playtime_updated": save_playtime_updated,
                             "steam_definitions": steam_defs,
+                            "steam_privacy_blocked": steam_privacy_blocked,
                             "psn_definitions": psn_defs,
                             "guides_matched": guides_matched,
                             "game_icon_updated": game_icon_updated,

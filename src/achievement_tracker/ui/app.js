@@ -4316,11 +4316,14 @@ function wireEvents() {
         if (res.guides_matched > 0) parts.push(`${res.guides_matched} guides`);
         if (res.game_icon_updated) parts.push("cover art updated");
         if (res.icons_downloaded > 0) parts.push(`${res.icons_downloaded} achievement icons`);
-        const msg =
+        let msg =
           parts.length > 0
             ? `Synced "${res.game_name}": ${parts.join(", ")}.`
             : `"${res.game_name}" is already up to date.`;
-        showToast(msg, true);
+        if (res.steam_privacy_blocked) {
+          msg += " Note: Steam blocked online unlocks — set Steam Profile → Privacy Settings → 'Game details' to Public.";
+        }
+        showToast(msg, !res.steam_privacy_blocked || res.newly_unlocked > 0);
         await refresh({ forceAchievements: true });
       } catch (err) {
         showToast(err.message, false);
@@ -4736,6 +4739,29 @@ function wireEvents() {
     btnHeroStartRun.addEventListener("click", () => {
       if (!/^\d+$/.test(state.achGameFilter)) return;
       promptAndStartReplayRun(Number(state.achGameFilter));
+    });
+  }
+  const btnHeroRename = document.getElementById("btn-hero-rename-game");
+  if (btnHeroRename) {
+    btnHeroRename.addEventListener("click", async () => {
+      if (!/^\d+$/.test(state.achGameFilter)) return;
+      const gid = Number(state.achGameFilter);
+      const cur = (state.games || []).find((g) => g.id === gid);
+      const curName = cur ? cur.name : "";
+      const menu = document.getElementById("hero-more-menu");
+      if (menu) menu.open = false;
+      const nextName = window.prompt("Enter the correct game name:", curName);
+      if (!nextName || !nextName.trim() || nextName.trim() === curName) return;
+      try {
+        const res = await postAction("/api/actions/rename-game", {
+          game_id: gid,
+          new_name: nextName.trim(),
+        });
+        showToast(`Renamed to "${res.name}".`, true);
+        await refresh({ forceAchievements: true });
+      } catch (err) {
+        showToast(err.message, false);
+      }
     });
   }
   const btnHeroMerge = document.getElementById("btn-hero-merge-game");
@@ -5274,10 +5300,13 @@ function wireEvents() {
         if (res.duplicates_merged > 0) {
           parts.push(`${res.duplicates_merged} duplicate(s) merged`);
         }
-        const msg =
+        let msg =
           parts.length > 0
             ? `Sync complete: ${parts.join(", ")}.`
             : "Sync complete — everything is already up to date.";
+        if (res.steam_privacy_blocked > 0) {
+          msg += ` Note: Steam blocked online unlocks for ${res.steam_privacy_blocked} game(s) — set Steam Profile → Privacy Settings → 'Game details' to Public.`;
+        }
         info.textContent = msg;
         showToast(msg, true);
         await refresh({ forceAchievements: true });
@@ -6178,11 +6207,20 @@ function wireEvents() {
       if (info) info.textContent = "Syncing online Steam achievements, playtime, and icons...";
       try {
         const res = await postAction("/api/actions/import-steam", { cache_icons: true });
-        const msg =
+        let msg =
           `Steam online sync complete: ${res.synced_games} game(s), ` +
           `${res.definitions} achievements (${res.newly_unlocked} newly unlocked).`;
+        if (res.privacy_blocked > 0) {
+          const fallbackNote =
+            res.local_fallback_games > 0
+              ? ` Used local Steam cache for ${res.local_fallback_games} installed game(s).`
+              : "";
+          msg +=
+            ` Steam blocked online unlock data for ${res.privacy_blocked} game(s) because ` +
+            `Steam Profile → Privacy Settings → 'Game details' is not set to Public.${fallbackNote}`;
+        }
         if (info) info.textContent = msg;
-        showToast(msg, true);
+        showToast(msg, !(res.privacy_blocked > 0 && res.newly_unlocked === 0));
         await refresh({ forceAchievements: true });
       } catch (err) {
         if (info) info.textContent = err.message;

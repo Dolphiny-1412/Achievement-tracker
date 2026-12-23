@@ -52,18 +52,56 @@ BULK_MAP_FORMATS = frozenset({"json_map", "ini_map", "txt_lines"})
 VALID_OPS = frozenset({"truthy", "equals", "gte", "contains", "regex"})
 VALID_GRADES = frozenset({"bronze", "silver", "gold", "platinum"})
 _ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
-_EARNED_KEYS = ("earned", "achieved", "unlocked", "completed", "state")
+_EARNED_KEYS = (
+    "earned",
+    "achieved",
+    "haveachieved",
+    "have_achieved",
+    "unlocked",
+    "isunlocked",
+    "is_unlocked",
+    "completed",
+    "complete",
+    "done",
+    "unlock",
+    "state",
+)
 _TIME_KEYS = (
     "earned_time",
+    "earnedtime",
     "unlock_time",
     "unlocktime",
     "timeunlocked",
+    "time_unlocked",
     "achieved_time",
     "achievedtime",
     "unlocked_at",
     "timestamp",
     "time",
 )
+_NORM_KEY_RE = re.compile(r"[^a-z0-9]+")
+
+
+def _decode_text_bytes(content: bytes) -> str:
+    """Decode local achievement text files cleanly (supports UTF-8 BOM, UTF-16LE/BE, and CP1252)."""
+    if content.startswith((b"\xff\xfe", b"\xfe\xff")):
+        try:
+            return content.decode("utf-16")
+        except UnicodeDecodeError:
+            pass
+    if content.startswith(b"\xef\xbb\xbf"):
+        return content.decode("utf-8-sig", errors="replace")
+    # Heuristic BOM-less UTF-16LE (common on Windows INI tools): NUL at odd positions in prefix
+    sample = content[:64]
+    if len(sample) >= 4 and sample.count(0) >= len(sample) // 4:
+        try:
+            return content.decode("utf-16-le").lstrip("\ufeff")
+        except UnicodeDecodeError:
+            pass
+    try:
+        return content.decode("utf-8")
+    except UnicodeDecodeError:
+        return content.decode("cp1252", errors="replace")
 _CUR_PROGRESS_KEYS = ("curprogress", "cur_progress", "current_progress", "progress", "progress_current")
 _MAX_PROGRESS_KEYS = ("maxprogress", "max_progress", "progress_target", "target")
 
@@ -467,9 +505,10 @@ def _eval_json_map(spec: FileWatchSpec, text: str) -> list[ImportedAchievement]:
 
         if isinstance(val, Mapping):
             lower_map = {str(k).lower(): v for k, v in val.items()}
+            explicit_earned: bool | None = None
             for ek in _EARNED_KEYS:
                 if ek in lower_map:
-                    achieved = _parse_bool_flag(lower_map[ek])
+                    explicit_earned = _parse_bool_flag(lower_map[ek])
                     break
             for tk in _TIME_KEYS:
                 if tk in lower_map:
@@ -477,6 +516,13 @@ def _eval_json_map(spec: FileWatchSpec, text: str) -> list[ImportedAchievement]:
                     if unlocked_at is not None:
                         break
             prog_cur, prog_max = _extract_progress_pair(lower_map)
+            if explicit_earned is not None:
+                achieved = explicit_earned
+            elif unlocked_at is not None:
+                # Many local achievement files only record a non-zero unlock timestamp when earned
+                achieved = True
+            elif prog_cur is not None and prog_max is not None and prog_cur >= prog_max:
+                achieved = True
             raw_title = lower_map.get("title") or lower_map.get("display_name") or lower_map.get("displayname")
             if isinstance(raw_title, str) and raw_title.strip():
                 title = raw_title.strip()
@@ -510,13 +556,14 @@ def _eval_json_map(spec: FileWatchSpec, text: str) -> list[ImportedAchievement]:
         )
 
     if isinstance(parsed, Mapping):
-        # Unwrap common {"achievements": {...} | [...]} container format
-        if (
-            len(parsed) <= 3
-            and "achievements" in parsed
-            and isinstance(parsed["achievements"], (Mapping, list))
-        ):
-            parsed = parsed["achievements"]
+        # Unwrap common {"achievements": {...} | [...]} container format (case-insensitive)
+        if len(parsed) <= 3:
+            for wrap_k, wrap_v in parsed.items():
+                if str(wrap_k).lower() in ("achievements", "trophies", "items") and isinstance(
+                    wrap_v, (Mapping, list)
+                ):
+                    parsed = wrap_v
+                    break
     if isinstance(parsed, Mapping):
         for k, v in parsed.items():
             _add_entry(str(k), v)
@@ -535,12 +582,13 @@ def _eval_ini_map(spec: FileWatchSpec, text: str) -> list[ImportedAchievement]:
 
     Supports:
     - Per-achievement sections (``[ACH_KEY]`` with ``Achieved`` / ``Earned`` /
-      ``Unlocked`` / ``State`` and optional ``CurProgress`` / ``MaxProgress``).
+      ``HaveAchieved`` / ``Unlocked`` / ``State`` or a non-zero ``UnlockTime``
+      and optional ``CurProgress`` / ``MaxProgress``).
     - Flat list sections (``[SteamAchievements]`` / ``[Achievements]`` / ``[Unlocked]``)
       with numeric list entries (``00000 = ACH_KEY``) OR key-value entries
       (``ACH_KEY = 1``, ``ACH_KEY = true``, or ``ACH_KEY = <unix_timestamp>``).
     """
-    parser = configparser.ConfigParser(interpolation=None)
+    parser = configparser.ConfigParser(interpolation=None, strict=False)
     # Preserve option name casing so flat `[Achievements]` keys like `DefeatBoss = 1` keep their exact case
     parser.optionxform = lambda opt: opt  # type: ignore[method-assign]
     try:
@@ -557,8 +605,21 @@ def _eval_ini_map(spec: FileWatchSpec, text: str) -> list[ImportedAchievement]:
             if ek in sec_map:
                 earned_val = sec_map[ek]
                 break
-        if earned_val is None:
-            if section.strip().lower() in ("achievements", "steamachievements", "unlocked"):
+        unlocked_at: datetime | None = None
+        for tk in _TIME_KEYS:
+            if tk in sec_map:
+                unlocked_at = _parse_flexible_timestamp(sec_map[tk])
+                if unlocked_at is not None:
+                    break
+        prog_cur, prog_max = _extract_progress_pair(sec_map)
+        if earned_val is None and unlocked_at is None:
+            if section.strip().lower() in (
+                "achievements",
+                "steamachievements",
+                "unlocked",
+                "achievement",
+                "trophies",
+            ):
                 for raw_k, raw_v in raw_items:
                     k_clean = raw_k.strip()
                     v_clean = raw_v.strip()
@@ -597,14 +658,10 @@ def _eval_ini_map(spec: FileWatchSpec, text: str) -> list[ImportedAchievement]:
                                 )
                             )
             continue
-        achieved = _parse_bool_flag(earned_val)
-        unlocked_at: datetime | None = None
-        for tk in _TIME_KEYS:
-            if tk in sec_map:
-                unlocked_at = _parse_flexible_timestamp(sec_map[tk])
-                if unlocked_at is not None:
-                    break
-        prog_cur, prog_max = _extract_progress_pair(sec_map)
+        if earned_val is not None:
+            achieved = _parse_bool_flag(earned_val)
+        else:
+            achieved = unlocked_at is not None
         title = (sec_map.get("title") or sec_map.get("displayname") or section).strip() or section
         desc = (sec_map.get("description") or sec_map.get("desc") or "").strip() or None
         clean_sec = section.strip()
@@ -673,7 +730,11 @@ def _enrich_from_existing_catalog(
     """Attach known titles/descriptions/grades/icons/rarity from any existing catalog for this game."""
     if not items:
         return []
+    from .dedup import normalize_achievement_title
+
     by_key: dict[str, sqlite3.Row] = {}
+    by_norm_key: dict[str, sqlite3.Row] = {}
+    by_title: dict[str, sqlite3.Row] = {}
     for row in conn.execute(
         """
         SELECT key, title, description, grade, rarity_percent, icon_url, icon_locked_url, is_hidden
@@ -686,10 +747,24 @@ def _enrich_from_existing_catalog(
         k = str(row["key"]).casefold()
         if k not in by_key:
             by_key[k] = row
+        nk = _NORM_KEY_RE.sub("", k)
+        if nk and nk not in by_norm_key:
+            by_norm_key[nk] = row
+        nt = normalize_achievement_title(str(row["title"] or ""))
+        if nt and nt not in by_title:
+            by_title[nt] = row
 
     enriched: list[ImportedAchievement] = []
     for item in items:
         ref = by_key.get(item.key.casefold())
+        if ref is None:
+            nk = _NORM_KEY_RE.sub("", item.key.casefold())
+            if nk:
+                ref = by_norm_key.get(nk)
+        if ref is None:
+            nt = normalize_achievement_title(item.title or item.key)
+            if nt:
+                ref = by_title.get(nt)
         if ref is None:
             enriched.append(item)
             continue
@@ -760,8 +835,11 @@ def _copy_cached_catalog_icons(conn: sqlite3.Connection, game_id: int) -> None:
 
 _ACHIEVEMENT_FILENAMES: dict[str, str] = {
     "achievements.json": "json_map",
+    "achievement.json": "json_map",
     "achievements.ini": "ini_map",
+    "achievement.ini": "ini_map",
     "achievements.txt": "txt_lines",
+    "achievement.txt": "txt_lines",
 }
 _INSTALL_SUBDIR_HINTS: tuple[str, ...] = (
     "",
@@ -771,6 +849,9 @@ _INSTALL_SUBDIR_HINTS: tuple[str, ...] = (
     "save",
     "local",
     "remote",
+    "user",
+    "profile",
+    "storage",
     "steam_settings",
     "steamdata",
 )
@@ -1484,7 +1565,7 @@ def evaluate_file_watch_spec(spec: FileWatchSpec, content: bytes) -> list[Import
     """Pure declarative evaluation of a watched file's raw bytes against ``spec``."""
     if len(content) > MAX_WATCH_FILE_BYTES:
         return []
-    text = content.decode("utf-8-sig", errors="replace")
+    text = _decode_text_bytes(content)
     if spec.format == "json_map":
         return _eval_json_map(spec, text)
     if spec.format == "ini_map":
@@ -1517,7 +1598,7 @@ def evaluate_file_watch_spec(spec: FileWatchSpec, content: bytes) -> list[Import
         return items
 
     if spec.format == "ini":
-        parser = configparser.ConfigParser(interpolation=None)
+        parser = configparser.ConfigParser(interpolation=None, strict=False)
         try:
             parser.read_string(text)
         except configparser.Error:

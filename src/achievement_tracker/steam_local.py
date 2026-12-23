@@ -217,6 +217,49 @@ def _extract_user_stat_values(user_bin: Path) -> dict[str, float]:
     return vals
 
 
+def _resolve_user_bin(
+    stats_dir: Path,
+    app_id: str,
+    preferred_acct_id: str | None,
+    *,
+    strict_account: bool = False,
+) -> tuple[Path | None, dict[str, tuple[int, dict[str, int]]]]:
+    """Locate the best ``UserGameStats_<acct>_<appid>.bin`` for ``app_id`` (handles multi-account PCs)."""
+    preferred_bin = (
+        (stats_dir / f"UserGameStats_{preferred_acct_id}_{app_id}.bin")
+        if preferred_acct_id
+        else None
+    )
+    preferred_unlocks: dict[str, tuple[int, dict[str, int]]] = {}
+    if preferred_bin is not None and preferred_bin.is_file():
+        preferred_unlocks = _extract_user_unlocks(preferred_bin)
+        has_any_unlock = any(mask != 0 for mask, _times in preferred_unlocks.values())
+        if strict_account or has_any_unlock:
+            return preferred_bin, preferred_unlocks
+
+    # Look for sibling UserGameStats_*_<appid>.bin files (e.g. second Steam account on same PC)
+    candidates: list[tuple[int, int, Path, dict[str, tuple[int, dict[str, int]]]]] = []
+    for cand in stats_dir.glob(f"UserGameStats_*_{app_id}.bin"):
+        parts = cand.stem.split("_")
+        if len(parts) != 3 or not parts[1].isdigit() or parts[2] != app_id:
+            continue
+        unlocks = _extract_user_unlocks(cand)
+        unlocked_bits = sum(bin(mask).count("1") for mask, _t in unlocks.values())
+        try:
+            mtime = cand.stat().st_mtime_ns
+        except OSError:
+            mtime = 0
+        candidates.append((unlocked_bits, mtime, cand, unlocks))
+
+    if candidates:
+        candidates.sort(key=lambda row: (row[0], row[1]), reverse=True)
+        best_bits, _mt, best_path, best_unlocks = candidates[0]
+        if best_bits > 0 or preferred_bin is None or not preferred_bin.is_file():
+            return best_path, best_unlocks
+
+    return preferred_bin, preferred_unlocks
+
+
 def read_local_steam_achievements(
     app_id: str | int,
     *,
@@ -251,8 +294,9 @@ def read_local_steam_achievements(
         return []
 
     acct_id = _detect_account_id(sdir, steam_root, steam_id)
-    user_bin = (sdir / f"UserGameStats_{acct_id}_{aid}.bin") if acct_id else None
-    user_unlocks = _extract_user_unlocks(user_bin) if user_bin else {}
+    user_bin, user_unlocks = _resolve_user_bin(
+        sdir, aid, acct_id, strict_account=bool(steam_id)
+    )
     user_stat_vals = _extract_user_stat_values(user_bin) if user_bin else {}
 
     # Map numeric stat names (from schema) -> user's current stat value for Steam progress bars
