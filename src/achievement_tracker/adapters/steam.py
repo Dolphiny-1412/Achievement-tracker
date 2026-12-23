@@ -487,14 +487,14 @@ def _parse_schema(data: dict[str, Any]) -> dict[str, tuple[str, str | None, str 
     return result
 
 
-def fetch_owned_steam_appids(
+def fetch_owned_steam_games(
     api_key: str,
     steam_id: str,
     *,
     data_dir: Path,
     fetcher: HttpFetcher | None = None,
-) -> set[str] | None:
-    """Return the set of numeric Steam AppIDs owned/played by ``steam_id``, or None if private/unavailable."""
+) -> list[dict[str, Any]] | None:
+    """Return owned/played Steam games (with appid, name, playtime_forever), or None if private/unavailable."""
     require_plugin_enabled(
         BUILTIN_MANIFESTS["steam"],
         data_dir=data_dir,
@@ -507,6 +507,7 @@ def fetch_owned_steam_appids(
         {
             "key": api_key.strip(),
             "steamid": steam_id.strip(),
+            "include_appinfo": "1",
             "include_played_free_games": "1",
             "format": "json",
         }
@@ -524,7 +525,94 @@ def fetch_owned_steam_appids(
     games = (doc.get("response") or {}).get("games")
     if not isinstance(games, list) or not games:
         return None
-    return {str(g["appid"]) for g in games if isinstance(g, dict) and str(g.get("appid") or "").isdigit()}
+    out: list[dict[str, Any]] = []
+    for g in games:
+        if not isinstance(g, dict):
+            continue
+        aid = str(g.get("appid") or "").strip()
+        if not aid.isdigit():
+            continue
+        name = str(g.get("name") or "").strip()
+        raw_pt = g.get("playtime_forever", 0)
+        try:
+            pt_min = int(raw_pt) if raw_pt is not None and not isinstance(raw_pt, bool) else 0
+        except (TypeError, ValueError):
+            pt_min = 0
+        out.append(
+            {
+                "appid": aid,
+                "name": name,
+                "playtime_forever": max(0, pt_min),
+                "has_community_visible_stats": bool(g.get("has_community_visible_stats")),
+            }
+        )
+    return out or None
+
+
+def ensure_owned_steam_games_registered(
+    conn,
+    owned_games: list[dict[str, Any]],
+    *,
+    only_played: bool = True,
+    clock=None,
+) -> int:
+    """Ensure played owned Steam games (including uninstalled ones) exist in SQLite and are Steam-linked.
+
+    Returns the number of newly created game entries.
+    """
+    from ..discovery import is_non_game_app
+    from ..registry import (
+        RegistryError,
+        add_game,
+        find_game_by_external_id,
+        find_game_loose,
+        set_external_id,
+    )
+    from ..timeutil import utc_now
+
+    clk = clock or utc_now
+    created = 0
+    for g in owned_games:
+        aid = str(g.get("appid") or "").strip()
+        name = str(g.get("name") or "").strip()
+        pt_min = int(g.get("playtime_forever") or 0)
+        if not aid.isdigit() or not name:
+            continue
+        if is_non_game_app(name, steam_appid=aid):
+            continue
+        existing = find_game_by_external_id(conn, "steam", aid)
+        if existing is not None:
+            continue
+        loose = find_game_loose(conn, name)
+        if loose is not None:
+            try:
+                set_external_id(conn, loose.id, "steam", aid, clock=clk)
+            except RegistryError:
+                pass
+            continue
+        if only_played and pt_min <= 0:
+            continue
+        try:
+            gid = add_game(conn, name, clock=clk)
+            set_external_id(conn, gid, "steam", aid, clock=clk)
+            created += 1
+        except RegistryError:
+            continue
+    return created
+
+
+def fetch_owned_steam_appids(
+    api_key: str,
+    steam_id: str,
+    *,
+    data_dir: Path,
+    fetcher: HttpFetcher | None = None,
+) -> set[str] | None:
+    """Return the set of numeric Steam AppIDs owned/played by ``steam_id``, or None if private/unavailable."""
+    owned = fetch_owned_steam_games(api_key, steam_id, data_dir=data_dir, fetcher=fetcher)
+    if not owned:
+        return None
+    return {g["appid"] for g in owned}
 
 
 def fetch_steam_global_rarity(

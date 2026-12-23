@@ -51,12 +51,15 @@ from .adapters.psn import (
     sync_psn_catalog_for_game,
     sync_psn_hidden_and_descriptions,
     sync_psn_rarity_for_database,
+    sync_psn_recent_delta,
     sync_psn_trophy_groups_for_database,
 )
 from .adapters.retroachievements import sync_retroachievements_account
 from .adapters.steam import (
     auto_enrich_game_catalogs,
+    ensure_owned_steam_games_registered,
     fetch_owned_steam_appids,
+    fetch_owned_steam_games,
     fetch_steam_achievements,
     fetch_steam_schema_only,
     search_steam_app_by_title,
@@ -3672,15 +3675,23 @@ class DashboardHandler(BaseHTTPRequestHandler):
                         link_local_steam_appids(conn, clock=self.server.clock)
                     except OSError:
                         pass
+                    # Also import played owned Steam games (including uninstalled ones) when Steam profile is public
+                    games_created = 0
+                    owned_games = fetch_owned_steam_games(
+                        api_key, steam_id, data_dir=data_dir
+                    )
+                    owned_appids: set[str] | None = None
+                    if owned_games:
+                        owned_appids = {g["appid"] for g in owned_games}
+                        games_created = ensure_owned_steam_games_registered(
+                            conn, owned_games, only_played=True, clock=self.server.clock
+                        )
                     names_by_id = {g.id: g.name for g in list_games(conn)}
                     targets = [
                         (link.game_id, names_by_id[link.game_id], link.external_id)
                         for link in list_external_ids(conn)
                         if link.platform == "steam" and link.game_id in names_by_id
                     ]
-                    owned_appids = fetch_owned_steam_appids(
-                        api_key, steam_id, data_dir=data_dir
-                    )
                     if owned_appids:
                         targets = [t for t in targets if t[2] in owned_appids]
                     has_steam_defs = {
@@ -3769,6 +3780,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                             "ok": True,
                             "steam_id": steam_id,
                             "synced_games": synced_games,
+                            "games_created": games_created,
                             "definitions": total_defs,
                             "newly_unlocked": total_new,
                             "already_unlocked": total_already,
@@ -3833,9 +3845,40 @@ class DashboardHandler(BaseHTTPRequestHandler):
                                 local_saves_new += ssum.newly_unlocked
                         except OSError:
                             pass
+                        # Configured shadPS4 / RPCS3 emulator folders
+                        for sdir in wcfg.shadps4_dirs:
+                            try:
+                                for xml_path in discover_shadps4_trophy_xmls([sdir]):
+                                    _gid, _gn, ssum = sync_shadps4_trophy_xml(
+                                        conn,
+                                        xml_path,
+                                        cache_root=icons_dir,
+                                        clock=self.server.clock,
+                                    )
+                                    local_saves_new += ssum.newly_unlocked
+                            except (OSError, ShadPS4Error):
+                                continue
+                        for rdir in wcfg.rpcs3_dirs:
+                            try:
+                                for tdir in discover_rpcs3_trophy_dirs([rdir]):
+                                    _gid, _gn, ssum = sync_rpcs3_trophy_dir(
+                                        conn,
+                                        tdir,
+                                        cache_root=icons_dir,
+                                        clock=self.server.clock,
+                                    )
+                                    local_saves_new += ssum.newly_unlocked
+                            except (OSError, RPCS3Error):
+                                continue
                     except (OSError, WatcherConfigError):
                         pass
+                    gog_new = 0
                     if "PYTEST_CURRENT_TEST" not in os.environ:
+                        try:
+                            gs_gog = sync_gog_local_achievements(conn, clock=self.server.clock)
+                            gog_new = gs_gog.newly_unlocked
+                        except (OSError, GogLocalError):
+                            pass
                         try:
                             from .elden_ring_save import sync_elden_ring_saves
 
@@ -3852,10 +3895,31 @@ class DashboardHandler(BaseHTTPRequestHandler):
                         except (OSError, sqlite3.Error):
                             pass
 
-                    # 1. Offline local Steam achievements (keyless) + online Steam unlocks when connected
+                    # 1. Offline local Steam achievements (keyless) + online Steam unlocks (incl. uninstalled played games)
                     steam_local_new = 0
                     steam_local_games = 0
+                    steam_games_created = 0
                     steam_privacy_blocked = 0
+                    enabled_plugins_all = load_enabled_plugins(data_dir)
+                    local_sid = (
+                        find_local_steam_id()
+                        if ("PYTEST_CURRENT_TEST" not in os.environ and steam_key and "steam" in enabled_plugins_all)
+                        else None
+                    )
+                    owned_appids_all: set[str] | None = None
+                    if local_sid and steam_key:
+                        try:
+                            owned_games_all = fetch_owned_steam_games(
+                                steam_key, local_sid, data_dir=data_dir
+                            )
+                            if owned_games_all:
+                                owned_appids_all = {g["appid"] for g in owned_games_all}
+                                steam_games_created = ensure_owned_steam_games_registered(
+                                    conn, owned_games_all, only_played=True, clock=self.server.clock
+                                )
+                        except (AdapterError, PluginDisabledError, OSError):
+                            pass
+
                     names_by_id = {g.id: g.name for g in list_games(conn)}
                     steam_targets_all = [
                         (link.game_id, link.external_id)
@@ -3882,32 +3946,32 @@ class DashboardHandler(BaseHTTPRequestHandler):
                         steam_local_games += 1
                         steam_local_new += s.newly_unlocked
 
-                    if (
-                        "PYTEST_CURRENT_TEST" not in os.environ
-                        and steam_key
-                        and "steam" in load_enabled_plugins(data_dir)
-                        and steam_targets_all
-                    ):
-                        local_sid = find_local_steam_id()
-                        if local_sid:
-                            def _sync_all_steam_online(pair: tuple[int, str]) -> tuple[int, list[Any] | None, bool]:
-                                g_i, a_i = pair
-                                try:
-                                    return g_i, fetch_steam_achievements(
-                                        api_key=steam_key,
-                                        steam_id=local_sid,
-                                        app_id=a_i,
-                                        data_dir=data_dir,
-                                    ), False
-                                except PrivacyBlockedError:
-                                    return g_i, None, True
-                                except (AdapterError, PluginDisabledError, OSError):
-                                    return g_i, None, False
+                    if local_sid and steam_key and steam_targets_all:
+                        online_steam_targets = (
+                            [p for p in steam_targets_all if p[1] in owned_appids_all]
+                            if owned_appids_all
+                            else steam_targets_all
+                        )
 
+                        def _sync_all_steam_online(pair: tuple[int, str]) -> tuple[int, list[Any] | None, bool]:
+                            g_i, a_i = pair
+                            try:
+                                return g_i, fetch_steam_achievements(
+                                    api_key=steam_key,
+                                    steam_id=local_sid,
+                                    app_id=a_i,
+                                    data_dir=data_dir,
+                                ), False
+                            except PrivacyBlockedError:
+                                return g_i, None, True
+                            except (AdapterError, PluginDisabledError, OSError):
+                                return g_i, None, False
+
+                        if online_steam_targets:
                             with concurrent.futures.ThreadPoolExecutor(
-                                max_workers=min(8, len(steam_targets_all))
+                                max_workers=min(8, len(online_steam_targets))
                             ) as pool:
-                                online_res = list(pool.map(_sync_all_steam_online, steam_targets_all))
+                                online_res = list(pool.map(_sync_all_steam_online, online_steam_targets))
                             for g_i, o_items, p_blocked in online_res:
                                 if p_blocked:
                                     steam_privacy_blocked += 1
@@ -3924,6 +3988,48 @@ class DashboardHandler(BaseHTTPRequestHandler):
                                     clock=self.server.clock,
                                 )
                                 steam_local_new += s_on.newly_unlocked
+
+                    # 1.5. Connected PlayStation (PSN) trophies & RetroAchievements
+                    psn_new = 0
+                    psn_games_created = 0
+                    if npsso and "psn" in enabled_plugins_all and "PYTEST_CURRENT_TEST" not in os.environ:
+                        try:
+                            has_any_psn = conn.execute(
+                                "SELECT 1 FROM game_external_ids WHERE lower(platform) = 'psn' LIMIT 1"
+                            ).fetchone()
+                            if has_any_psn is None:
+                                psn_sum = sync_psn_account(
+                                    conn, npsso=npsso, data_dir=data_dir, clock=self.server.clock
+                                )
+                            else:
+                                psn_sum = sync_psn_recent_delta(
+                                    conn,
+                                    npsso=npsso,
+                                    data_dir=data_dir,
+                                    recent_limit=25,
+                                    clock=self.server.clock,
+                                )
+                            psn_new = psn_sum.newly_unlocked
+                            psn_games_created = psn_sum.games_created
+                        except (AdapterError, PluginDisabledError, OSError):
+                            pass
+
+                    ra_new = 0
+                    ra_key = resolve_secret("ra_api_key", store=store) or ""
+                    if ra_key and "retroachievements" in enabled_plugins_all and "PYTEST_CURRENT_TEST" not in os.environ:
+                        try:
+                            ra_user = (load_user_settings(data_dir).ra_username or "").strip()
+                            if ra_user:
+                                ra_sum = sync_retroachievements_account(
+                                    conn,
+                                    api_key=ra_key,
+                                    username=ra_user,
+                                    data_dir=data_dir,
+                                    clock=self.server.clock,
+                                )
+                                ra_new = ra_sum.newly_unlocked
+                        except (AdapterError, PluginDisabledError, OSError, ValueError):
+                            pass
 
                     # 2. Combined Steam + PSN + Save-file playtime (strictly monotonic, never drops)
                     pt_steam = sync_steam_playtime(
@@ -4012,9 +4118,14 @@ class DashboardHandler(BaseHTTPRequestHandler):
                         {
                             "ok": True,
                             "local_saves_new": local_saves_new,
+                            "gog_new": gog_new,
                             "steam_local_games": steam_local_games,
                             "steam_local_new": steam_local_new,
+                            "steam_games_created": steam_games_created,
                             "steam_privacy_blocked": steam_privacy_blocked,
+                            "psn_new": psn_new,
+                            "psn_games_created": psn_games_created,
+                            "ra_new": ra_new,
                             "playtime_steam_hours": round(pt_steam.total_hours_synced, 1),
                             "playtime_save_hours": round(pt_save_hours, 1),
                             "playtime_psn_hours": round(pt_psn_hours, 1),

@@ -13,6 +13,7 @@ from urllib.request import Request, urlopen
 import pytest
 
 from achievement_tracker.adapters import PrivacyBlockedError
+from achievement_tracker.adapters.steam import ensure_owned_steam_games_registered
 from achievement_tracker.db import open_database
 from achievement_tracker.dedup import deduplicate_catalog_rows
 from achievement_tracker.discovery import (
@@ -267,7 +268,7 @@ def test_import_steam_privacy_blocked_falls_back_to_local_bin_and_reports(tmp_pa
     t.start()
     try:
         with (
-            patch("achievement_tracker.server.fetch_owned_steam_appids", return_value=None),
+            patch("achievement_tracker.server.fetch_owned_steam_games", return_value=None),
             patch(
                 "achievement_tracker.server.fetch_steam_achievements",
                 side_effect=PrivacyBlockedError("Steam Game details are private"),
@@ -296,3 +297,22 @@ def test_import_steam_privacy_blocked_falls_back_to_local_bin_and_reports(tmp_pa
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_import_steam_auto_registers_uninstalled_played_owned_games(tmp_path: Path) -> None:
+    db_path = tmp_path / "tracker.db"
+    conn = open_database(db_path)
+    # Start with a completely empty library (no installed games scanned yet)
+    owned = [
+        {"appid": "367520", "name": "Hollow Knight", "playtime_forever": 120, "has_community_visible_stats": True},
+        {"appid": "123456", "name": "Never Played Backlog Game", "playtime_forever": 0, "has_community_visible_stats": True},
+        {"appid": "431960", "name": "Wallpaper Engine", "playtime_forever": 500, "has_community_visible_stats": False},
+    ]
+    created = ensure_owned_steam_games_registered(conn, owned, only_played=True)
+    assert created == 1
+    names = [r[0] for r in conn.execute("SELECT name FROM games").fetchall()]
+    assert names == ["Hollow Knight"]
+    ext = conn.execute("SELECT external_id FROM game_external_ids WHERE platform = 'steam'").fetchone()
+    assert ext is not None and ext[0] == "367520"
+    conn.close()
+

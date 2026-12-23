@@ -5284,12 +5284,17 @@ function wireEvents() {
       const info = document.getElementById("sync-info");
       btn.disabled = true;
       btn.textContent = "Syncing Library...";
-      info.textContent = "Updating Steam offline achievements, playtime, rarity, descriptions, and missing art...";
+      info.textContent = "Syncing local saves, Steam (offline & online), PSN, RetroAchievements, GOG, playtime, and art...";
       try {
         const res = await postAction("/api/actions/sync-all", {});
         const parts = [];
-        if (res.local_saves_new > 0) parts.push(`${res.local_saves_new} new local save unlock(s)`);
+        if (res.local_saves_new > 0) parts.push(`${res.local_saves_new} new local save/emulator unlock(s)`);
+        if (res.gog_new > 0) parts.push(`${res.gog_new} new GOG unlock(s)`);
+        if (res.steam_games_created > 0) parts.push(`${res.steam_games_created} Steam game(s) added`);
         if (res.steam_local_new > 0) parts.push(`${res.steam_local_new} new Steam unlock(s)`);
+        if (res.psn_games_created > 0) parts.push(`${res.psn_games_created} PSN game(s) added`);
+        if (res.psn_new > 0) parts.push(`${res.psn_new} new PSN trophies`);
+        if (res.ra_new > 0) parts.push(`${res.ra_new} new RetroAchievements`);
         if (res.playtime_steam_hours > 0 || res.playtime_psn_hours > 0) {
           parts.push(`playtime synced`);
         }
@@ -6207,8 +6212,9 @@ function wireEvents() {
       if (info) info.textContent = "Syncing online Steam achievements, playtime, and icons...";
       try {
         const res = await postAction("/api/actions/import-steam", { cache_icons: true });
+        const addedNote = res.games_created > 0 ? ` (${res.games_created} new)` : "";
         let msg =
-          `Steam online sync complete: ${res.synced_games} game(s), ` +
+          `Steam online sync complete: ${res.synced_games} game(s)${addedNote}, ` +
           `${res.definitions} achievements (${res.newly_unlocked} newly unlocked).`;
         if (res.privacy_blocked > 0) {
           const fallbackNote =
