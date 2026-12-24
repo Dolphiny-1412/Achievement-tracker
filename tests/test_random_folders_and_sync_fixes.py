@@ -226,16 +226,33 @@ def test_save_file_normalized_key_unlocks_steam_catalog_card(tmp_path: Path) -> 
     assert merged[0]["unlocked"] is True
 
 
-def test_steam_local_multi_account_bin_fallback(tmp_path: Path) -> None:
-    stats_dir = tmp_path / "stats"
-    # Account 111 has 0 unlocks; Account 222 has ACH_FIRST_BOSS unlocked
+def test_steam_local_respects_active_account_and_never_bleeds_other_user(tmp_path: Path) -> None:
+    steam_root = tmp_path / "Steam"
+    stats_dir = steam_root / "appcache" / "stats"
+    (steam_root / "config").mkdir(parents=True, exist_ok=True)
+    # loginusers.vdf marks account 111 (76561197960265839) as mostrecent=1
+    sid_111 = str(76561197960265728 + 111)
+    (steam_root / "config" / "loginusers.vdf").write_text(
+        f'"users" {{ "{sid_111}" {{ "MostRecent" "1" }} }}',
+        encoding="utf-8",
+    )
+    # Account 111 has 0 unlocks; another user on the same PC (222) has ACH_FIRST_BOSS unlocked
     _build_steam_bins(stats_dir, "367520", "111", mask=0, unlock_ts=0)
     _build_steam_bins(stats_dir, "367520", "222", mask=1, unlock_ts=1712345678)
 
-    items = read_local_steam_achievements("367520", stats_dir=stats_dir)
-    assert len(items) == 1
-    assert items[0].key == "ACH_FIRST_BOSS"
-    assert items[0].achieved is True
+    # Active account 111 must NOT pull account 222's unlocks!
+    items_111 = read_local_steam_achievements("367520", steam_root=steam_root, stats_dir=stats_dir)
+    assert len(items_111) == 1
+    assert items_111[0].key == "ACH_FIRST_BOSS"
+    assert items_111[0].achieved is False
+
+    # Passing account 222 explicitly DOES return account 222's unlocks
+    sid_222 = str(76561197960265728 + 222)
+    items_222 = read_local_steam_achievements(
+        "367520", steam_root=steam_root, stats_dir=stats_dir, steam_id=sid_222
+    )
+    assert len(items_222) == 1
+    assert items_222[0].achieved is True
 
 
 def test_import_steam_privacy_blocked_falls_back_to_local_bin_and_reports(tmp_path: Path) -> None:

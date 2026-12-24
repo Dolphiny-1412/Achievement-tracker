@@ -224,20 +224,24 @@ def _resolve_user_bin(
     *,
     strict_account: bool = False,
 ) -> tuple[Path | None, dict[str, tuple[int, dict[str, int]]]]:
-    """Locate the best ``UserGameStats_<acct>_<appid>.bin`` for ``app_id`` (handles multi-account PCs)."""
-    preferred_bin = (
-        (stats_dir / f"UserGameStats_{preferred_acct_id}_{app_id}.bin")
-        if preferred_acct_id
-        else None
-    )
-    preferred_unlocks: dict[str, tuple[int, dict[str, int]]] = {}
-    if preferred_bin is not None and preferred_bin.is_file():
-        preferred_unlocks = _extract_user_unlocks(preferred_bin)
-        has_any_unlock = any(mask != 0 for mask, _times in preferred_unlocks.values())
-        if strict_account or has_any_unlock:
-            return preferred_bin, preferred_unlocks
+    """Locate ``UserGameStats_<acct>_<appid>.bin`` strictly for the active Steam account.
 
-    # Look for sibling UserGameStats_*_<appid>.bin files (e.g. second Steam account on same PC)
+    When ``preferred_acct_id`` is known (from explicit ``steam_id`` or Steam's
+    ``loginusers.vdf``), never fall back to a different Steam user's ``.bin``
+    cache on a shared PC. Only inspect ``UserGameStats_*_<appid>.bin`` when no
+    account ID could be determined at all.
+    """
+    if preferred_acct_id:
+        preferred_bin = stats_dir / f"UserGameStats_{preferred_acct_id}_{app_id}.bin"
+        if preferred_bin.is_file():
+            return preferred_bin, _extract_user_unlocks(preferred_bin)
+        return None, {}
+
+    if strict_account:
+        return None, {}
+
+    # No account ID known (e.g. standalone stats_dir without loginusers.vdf):
+    # pick the single best file for this AppID.
     candidates: list[tuple[int, int, Path, dict[str, tuple[int, dict[str, int]]]]] = []
     for cand in stats_dir.glob(f"UserGameStats_*_{app_id}.bin"):
         parts = cand.stem.split("_")
@@ -253,11 +257,10 @@ def _resolve_user_bin(
 
     if candidates:
         candidates.sort(key=lambda row: (row[0], row[1]), reverse=True)
-        best_bits, _mt, best_path, best_unlocks = candidates[0]
-        if best_bits > 0 or preferred_bin is None or not preferred_bin.is_file():
-            return best_path, best_unlocks
+        _bits, _mt, best_path, best_unlocks = candidates[0]
+        return best_path, best_unlocks
 
-    return preferred_bin, preferred_unlocks
+    return None, {}
 
 
 def read_local_steam_achievements(
