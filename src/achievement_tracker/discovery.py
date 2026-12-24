@@ -596,6 +596,10 @@ _GENERIC_FOLDER_NAMES = frozenset(
         "pc",
         "win64",
         "win32",
+        "windows",
+        "windowsnoeditor",
+        "windowsclient",
+        "windowsserver",
         "x64",
         "x86",
         "bin",
@@ -664,6 +668,10 @@ _GENERIC_ENGINE_DIR_NAMES = frozenset(
         "main",
         "win64",
         "win32",
+        "windows",
+        "windowsnoeditor",
+        "windowsclient",
+        "windowsserver",
         "x64",
         "x86",
         "engine",
@@ -880,17 +888,11 @@ def resolve_title(
     engine_hit = _infer_engine_title(game_dir, exe_path)
     if engine_hit is not None:
         eng_title, eng_src = engine_hit
-        if (
-            folder_is_random
-            or not clean_folder
-            or _alnum_fold(clean_folder) != _alnum_fold(eng_title)
-        ):
-            # When the folder name looks random/generic OR differs completely from Unity *_Data / Xbox config,
-            # prefer the engine's embedded game title (keep spaced folder if it matches the same letters).
-            if folder_is_random or not clean_folder or eng_src in ("xbox_config", "unity_data"):
-                if clean_folder and not folder_is_random and _alnum_fold(clean_folder) == _alnum_fold(eng_title):
-                    return clean_folder, "top_folder"
-                return eng_title, eng_src
+        # Only let Unity *_Data / Unreal shipping override when the folder name is missing or
+        # random/generic (real folder names like "Welcome to the Game II" beat slugs like "WTTG2_Data").
+        # Xbox MicrosoftGame.config DefaultDisplayName is an official manifest title so it always wins.
+        if folder_is_random or not clean_folder or eng_src == "xbox_config":
+            return eng_title, eng_src
 
     if folder_is_random and exe_path is not None:
         cand_exe = _humanize_camel_name(exe_path.stem)
@@ -1962,6 +1964,10 @@ _ENGINE_SUBDIR_NAMES = frozenset(
         "x86",
         "win64",
         "win32",
+        "windows",
+        "windowsnoeditor",
+        "windowsclient",
+        "windowsserver",
         "content",
         "data",
         "assets",
@@ -2085,12 +2091,15 @@ def _scan_subfolder_entry(
                     _scan_subfolder_entry(gc, result, label=label, pe_reader=pe_reader, depth=depth + 1)
                 return
             # Case B: Single-game zip/random wrapper folder (e.g. D:\Games\xyz123\Hollow Knight\Hollow Knight.exe)
-            if len(game_children) == 1 and len(non_engine_children) == 1 and not direct_files:
+            # Only unwrap when the outer folder is random/generic (never replace a real game folder with an inner build dir).
+            if (
+                len(game_children) == 1
+                and len(non_engine_children) == 1
+                and not direct_files
+                and looks_like_random_or_generic_folder(sub.name)
+            ):
                 inner = game_children[0]
-                hint = inner.name if (
-                    looks_like_random_or_generic_folder(sub.name)
-                    or not looks_like_random_or_generic_folder(inner.name)
-                ) else sub.name
+                hint = inner.name if not looks_like_random_or_generic_folder(inner.name) else sub.name
                 _register_game_candidate(result, inner, title_folder_hint=hint, label=label, pe_reader=pe_reader)
                 return
 
@@ -2217,10 +2226,14 @@ def register_discovered(
         want = normalize_path(str(idir))
         if not want:
             return None
+        want_nodrive = want[2:] if len(want) >= 3 and want[1] == ":" else want
         for r in conn.execute(
             "SELECT game_id, install_dir FROM game_executables WHERE excluded = 0 AND install_dir IS NOT NULL"
         ):
-            if normalize_path(str(r["install_dir"])) == want:
+            stored = normalize_path(str(r["install_dir"]))
+            if stored == want:
+                return int(r["game_id"])
+            if stored.startswith("{drive}:") and stored[len("{drive}:"):] == want_nodrive:
                 return int(r["game_id"])
         return None
 

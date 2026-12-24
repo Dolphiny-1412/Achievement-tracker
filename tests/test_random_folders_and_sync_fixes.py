@@ -119,6 +119,22 @@ def test_scan_folder_recurses_random_category_and_unwraps_wrapper(tmp_path: Path
     assert titles == {"Hollow Knight", "Celeste", "Cuphead"}
 
 
+def test_real_folder_names_never_overridden_by_unity_slug_or_windowsnoeditor(tmp_path: Path) -> None:
+    root = tmp_path / "Games"
+    # Real folder "Welcome to the Game II" with internal Unity slug "WTTG2_Data"
+    _touch(root / "Welcome to the Game II" / "WTTG2.exe", size=1000)
+    (root / "Welcome to the Game II" / "WTTG2_Data").mkdir(parents=True)
+    # Real folder "Tattletail" with "tattletail Windows_Data"
+    _touch(root / "Tattletail" / "tattletail Windows.exe", size=1000)
+    (root / "Tattletail" / "tattletail Windows_Data").mkdir(parents=True)
+    # Unreal game with "WindowsNoEditor" inner folder
+    _touch(root / "The Joy of Creation Reborn" / "WindowsNoEditor" / "TJOC.exe", size=1000)
+
+    res = scan_folder(root, pe_reader=lambda _: {})
+    titles = {g.title for g in res.games}
+    assert titles == {"Welcome to the Game II", "Tattletail", "The Joy of Creation Reborn"}
+
+
 def test_resolve_title_reads_local_steam_acf_for_random_folder(tmp_path: Path) -> None:
     steam = tmp_path / "Steam"
     (steam / "steamapps").mkdir(parents=True)
