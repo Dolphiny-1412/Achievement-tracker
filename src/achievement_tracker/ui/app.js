@@ -727,8 +727,8 @@ function applyTheme(name) {
   } else {
     document.documentElement.dataset.theme = clean;
   }
-  const sel = document.getElementById("theme-select");
-  if (sel && sel.value !== clean) sel.value = clean;
+  const setTheme = document.getElementById("set-theme");
+  if (setTheme && setTheme.value !== clean) setTheme.value = clean;
   try {
     localStorage.setItem(THEME_STORAGE_KEY, clean);
   } catch {
@@ -970,8 +970,6 @@ function renderOverview() {
     return pname ? `${pname} playing ${p.name}${devPart}` : `Playing ${p.name}${devPart}`;
   };
 
-  const modePill = document.getElementById("mode-pill");
-  if (modePill) modePill.textContent = `Mode: ${summary.mode || "installed"}`;
   const livePill = document.getElementById("live-pill");
   if (activeCount > 0) {
     const first = summary.playing_now[0];
@@ -4224,15 +4222,6 @@ function wireEvents() {
     fetchAchievements().catch((err) => showToast(err.message, false));
   });
 
-  const btnHeroAll = document.getElementById("btn-hero-all");
-  if (btnHeroAll) {
-    btnHeroAll.addEventListener("click", () => {
-      state.achGameFilter = "all";
-      document.getElementById("ach-game-filter").value = "all";
-      fetchAchievements().catch((err) => showToast(err.message, false));
-    });
-  }
-
   // Close popovers ("More" menu & "Filters" popover) on outside click or Escape
   const heroMoreMenu = document.getElementById("hero-more-menu");
   const achMoreFilters = document.getElementById("ach-more-filters");
@@ -4389,12 +4378,6 @@ function wireEvents() {
       state.libCollectionFilter = e.target.value;
       state.gamesShown = GAMES_PAGE_SIZE;
       renderSidebarLibrary();
-    });
-  }
-  const themeSel = document.getElementById("theme-select");
-  if (themeSel) {
-    themeSel.addEventListener("change", (e) => {
-      applyTheme(e.target.value);
     });
   }
   const setThemeSel = document.getElementById("set-theme");
@@ -6464,7 +6447,7 @@ function wireEvents() {
         const msg = "Steam achievement lists enabled (no login needed)!";
         if (wizInfo2) wizInfo2.textContent = msg;
         showToast(msg, true);
-        await loadPlugins();
+        await loadPluginsStatus();
       } catch (err) {
         if (wizInfo2) wizInfo2.textContent = err.message;
         showToast(err.message, false);
@@ -6484,7 +6467,7 @@ function wireEvents() {
           : "Steam sign-in cancelled.";
         if (wizInfo2) wizInfo2.textContent = msg;
         showToast(msg, Boolean(res.connected));
-        await loadPlugins();
+        await loadPluginsStatus();
       } catch (err) {
         if (wizInfo2) wizInfo2.textContent = err.message;
         showToast(err.message, false);
@@ -6504,7 +6487,7 @@ function wireEvents() {
           : "PlayStation sign-in cancelled.";
         if (wizInfo2) wizInfo2.textContent = msg;
         showToast(msg, Boolean(res.connected));
-        await loadPlugins();
+        await loadPluginsStatus();
       } catch (err) {
         if (wizInfo2) wizInfo2.textContent = err.message;
         showToast(err.message, false);

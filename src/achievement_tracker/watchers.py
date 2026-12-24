@@ -482,11 +482,30 @@ def _extract_progress_pair(lower_map: Mapping[str, Any]) -> tuple[float | None, 
     return (cur_val if cur_val is not None else 0.0), max_val
 
 
+def _is_static_schema_only_json(parsed: Any) -> bool:
+    """Return True for static achievement schema lists (e.g. ``steam_settings/achievements.json``) that never hold player unlock state."""
+    if not isinstance(parsed, list) or not parsed:
+        return False
+    schema_like = 0
+    for entry in parsed:
+        if not isinstance(entry, Mapping):
+            return False
+        low_keys = {str(k).lower() for k in entry}
+        # If ANY entry carries an unlock-state or unlock-timestamp field, it's a real player state file!
+        if any(k in low_keys for k in _EARNED_KEYS) or any(k in low_keys for k in _TIME_KEYS):
+            return False
+        if "displayname" in low_keys or "icongray" in low_keys or "icon_gray" in low_keys:
+            schema_like += 1
+    return schema_like > 0
+
+
 def _eval_json_map(spec: FileWatchSpec, text: str) -> list[ImportedAchievement]:
     """Parse a generic JSON key->state mapping or list of achievement state objects."""
     try:
         parsed = json.loads(text)
     except json.JSONDecodeError:
+        return []
+    if _is_static_schema_only_json(parsed):
         return []
     items: list[ImportedAchievement] = []
 

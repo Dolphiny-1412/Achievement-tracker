@@ -177,6 +177,17 @@ def test_json_map_unlocks_from_timestamp_only_and_extended_flags() -> None:
     assert items["ACH_LOCKED"].achieved is False
 
 
+def test_json_map_ignores_static_schema_only_achievement_lists() -> None:
+    schema_only = json.dumps(
+        [
+            {"name": "ACH_1", "displayName": "First Boss", "icon": "img/1.jpg", "icongray": "img/1g.jpg", "hidden": 0},
+            {"name": "ACH_2", "displayName": "Second Boss", "icon": "img/2.jpg", "icongray": "img/2g.jpg", "hidden": 1},
+        ]
+    ).encode("utf-8")
+    spec = FileWatchSpec(id="t_schema", game="Test", file_path=Path("achievements.json"), format="json_map")
+    assert evaluate_file_watch_spec(spec, schema_only) == []
+
+
 def test_ini_map_handles_utf16le_duplicates_and_time_only() -> None:
     ini_text = (
         "[ACH_DUP]\n"

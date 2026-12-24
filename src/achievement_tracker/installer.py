@@ -403,7 +403,16 @@ internal static class Program
 
     private static void ScheduleSelfDelete(string installDir)
     {
-        string cmd = "/c ping 127.0.0.1 -n 3 >nul & rmdir /s /q \"" + installDir.Replace("\"", "") + "\"";
+        // Safety: NEVER run "rmdir /s /q" on installDir directly in case the user installed
+        // into an existing shared folder (e.g. D:\New folder). Remove ONLY our own app files
+        // and folders, then remove installDir only if it is completely empty.
+        string clean = installDir.Replace("\"", "").TrimEnd('\\');
+        string cmd =
+            "/c ping 127.0.0.1 -n 3 >nul" +
+            " & rmdir /s /q \"" + clean + "\\app\" 2>nul" +
+            " & rmdir /s /q \"" + clean + "\\runtime\" 2>nul" +
+            " & del /f /q \"" + clean + "\\AchievementTracker.exe\" \"" + clean + "\\trophy.ico\" \"" + clean + "\\Uninstall.exe\" 2>nul" +
+            " & rmdir \"" + clean + "\" 2>nul";
         try
         {
             Process.Start(new ProcessStartInfo
@@ -513,6 +522,21 @@ internal static class Program
 
     internal static string DefaultInstallDir()
     {
+        try
+        {
+            using (var key = Registry.CurrentUser.OpenSubKey(UninstallRegKey, false))
+            {
+                if (key != null)
+                {
+                    string existing = key.GetValue("InstallLocation") as string;
+                    if (!string.IsNullOrWhiteSpace(existing) && Directory.Exists(existing))
+                    {
+                        return existing;
+                    }
+                }
+            }
+        }
+        catch { }
         return Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "Programs",
@@ -901,7 +925,15 @@ internal sealed class SetupWizardForm : Form
                 fbd.SelectedPath = _txtDir.Text;
                 if (fbd.ShowDialog(this) == DialogResult.OK && !string.IsNullOrWhiteSpace(fbd.SelectedPath))
                 {
-                    _txtDir.Text = fbd.SelectedPath;
+                    string chosen = fbd.SelectedPath.TrimEnd('\\', '/');
+                    // If the user picks a shared existing folder (e.g. D:\New folder), place the app
+                    // in its own AchievementTracker subfolder unless it is already an install folder.
+                    if (!Path.GetFileName(chosen).Equals("AchievementTracker", StringComparison.OrdinalIgnoreCase) &&
+                        !File.Exists(Path.Combine(chosen, "AchievementTracker.exe")))
+                    {
+                        chosen = Path.Combine(chosen, "AchievementTracker");
+                    }
+                    _txtDir.Text = chosen;
                 }
             }
         };
