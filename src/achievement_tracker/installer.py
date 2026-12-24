@@ -345,20 +345,29 @@ internal static class Program
 
     private static void StopInstalledProcesses(string installDir)
     {
-        string prefix = installDir.TrimEnd('\\') + "\\";
-        foreach (var proc in Process.GetProcesses())
+        if (!Directory.Exists(installDir)) return;
+        string prefix = Path.GetFullPath(installDir).TrimEnd('\\') + "\\";
+        int selfPid = Process.GetCurrentProcess().Id;
+        string[] targetNames = new[] { "pythonw", "python", "AchievementTracker" };
+        foreach (string procName in targetNames)
         {
-            try
+            Process[] procs;
+            try { procs = Process.GetProcessesByName(procName); }
+            catch { continue; }
+            foreach (var proc in procs)
             {
-                if (proc.Id == Process.GetCurrentProcess().Id) continue;
-                string fn = proc.MainModule != null ? proc.MainModule.FileName : null;
-                if (!string.IsNullOrEmpty(fn) && fn.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                try
                 {
-                    proc.Kill();
-                    proc.WaitForExit(3000);
+                    if (proc.Id == selfPid) continue;
+                    string fn = proc.MainModule != null ? proc.MainModule.FileName : null;
+                    if (!string.IsNullOrEmpty(fn) && fn.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                    {
+                        proc.Kill();
+                        proc.WaitForExit(3000);
+                    }
                 }
+                catch { }
             }
-            catch { }
         }
     }
 
@@ -571,6 +580,16 @@ internal static class Program
 
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
+        Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
+        Application.ThreadException += (s, e) =>
+        {
+            MessageBox.Show(
+                "Setup encountered an unexpected error:\n\n" + e.Exception.Message,
+                Program.AppName + " Setup",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Error
+            );
+        };
         Application.Run(new SetupWizardForm(targetDir));
         return 0;
     }
@@ -725,19 +744,29 @@ internal static class InstallerEngine
 
     private static void StopInstalledProcesses(string installDir)
     {
-        string prefix = installDir.TrimEnd('\\') + "\\";
-        foreach (var proc in Process.GetProcesses())
+        if (!Directory.Exists(installDir)) return;
+        string prefix = Path.GetFullPath(installDir).TrimEnd('\\') + "\\";
+        int selfPid = Process.GetCurrentProcess().Id;
+        string[] targetNames = new[] { "pythonw", "python", "AchievementTracker" };
+        foreach (string procName in targetNames)
         {
-            try
+            Process[] procs;
+            try { procs = Process.GetProcessesByName(procName); }
+            catch { continue; }
+            foreach (var proc in procs)
             {
-                string fn = proc.MainModule != null ? proc.MainModule.FileName : null;
-                if (!string.IsNullOrEmpty(fn) && fn.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                try
                 {
-                    proc.Kill();
-                    proc.WaitForExit(3000);
+                    if (proc.Id == selfPid) continue;
+                    string fn = proc.MainModule != null ? proc.MainModule.FileName : null;
+                    if (!string.IsNullOrEmpty(fn) && fn.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                    {
+                        proc.Kill();
+                        proc.WaitForExit(3000);
+                    }
                 }
+                catch { }
             }
-            catch { }
         }
     }
 
@@ -956,7 +985,11 @@ internal sealed class SetupWizardForm : Form
         _chkStartMenu.Enabled = false;
         _chkStartup.Enabled = false;
         _btnInstall.Enabled = false;
+        _btnInstall.Text = "Installing...";
         _btnCancel.Enabled = false;
+        _progress.Value = 2;
+        _lblStatus.Text = "Starting installation into " + targetDir + "...";
+        Application.DoEvents();
 
         var worker = new BackgroundWorker { WorkerReportsProgress = true };
         worker.DoWork += (s, args) =>
@@ -980,12 +1013,21 @@ internal sealed class SetupWizardForm : Form
         {
             if (args.Error != null)
             {
-                _lblStatus.Text = "Installation failed.";
+                try
+                {
+                    File.WriteAllText(
+                        Path.Combine(Path.GetTempPath(), "AchievementTracker-Setup-error.log"),
+                        args.Error.ToString()
+                    );
+                }
+                catch { }
+                _lblStatus.Text = "Installation failed: " + args.Error.Message;
                 _txtDir.Enabled = true;
                 _btnBrowse.Enabled = true;
                 _chkDesktop.Enabled = true;
                 _chkStartMenu.Enabled = true;
                 _chkStartup.Enabled = true;
+                _btnInstall.Text = "Install";
                 _btnInstall.Enabled = true;
                 _btnCancel.Enabled = true;
                 MessageBox.Show(
@@ -998,7 +1040,7 @@ internal sealed class SetupWizardForm : Form
             }
             _finished = true;
             _progress.Value = 100;
-            _lblStatus.Text = "Done! Click Finish to close setup.";
+            _lblStatus.Text = "Installed to " + targetDir + "! Click Finish to launch.";
             _btnInstall.Text = "Finish";
             _btnInstall.Enabled = true;
             _btnCancel.Visible = false;
