@@ -443,3 +443,88 @@ def test_scan_device_endpoint_requires_explicit_permission(tmp_path: Path) -> No
         server.server_close()
 
 
+def test_generic_unencrypted_save_scanner_base64_gamemaker_and_progress(tmp_path: Path) -> None:
+    import base64
+    from achievement_tracker.game_saves import sync_generic_unencrypted_game_saves
+    from achievement_tracker.registry import add_executable
+
+    conn = open_database(tmp_path / "tracker.db")
+    gid = add_game(conn, "Print I Love U")
+    set_external_id(conn, gid, "steam", "4796160")
+    install_dir = tmp_path / "Games" / "Print I Love U"
+    _touch(install_dir / "pilu.exe", size=1000)
+    add_executable(conn, gid, install_dir=str(install_dir))
+    record_imported_achievements(
+        conn,
+        game_id=gid,
+        items=[
+            ImportedAchievement(key="NOT_ALICE_3", title="Too much honesty", description=None, achieved=False, platform="steam"),
+            ImportedAchievement(key="FAKE_ENDING", title="Infinite Loop Detected", description=None, achieved=False, platform="steam"),
+            ImportedAchievement(key="HONESTY", title="Honesty", description=None, achieved=False, platform="steam"),
+        ],
+        source="platform_import",
+        origin="platform_import",
+        verification_level="platform_verified",
+        adapter_id="steam",
+    )
+
+    fake_localappdata = tmp_path / "LocalAppData"
+    save_file = fake_localappdata / "pilu" / "pilu.txt"
+    save_file.parent.mkdir(parents=True)
+
+    # 1. Partial progress (1/3) must NOT unlock early
+    payload_1 = json.dumps({"Too_Much_Honesty": 1.0, "GameFakeCompletd": 0.0, "language": "en"}).encode("utf-8")
+    save_file.write_text("a" * 80 + base64.b64encode(payload_1).decode("ascii"), encoding="utf-8")
+    res1 = sync_generic_unencrypted_game_saves(conn, game_id=gid, search_roots=[(fake_localappdata, 1)])
+    assert len(res1) == 1 and res1[0].newly_unlocked == 0
+
+    # 2. Reaching 3/3 + fake ending unlocks both automatically!
+    payload_2 = json.dumps({"Too_Much_Honesty": 3.0, "GameFakeCompletd": 1.0, "language": "en"}).encode("utf-8")
+    save_file.write_text("b" * 80 + base64.b64encode(payload_2).decode("ascii"), encoding="utf-8")
+    res2 = sync_generic_unencrypted_game_saves(conn, game_id=gid, search_roots=[(fake_localappdata, 1)])
+    assert len(res2) == 1 and res2[0].newly_unlocked == 2
+    conn.close()
+
+
+def test_generic_unencrypted_save_scanner_ignores_non_achievement_stats(tmp_path: Path) -> None:
+    from achievement_tracker.game_saves import sync_generic_unencrypted_game_saves
+    from achievement_tracker.registry import add_executable
+
+    conn = open_database(tmp_path / "tracker.db")
+    gid = add_game(conn, "Indie Quest")
+    add_executable(conn, gid, process_name="IndieQuest.exe")
+    record_imported_achievements(
+        conn,
+        game_id=gid,
+        items=[
+            ImportedAchievement(key="ACH_SECRET_BOSS", title="Defeat the Secret Boss", description=None, achieved=False, platform="steam"),
+            ImportedAchievement(key="GOLD", title="Gold", description=None, achieved=False, platform="steam"),
+        ],
+        source="platform_import",
+        origin="platform_import",
+        verification_level="platform_verified",
+        adapter_id="steam",
+    )
+
+    fake_appdata = tmp_path / "AppData"
+    sdir = fake_appdata / "IndieQuest"
+    sdir.mkdir(parents=True)
+    # Generic stats like gold/level must NOT unlock "Gold"; explicit list + real key DO unlock!
+    (sdir / "save.json").write_text(
+        json.dumps({"gold": 500, "level": 12, "achievements": ["ACH_SECRET_BOSS"]}),
+        encoding="utf-8",
+    )
+    res = sync_generic_unencrypted_game_saves(conn, game_id=gid, search_roots=[(fake_appdata, 1)])
+    assert len(res) == 1 and res[0].newly_unlocked == 1
+    unlocked_keys = [
+        r[0]
+        for r in conn.execute(
+            "SELECT a.key FROM achievements a JOIN achievement_unlocks u ON u.achievement_id = a.id WHERE a.game_id = ?",
+            (gid,),
+        ).fetchall()
+    ]
+    assert unlocked_keys == ["ACH_SECRET_BOSS"]
+    conn.close()
+
+
+

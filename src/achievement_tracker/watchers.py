@@ -2091,10 +2091,16 @@ class LiveWatcherManager:
             return []
         from .game_saves import (
             _find_game_id,
+            discover_balatro_saves,
             discover_celeste_saves,
             discover_cuphead_saves,
+            discover_generic_save_files_for_game,
+            discover_minecraft_saves,
             discover_stardew_saves,
+            discover_subnautica_saves,
+            discover_undertale_saves,
             discover_vampire_survivors_saves,
+            sync_generic_unencrypted_game_saves,
             sync_known_game_saves,
         )
 
@@ -2103,12 +2109,18 @@ class LiveWatcherManager:
             ("vampire_survivors", "1794680", "Vampire Survivors", lambda: discover_vampire_survivors_saves()),
             ("cuphead", "268910", "Cuphead", lambda: discover_cuphead_saves()),
             ("celeste", "504230", "Celeste", lambda: discover_celeste_saves(conn)),
+            ("minecraft", "", "Minecraft", lambda: discover_minecraft_saves()),
+            ("balatro", "2379780", "Balatro", lambda: discover_balatro_saves()),
+            ("undertale", "391540", "Undertale", lambda: discover_undertale_saves()),
+            ("subnautica", "264710", "Subnautica", lambda: discover_subnautica_saves(conn)),
         )
         hits: list[LiveWatchHit] = []
+        handled_gids: set[int] = set()
         for gkey, appid, title, disc_fn in specs:
             gid = _find_game_id(conn, appid, title)
             if gid is None:
                 continue
+            handled_gids.add(gid)
             files = disc_fn()
             if not files:
                 continue
@@ -2132,6 +2144,46 @@ class LiveWatcherManager:
                                 source=f"{gkey}_save",
                                 game_id=gid,
                                 game_name=str(row["name"]) if row else title,
+                                newly_unlocked=res.newly_unlocked,
+                            )
+                        )
+            except (OSError, sqlite3.Error):
+                continue
+
+        # Live-watch unencrypted save files for any currently playing game (and any just-exited game)
+        live_gids: set[int] = set(forced_game_ids or ())
+        try:
+            for r_open in conn.execute("SELECT DISTINCT game_id FROM sessions WHERE ended_at IS NULL"):
+                live_gids.add(int(r_open[0]))
+        except sqlite3.Error:
+            pass
+        for gid in sorted(live_gids - handled_gids):
+            try:
+                gfiles = discover_generic_save_files_for_game(conn, gid)
+            except OSError:
+                continue
+            if not gfiles:
+                continue
+            forced = bool(forced_game_ids and gid in forced_game_ids)
+            changed = False
+            for sf in gfiles:
+                try:
+                    k = f"genericsave:{gid}:{str(sf.resolve()).casefold()}"
+                except OSError:
+                    k = f"genericsave:{gid}:{str(sf).casefold()}"
+                if self._has_changed(k, sf, force=forced):
+                    changed = True
+            if not changed:
+                continue
+            try:
+                for res in sync_generic_unencrypted_game_saves(conn, game_id=gid, clock=clock):
+                    if res.newly_unlocked > 0:
+                        row = conn.execute("SELECT name FROM games WHERE id = ?", (gid,)).fetchone()
+                        hits.append(
+                            LiveWatchHit(
+                                source="generic_save",
+                                game_id=gid,
+                                game_name=str(row["name"]) if row else f"Game #{gid}",
                                 newly_unlocked=res.newly_unlocked,
                             )
                         )
