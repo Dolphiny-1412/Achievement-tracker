@@ -1203,17 +1203,17 @@ _ACH_CONTAINER_KEYS: frozenset[str] = frozenset(
     }
 )
 # Optional per-Steam-AppID declarative key aliases when a game's save uses shorthand/typos
-# for its own achievement flags (strictly unencrypted saves).
-_GENERIC_SAVE_KEY_ALIASES: dict[str, dict[str, str]] = {
+# or one counter feeds multiple tiered achievements (strictly unencrypted saves).
+_GENERIC_SAVE_KEY_ALIASES: dict[str, dict[str, tuple[str, ...]]] = {
     # Print I Love U (Steam 4796160): %LOCALAPPDATA%\pilu\pilu.txt (Base64 JSON)
     "4796160": {
-        "gamefakecompletd": "FAKE_ENDING",
-        "gamefakecompleted": "FAKE_ENDING",
-        "gamecompleted": "REAL_ENDING",
-        "secretcode": "SECRET_CODE",
-        "honesty": "HONESTY",
-        "toomuchhonesty": "NOT_ALICE_3",
-        "trashbin": "TRASH_BIN",
+        "gamefakecompletd": ("FAKE_ENDING",),
+        "gamefakecompleted": ("FAKE_ENDING",),
+        "gamecompleted": ("REAL_ENDING",),
+        "secretcode": ("SECRET_CODE",),
+        "honesty": ("HONESTY",),
+        "toomuchhonesty": ("HONESTY", "NOT_ALICE_3"),
+        "trashbin": ("TRASH_BIN",),
     },
 }
 
@@ -1507,7 +1507,7 @@ def parse_generic_unencrypted_save_files(
             (game_id,),
         )
     }
-    alias_map: dict[str, str] = {}
+    alias_map: dict[str, tuple[str, ...]] = {}
     for aid in steam_links:
         alias_map.update(_GENERIC_SAVE_KEY_ALIASES.get(aid, {}))
 
@@ -1581,24 +1581,30 @@ def parse_generic_unencrypted_save_files(
                 if not nk:
                     continue
                 is_container = in_ach_container or (nk in _ACH_CONTAINER_KEYS)
-                # Try direct alias / key / title match
-                ref: sqlite3.Row | None = None
+                # Try direct alias (may feed multiple tiered achievements) / key / title match
+                refs: list[sqlite3.Row] = []
                 if nk in alias_map:
-                    ref = by_exact_key.get(alias_map[nk].casefold())
-                if ref is None:
-                    ref = by_safe_key.get(nk) or by_safe_title.get(nk)
-                if ref is None and in_ach_container:
-                    ref = by_container_token.get(nk)
+                    for target_k in alias_map[nk]:
+                        r_hit = by_exact_key.get(target_k.casefold())
+                        if r_hit is not None:
+                            refs.append(r_hit)
+                if not refs:
+                    single = by_safe_key.get(nk) or by_safe_title.get(nk)
+                    if single is None and in_ach_container:
+                        single = by_container_token.get(nk)
+                    if single is not None:
+                        refs.append(single)
 
-                if ref is not None:
-                    if isinstance(v, dict):
-                        for flag_k in ("earned", "achieved", "unlocked", "completed", "haveachieved", "state"):
-                            if flag_k in {str(x).lower() for x in v}:
-                                fv = next(val_i for key_i, val_i in v.items() if str(key_i).lower() == flag_k)
-                                _eval_match(ref, fv, mt)
-                                break
-                    elif not isinstance(v, list):
-                        _eval_match(ref, v, mt)
+                if refs:
+                    for ref in refs:
+                        if isinstance(v, dict):
+                            for flag_k in ("earned", "achieved", "unlocked", "completed", "haveachieved", "state"):
+                                if flag_k in {str(x).lower() for x in v}:
+                                    fv = next(val_i for key_i, val_i in v.items() if str(key_i).lower() == flag_k)
+                                    _eval_match(ref, fv, mt)
+                                    break
+                        elif not isinstance(v, list):
+                            _eval_match(ref, v, mt)
                 elif isinstance(v, (dict, list)):
                     _walk_doc(v, mt, in_ach_container=is_container, depth=depth + 1)
         elif isinstance(node, list) and in_ach_container:
@@ -1620,6 +1626,13 @@ def parse_generic_unencrypted_save_files(
         except OSError:
             mt = utc_now()
         _walk_doc(doc, mt)
+        # Print I Love U (4796160): Trash Bin notes progress (Note_1, Note_2_Bad, Note_2_Good, Note_3_Bad, Note_3_Good)
+        if "4796160" in steam_links and isinstance(doc, dict) and "trash_bin" in by_exact_key:
+            note_keys = ("note1", "note2bad", "note2good", "note3bad", "note3good")
+            norm_doc = {_norm_save_token(str(k)): v for k, v in doc.items()}
+            if any(nk in norm_doc for nk in note_keys):
+                read_count = sum(1 for nk in note_keys if _to_numeric_or_bool(norm_doc.get(nk))[0])
+                _record_hit(by_exact_key["trash_bin"], read_count >= len(note_keys), float(read_count), float(len(note_keys)), mt)
 
     out: list[ImportedAchievement] = []
     for row, ach, cur, tgt, mt in matched.values():

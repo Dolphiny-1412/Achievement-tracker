@@ -483,13 +483,15 @@ def test_generic_unencrypted_save_scanner_base64_gamemaker_and_progress(tmp_path
     save_file = fake_localappdata / "pilu" / "pilu.txt"
     save_file.parent.mkdir(parents=True)
 
-    # 1. Partial progress (1/3) must NOT unlock early
-    payload_1 = json.dumps({"Too_Much_Honesty": 1.0, "GameFakeCompletd": 0.0, "language": "en"}).encode("utf-8")
+    # 1. Partial progress (1/3): unlocks Tier-1 HONESTY immediately, but must NOT unlock NOT_ALICE_3 early!
+    payload_1 = json.dumps(
+        {"Too_Much_Honesty": 1.0, "GameFakeCompletd": 0.0, "Note_1": 1.0, "Note_2_Bad": 1.0, "language": "en"}
+    ).encode("utf-8")
     save_file.write_text("a" * 80 + base64.b64encode(payload_1).decode("ascii"), encoding="utf-8")
     res1 = sync_generic_unencrypted_game_saves(conn, game_id=gid, search_roots=[(fake_localappdata, 1)])
-    assert len(res1) == 1 and res1[0].newly_unlocked == 0
+    assert len(res1) == 1 and res1[0].newly_unlocked == 1
 
-    # 2. Reaching 3/3 + fake ending unlocks both automatically!
+    # 2. Reaching 3/3 + fake ending unlocks NOT_ALICE_3 and FAKE_ENDING automatically!
     payload_2 = json.dumps({"Too_Much_Honesty": 3.0, "GameFakeCompletd": 1.0, "language": "en"}).encode("utf-8")
     save_file.write_text("b" * 80 + base64.b64encode(payload_2).decode("ascii"), encoding="utf-8")
     res2 = sync_generic_unencrypted_game_saves(conn, game_id=gid, search_roots=[(fake_localappdata, 1)])
