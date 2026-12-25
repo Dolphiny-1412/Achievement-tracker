@@ -157,6 +157,53 @@ def set_game_hidden(conn: sqlite3.Connection, game_id: int, hidden: bool) -> boo
     return bool(flag)
 
 
+def set_game_rating_and_notes(
+    conn: sqlite3.Connection,
+    game_id: int,
+    *,
+    rating: int | None = None,
+    notes: str | None = None,
+    update_rating: bool = True,
+    update_notes: bool = True,
+) -> tuple[int | None, str | None]:
+    """Set or clear a user's personal 1-10 rating and/or personal notes on a game."""
+    row = conn.execute(
+        "SELECT user_rating, user_notes FROM games WHERE id = ?", (game_id,)
+    ).fetchone()
+    if row is None:
+        raise RegistryError(f"no game with id {game_id}")
+
+    new_rating: int | None = row["user_rating"]
+    if update_rating:
+        if rating is None or rating == "":
+            new_rating = None
+        else:
+            if isinstance(rating, bool):
+                raise RegistryError("rating must be an integer from 1 to 10 (or null)")
+            try:
+                ival = int(rating)
+            except (TypeError, ValueError) as exc:
+                raise RegistryError("rating must be an integer from 1 to 10 (or null)") from exc
+            if ival < 1 or ival > 10:
+                raise RegistryError("rating must be between 1 and 10")
+            new_rating = ival
+
+    new_notes: str | None = row["user_notes"]
+    if update_notes:
+        if notes is None:
+            new_notes = None
+        else:
+            cleaned = str(notes).strip()
+            new_notes = cleaned[:2000] if cleaned else None
+
+    with transaction(conn):
+        conn.execute(
+            "UPDATE games SET user_rating = ?, user_notes = ? WHERE id = ?",
+            (new_rating, new_notes, game_id),
+        )
+    return new_rating, new_notes
+
+
 def add_executable(
     conn: sqlite3.Connection,
     game_id: int,
@@ -506,10 +553,10 @@ def merge_games(conn: sqlite3.Connection, source_id: int, target_id: int) -> Mer
             conn.execute("DELETE FROM achievements WHERE id = ?", (src_aid,))
             ach_deduped += 1
 
-        # 5b. Preserve missing artwork/status on target from source
+        # 5b. Preserve missing artwork/status/rating/notes on target from source
         try:
             src_meta = conn.execute(
-                "SELECT icon_url, icon_path, hero_path, sidebar_icon_path, status FROM games WHERE id = ?",
+                "SELECT icon_url, icon_path, hero_path, sidebar_icon_path, status, user_rating, user_notes FROM games WHERE id = ?",
                 (source_id,),
             ).fetchone()
             if src_meta is not None:
@@ -520,7 +567,9 @@ def merge_games(conn: sqlite3.Connection, source_id: int, target_id: int) -> Mer
                         icon_path         = coalesce(icon_path, ?),
                         hero_path         = coalesce(hero_path, ?),
                         sidebar_icon_path = coalesce(sidebar_icon_path, ?),
-                        status            = CASE WHEN status = 'none' AND ? != 'none' THEN ? ELSE status END
+                        status            = CASE WHEN status = 'none' AND ? != 'none' THEN ? ELSE status END,
+                        user_rating       = coalesce(user_rating, ?),
+                        user_notes        = coalesce(user_notes, ?)
                     WHERE id = ?
                     """,
                     (
@@ -530,6 +579,8 @@ def merge_games(conn: sqlite3.Connection, source_id: int, target_id: int) -> Mer
                         src_meta["sidebar_icon_path"],
                         src_meta["status"],
                         src_meta["status"],
+                        src_meta["user_rating"],
+                        src_meta["user_notes"],
                         target_id,
                     ),
                 )

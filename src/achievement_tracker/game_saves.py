@@ -10,6 +10,9 @@ proprietary decryption keys, zero process handles):
 * **Balatro** (Steam ``2379780``): ``%APPDATA%\\Balatro\\*\\profile.jkr`` (raw-DEFLATE Lua table)
 * **Undertale** (Steam ``391540``): ``%LOCALAPPDATA%\\UNDERTALE\\undertale.ini`` (INI)
 * **Subnautica** (Steam ``264710``): ``SavedGames\\slot*\\gameinfo.json`` (JSON)
+* **Risk of Rain 2** (Steam ``632360``): ``UserProfiles\\*.xml`` (XML)
+* **Slay the Spire** (Steam ``646570``): ``preferences\\STSAchievements`` (JSON)
+* **Brotato** (Steam ``1942280``): ``%APPDATA%\\Brotato\\*\\save.json`` (JSON)
 
 Every unlock is recorded with honest ``source='game_connector'``,
 ``origin='connector'``, ``verification_level='connector_reported'`` provenance,
@@ -1047,6 +1050,280 @@ def parse_subnautica_saves(paths: Sequence[Path]) -> tuple[list[ImportedAchievem
     return items, total_secs
 
 
+# -- 8b. Risk of Rain 2 (plain XML UserProfiles/*.xml) ------------------------
+
+
+def discover_ror2_saves(conn: sqlite3.Connection | None = None, search_roots: Sequence[Path] | None = None) -> list[Path]:
+    roots: list[Path] = []
+    if search_roots is not None:
+        roots.extend(Path(r) for r in search_roots)
+    else:
+        for base_env in ("ProgramFiles(x86)", "ProgramFiles"):
+            base = os.environ.get(base_env)
+            if base:
+                ud = Path(base) / "Steam" / "userdata"
+                if ud.is_dir():
+                    try:
+                        for acct_dir in sorted(ud.iterdir()):
+                            up = acct_dir / "632360" / "remote" / "UserProfiles"
+                            if up.is_dir():
+                                roots.append(up)
+                    except OSError:
+                        pass
+        appdata = os.environ.get("APPDATA")
+        if appdata:
+            for cand in (
+                Path(appdata) / "Risk of Rain 2" / "UserProfiles",
+                Path(appdata) / "Hopoo Games, LLC" / "Risk of Rain 2" / "UserProfiles",
+            ):
+                if cand.is_dir():
+                    roots.append(cand)
+        if conn is not None:
+            gid = _find_game_id(conn, "632360", "Risk of Rain 2")
+            if gid is not None:
+                for r in conn.execute(
+                    "SELECT install_dir FROM game_executables WHERE game_id = ? AND excluded = 0 AND install_dir IS NOT NULL",
+                    (gid,),
+                ):
+                    up = Path(str(r["install_dir"])) / "Risk of Rain 2_Data" / "UserProfiles"
+                    if up.is_dir():
+                        roots.append(up)
+    out: list[Path] = []
+    seen: set[str] = set()
+    for root in roots:
+        if not root.is_dir():
+            continue
+        try:
+            for xml in sorted(root.glob("*.xml")):
+                if xml.is_file():
+                    k = str(xml.resolve()).casefold()
+                    if k not in seen:
+                        seen.add(k)
+                        out.append(xml)
+        except OSError:
+            continue
+    return out
+
+
+def parse_ror2_saves(paths: Sequence[Path]) -> tuple[list[ImportedAchievement], float]:
+    """Parse Risk of Rain 2 XML user profiles (<achievementsList> + <totalTimeAlive>)."""
+    earned: dict[str, datetime] = {}
+    total_secs = 0.0
+    for p in paths:
+        root = _safe_xml_root(p)
+        if root is None:
+            continue
+        try:
+            mt = datetime.fromtimestamp(p.stat().st_mtime, tz=timezone.utc)
+        except OSError:
+            mt = datetime(2020, 1, 1, tzinfo=timezone.utc)
+        ach_el = root.find("achievementsList")
+        if ach_el is not None and ach_el.text:
+            for tok in ach_el.text.split():
+                clean = tok.strip()
+                if not clean:
+                    continue
+                prev = earned.get(clean)
+                if prev is None or mt < prev:
+                    earned[clean] = mt
+        # Sum totalTimeAlive across profile stats (in seconds)
+        for stat_el in root.findall(".//stat"):
+            if str(stat_el.attrib.get("name") or "").strip() == "totalTimeAlive" and stat_el.text:
+                try:
+                    val = float(stat_el.text.strip())
+                    if val > 0:
+                        total_secs = max(total_secs, val)
+                except ValueError:
+                    pass
+    items: list[ImportedAchievement] = []
+    for tok in sorted(earned):
+        # Convert camelCase / snake_case token into readable fallback title (enriched by Steam catalog)
+        pretty = re.sub(r"([a-z])([A-Z])", r"\1 \2", tok).replace("_", " ").strip().title()
+        items.append(
+            ImportedAchievement(
+                key=tok,
+                title=pretty or tok,
+                description=None,
+                achieved=True,
+                unlocked_at=earned[tok],
+                platform="local",
+            )
+        )
+    return items, total_secs
+
+
+# -- 8c. Slay the Spire (plain JSON preferences/STSAchievements) --------------
+
+
+def discover_slay_the_spire_saves(
+    conn: sqlite3.Connection | None = None,
+    search_roots: Sequence[Path] | None = None,
+) -> list[Path]:
+    roots: list[Path] = []
+    if search_roots is not None:
+        roots.extend(Path(r) for r in search_roots)
+    else:
+        if conn is not None:
+            gid = _find_game_id(conn, "646570", "Slay the Spire")
+            if gid is not None:
+                for r in conn.execute(
+                    "SELECT install_dir FROM game_executables WHERE game_id = ? AND excluded = 0 AND install_dir IS NOT NULL",
+                    (gid,),
+                ):
+                    pref = Path(str(r["install_dir"])) / "preferences"
+                    if pref.is_dir():
+                        roots.append(pref)
+        for base_env in ("ProgramFiles(x86)", "ProgramFiles"):
+            base = os.environ.get(base_env)
+            if base:
+                pref = Path(base) / "Steam" / "steamapps" / "common" / "SlayTheSpire" / "preferences"
+                if pref.is_dir():
+                    roots.append(pref)
+    out: list[Path] = []
+    seen: set[str] = set()
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for fname in ("STSAchievements", "STSAchievements.json"):
+            cand = root / fname
+            if cand.is_file():
+                try:
+                    k = str(cand.resolve()).casefold()
+                except OSError:
+                    k = str(cand).casefold()
+                if k not in seen:
+                    seen.add(k)
+                    out.append(cand)
+    return out
+
+
+def parse_slay_the_spire_saves(paths: Sequence[Path]) -> tuple[list[ImportedAchievement], float]:
+    """Parse Slay the Spire preferences/STSAchievements JSON + optional STSData* playtime."""
+    earned: dict[str, datetime] = {}
+    total_secs = 0.0
+    seen_dirs: set[Path] = set()
+    for p in paths:
+        doc = _safe_json_obj(p)
+        if doc is None:
+            continue
+        try:
+            mt = datetime.fromtimestamp(p.stat().st_mtime, tz=timezone.utc)
+        except OSError:
+            mt = datetime(2020, 1, 1, tzinfo=timezone.utc)
+        for k, v in doc.items():
+            if not isinstance(k, str) or not k.strip():
+                continue
+            truthy = (v is True) or (isinstance(v, str) and v.strip().lower() in ("true", "1", "yes")) or (isinstance(v, (int, float)) and v > 0)
+            if not truthy:
+                continue
+            clean = k.strip()
+            prev = earned.get(clean)
+            if prev is None or mt < prev:
+                earned[clean] = mt
+        # Optional sibling character save stats (STSDataTheSilent, STSDataIronclad, etc.)
+        pdir = p.parent
+        if pdir not in seen_dirs:
+            seen_dirs.add(pdir)
+            try:
+                for sf in pdir.glob("STSData*"):
+                    if not sf.is_file():
+                        continue
+                    sdoc = _safe_json_obj(sf)
+                    if not sdoc:
+                        continue
+                    raw_pt = sdoc.get("PLAYTIME")
+                    try:
+                        val = float(raw_pt) if raw_pt is not None else 0.0
+                        if val > 0:
+                            total_secs += val
+                    except (TypeError, ValueError):
+                        pass
+            except OSError:
+                pass
+    items: list[ImportedAchievement] = []
+    for k in sorted(earned):
+        pretty = k.replace("_", " ").strip().title()
+        items.append(
+            ImportedAchievement(
+                key=k,
+                title=pretty or k,
+                description=None,
+                achieved=True,
+                unlocked_at=earned[k],
+                platform="local",
+            )
+        )
+    return items, total_secs
+
+
+# -- 8d. Brotato (plain JSON %APPDATA%\Brotato\*\save.json) -------------------
+
+
+def discover_brotato_saves(search_roots: Sequence[Path] | None = None) -> list[Path]:
+    roots: list[Path] = []
+    if search_roots is not None:
+        roots.extend(Path(r) for r in search_roots)
+    else:
+        appdata = os.environ.get("APPDATA")
+        if appdata:
+            bd = Path(appdata) / "Brotato"
+            if bd.is_dir():
+                roots.append(bd)
+    out: list[Path] = []
+    seen: set[str] = set()
+    for root in roots:
+        if not root.is_dir():
+            continue
+        try:
+            for sf in sorted(root.rglob("save*.json")):
+                if sf.is_file():
+                    k = str(sf.resolve()).casefold()
+                    if k not in seen:
+                        seen.add(k)
+                        out.append(sf)
+        except OSError:
+            continue
+    return out
+
+
+def parse_brotato_saves(paths: Sequence[Path]) -> tuple[list[ImportedAchievement], float]:
+    """Parse Brotato save.json (`challenges_completed` list)."""
+    earned: dict[str, datetime] = {}
+    for p in paths:
+        doc = _safe_json_obj(p)
+        if doc is None:
+            continue
+        try:
+            mt = datetime.fromtimestamp(p.stat().st_mtime, tz=timezone.utc)
+        except OSError:
+            mt = datetime(2020, 1, 1, tzinfo=timezone.utc)
+        completed = doc.get("challenges_completed")
+        if isinstance(completed, list):
+            for entry in completed:
+                if not isinstance(entry, str) or not entry.strip():
+                    continue
+                clean = entry.strip()
+                prev = earned.get(clean)
+                if prev is None or mt < prev:
+                    earned[clean] = mt
+    items: list[ImportedAchievement] = []
+    for chal in sorted(earned):
+        # Brotato saves keys like "chal_well_rounded" -> Steam key/title matched by _enrich_and_record
+        slug = chal[5:] if chal.lower().startswith("chal_") else chal
+        pretty = slug.replace("_", " ").strip().title()
+        items.append(
+            ImportedAchievement(
+                key=chal,
+                title=pretty or chal,
+                description=None,
+                achieved=True,
+                unlocked_at=earned[chal],
+                platform="local",
+            )
+        )
+    return items, 0.0
+
+
 # -- 9. Generic Unencrypted Save-Flag Scanner (any PC game) -------------------
 
 _GENERIC_SAVE_MAX_BYTES = 512 * 1024
@@ -1735,6 +2012,9 @@ def sync_known_game_saves(
         ("balatro", "2379780", "Balatro", lambda: discover_balatro_saves(), parse_balatro_saves),
         ("undertale", "391540", "Undertale", lambda: discover_undertale_saves(), parse_undertale_saves),
         ("subnautica", "264710", "Subnautica", lambda: discover_subnautica_saves(conn), parse_subnautica_saves),
+        ("ror2", "632360", "Risk of Rain 2", lambda: discover_ror2_saves(conn), parse_ror2_saves),
+        ("slay_the_spire", "646570", "Slay the Spire", lambda: discover_slay_the_spire_saves(conn), parse_slay_the_spire_saves),
+        ("brotato", "1942280", "Brotato", lambda: discover_brotato_saves(), parse_brotato_saves),
     )
     for gkey, appid, title, discover_fn, parse_fn in specs:
         gid = _find_game_id(conn, appid, title)

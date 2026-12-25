@@ -22,7 +22,7 @@ def test_connect_sets_foreign_keys_and_wal(db_path: Path) -> None:
 
 def test_migrate_fresh_database_reaches_latest_version(conn: sqlite3.Connection) -> None:
     latest = db.discover_migrations()[-1][0]
-    assert db.schema_version(conn) == latest == 21
+    assert db.schema_version(conn) == latest == 22
     session_cols = {r["name"] for r in conn.execute("PRAGMA table_info(sessions)")}
     assert "last_seen_at" in session_cols
     exec_cols = {r["name"] for r in conn.execute("PRAGMA table_info(game_executables)")}
@@ -56,8 +56,8 @@ def test_migrate_fresh_database_reaches_latest_version(conn: sqlite3.Connection)
 
 
 def test_migrate_is_idempotent(conn: sqlite3.Connection) -> None:
-    assert db.migrate(conn) == 21
-    assert db.migrate(conn) == 21
+    assert db.migrate(conn) == 22
+    assert db.migrate(conn) == 22
 
 
 def test_migrate_v2_to_v3_preserves_existing_data(tmp_path: Path) -> None:
@@ -81,7 +81,7 @@ def test_migrate_v2_to_v3_preserves_existing_data(tmp_path: Path) -> None:
             (gid,),
         )
         # Now upgrade to latest (v17) using real migrations directory
-        assert db.migrate(conn) == 21
+        assert db.migrate(conn) == 22
         rules = conn.execute("SELECT process_name, install_dir FROM game_executables").fetchall()
         assert [(r["process_name"], r["install_dir"]) for r in rules] == [("ZZZ.exe", None)]
         assert conn.execute("SELECT count(*) FROM sessions").fetchone()[0] == 1

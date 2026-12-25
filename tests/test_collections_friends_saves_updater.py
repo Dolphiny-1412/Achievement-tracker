@@ -367,7 +367,7 @@ def test_portable_updater_and_bundle_script(tmp_path: Path) -> None:
 
     new_data = bundle / "data"
     res = import_portable_data(old_root, new_data)
-    assert res.schema_version == 21
+    assert res.schema_version == 22
     assert res.configs_copied == 1
     assert res.icons_copied == 1
     assert not (new_data / "secrets.txt").exists()

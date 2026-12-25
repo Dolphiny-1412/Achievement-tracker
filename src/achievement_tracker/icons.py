@@ -37,6 +37,9 @@ ALLOWED_ICON_HOST_SUFFIXES = (
     ".steamstatic.com",
     ".playstation.com",
     ".playstation.net",
+    ".xboxlive.com",
+    ".s-microsoft.com",
+    ".xbox.com",
 )
 
 _SAFE_SEGMENT = re.compile(r"^[a-z0-9_-]{1,32}$")

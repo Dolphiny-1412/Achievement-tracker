@@ -26,6 +26,7 @@ KNOWN_SECRETS: dict[str, str] = {
     "valorant_api_key": "VALORANT_API_KEY",
     "hoyolab_ltuid": "HOYOLAB_LTUID",
     "hoyolab_ltoken": "HOYOLAB_LTOKEN",
+    "xbox_api_key": "XBOX_API_KEY",
 }
 
 

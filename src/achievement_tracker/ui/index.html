@@ -55,6 +55,7 @@
               <option value="recent">Sort: Recent</option>
               <option value="unlocks">Sort: Most unlocks</option>
               <option value="playtime">Sort: Most playtime</option>
+              <option value="rating">Sort: My Rating (High → Low)</option>
               <option value="name">Sort: A–Z</option>
             </select>
             <select id="lib-device-filter" class="input compact-select" aria-label="Filter library by console or device">
@@ -360,6 +361,18 @@
                 </div>
               </div>
               <div id="game-hero-grades" class="grade-row"></div>
+              <p id="game-hero-note" class="hero-note small muted hidden"></p>
+              <div id="hero-review-editor" class="hero-review-editor hidden">
+                <div class="hero-review-row">
+                  <span class="small muted">My Rating:</span>
+                  <div id="game-hero-rating-pills" class="pill-group" role="group" aria-label="Personal rating from 1 to 10"></div>
+                </div>
+                <textarea id="game-hero-notes-input" class="input hero-notes-textarea" rows="2" maxlength="2000" placeholder="Personal notes, build ideas, or thoughts about this game..." aria-label="Personal game notes"></textarea>
+                <div class="btn-row">
+                  <button type="button" id="btn-hero-review-save" class="btn primary btn-tiny">Save Rating &amp; Notes</button>
+                  <button type="button" id="btn-hero-review-done" class="btn btn-tiny">Close</button>
+                </div>
+              </div>
               <div id="hero-devices-editor" class="hero-devices-row hidden">
                 <span class="small muted">Played on:</span>
                 <div id="game-hero-devices" class="pill-group" role="group" aria-label="Consoles and devices played on"></div>
@@ -399,6 +412,7 @@
                 <button type="button" id="btn-hero-fetch-guide" class="menu-item" role="menuitem">Load Unlock Guide</button>
                 <button type="button" id="btn-hero-start-run" class="menu-item" role="menuitem">Start Replay Run</button>
                 <div class="menu-divider" role="separator"></div>
+                <button type="button" id="btn-hero-rate-notes" class="menu-item" role="menuitem">Rate &amp; Notes...</button>
                 <button type="button" id="btn-hero-edit-devices" class="menu-item" role="menuitem">Edit Played Devices</button>
                 <button type="button" id="btn-hero-collections" class="menu-item" role="menuitem">Collections...</button>
                 <button type="button" id="btn-hero-set-icon" class="menu-item" role="menuitem">Change Cover</button>
@@ -766,19 +780,19 @@
                 </div>
               </details>
 
-              <!-- 4. ZENLESS ZONE ZERO (HOYOLAB) -->
+              <!-- 4. HOYOLAB (ZZZ / GENSHIN / HSR) -->
               <details class="account-card" id="acct-card-hoyolab">
                 <summary class="account-card-head">
                   <div class="account-card-meta">
-                    <strong>Zenless Zone Zero (HoYoLAB)</strong>
-                    <span class="small muted">Displays your Inter-Knot level, total in-game achievements, Agents &amp; Bangboos</span>
+                    <strong>HoYoLAB (ZZZ / Genshin / HSR)</strong>
+                    <span class="small muted">Battle Chronicle summary stats for Zenless Zone Zero, Genshin Impact, and Honkai: Star Rail</span>
                   </div>
                   <span id="acct-badge-hoyolab" class="badge muted">Not connected</span>
                 </summary>
                 <div class="account-card-body">
                   <div class="signin-hero-row">
                     <button type="button" id="btn-signin-hoyolab" class="btn primary">Sign in with HoYoLAB</button>
-                    <button type="button" id="btn-sync-hoyolab-zzz" class="btn">Sync ZZZ Summary</button>
+                    <button type="button" id="btn-sync-hoyolab-zzz" class="btn">Sync HoYoLAB Chronicle</button>
                     <button type="button" id="btn-disconnect-hoyolab" class="btn hidden">Disconnect</button>
                   </div>
                   <p class="muted small">Opens HoYoLAB's official sign-in window on your PC — just log in normally and it saves your session automatically (no DevTools needed).</p>
@@ -829,6 +843,39 @@
                     </li>
                   </ol>
                   <p id="ra-connect-info" class="muted small"></p>
+                </div>
+              </details>
+
+              <!-- 6. XBOX / PC GAME PASS (OPENXBL) -->
+              <details class="account-card" id="acct-card-xbox">
+                <summary class="account-card-head">
+                  <div class="account-card-meta">
+                    <strong>Xbox / PC Game Pass (OpenXBL)</strong>
+                    <span class="small muted">Read-only import of Xbox &amp; PC Game Pass achievements, Gamerscore, rarity &amp; icons</span>
+                  </div>
+                  <span id="acct-badge-xbox" class="badge muted">Not connected</span>
+                </summary>
+                <div class="account-card-body">
+                  <ol class="setup-steps">
+                    <li>
+                      <strong>Get a free read-only OpenXBL API key:</strong> Sign in with your Microsoft account at <code>xbl.io</code> (official OpenXBL portal) and copy your App Key — zero Xbox passwords are ever saved here.
+                    </li>
+                    <li>
+                      <strong>Save &amp; connect:</strong>
+                      <form id="form-connect-xbox" class="account-step-form">
+                        <input id="input-xbox-key" name="xbox_api_key" type="password" autocomplete="off" class="input" placeholder="Paste your OpenXBL API key">
+                        <button type="submit" class="btn primary">Save &amp; Connect</button>
+                        <button type="button" id="btn-disconnect-xbox" class="btn hidden">Disconnect</button>
+                      </form>
+                    </li>
+                    <li>
+                      <strong>Import your Xbox &amp; Game Pass achievements:</strong>
+                      <div class="btn-row sub-step">
+                        <button type="button" id="btn-sync-xbox" class="btn primary">Sync Xbox Achievements</button>
+                      </div>
+                    </li>
+                  </ol>
+                  <p id="xbox-connect-info" class="muted small"></p>
                 </div>
               </details>
             </div>

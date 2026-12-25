@@ -67,7 +67,7 @@ def export_profile_snapshot(
     # Visible real games only (never hidden games or non-game apps!)
     visible_games = conn.execute(
         """
-        SELECT id, name
+        SELECT id, name, user_rating
         FROM games
         WHERE coalesce(category, 'game') = 'game' AND coalesce(hidden, 0) = 0
         ORDER BY name COLLATE NOCASE
@@ -160,6 +160,8 @@ def export_profile_snapshot(
         if tot == 0 and hrs <= 0:
             continue
         pct = round((unl / tot) * 100.0, 1) if tot > 0 else 0.0
+        raw_rating = g["user_rating"]
+        user_rating = int(raw_rating) if isinstance(raw_rating, int) and 1 <= raw_rating <= 10 else None
         games_payload.append(
             {
                 "name": gname,
@@ -171,6 +173,7 @@ def export_profile_snapshot(
                 "percent": pct,
                 "has_platinum": bool(st and st["has_platinum"]),
                 "playtime_hours": hrs,
+                "user_rating": user_rating,
                 "unlocked_titles": st["unlocked_titles"] if st else [],
             }
         )
@@ -225,6 +228,15 @@ def _validate_snapshot(raw: Mapping[str, Any]) -> dict[str, Any]:
         pct = round((unl / tot) * 100.0, 1) if tot > 0 else 0.0
         raw_titles = g.get("unlocked_titles") or []
         titles = [str(t).strip()[:120] for t in raw_titles[:200] if isinstance(t, str) and t.strip()]
+        raw_ur = g.get("user_rating")
+        clean_ur: int | None = None
+        if raw_ur is not None and not isinstance(raw_ur, bool):
+            try:
+                ival = int(raw_ur)
+                if 1 <= ival <= 10:
+                    clean_ur = ival
+            except (TypeError, ValueError):
+                clean_ur = None
         clean_games.append(
             {
                 "name": gname,
@@ -236,6 +248,7 @@ def _validate_snapshot(raw: Mapping[str, Any]) -> dict[str, Any]:
                 "percent": pct,
                 "has_platinum": bool(g.get("has_platinum")),
                 "playtime_hours": hrs,
+                "user_rating": clean_ur,
                 "unlocked_titles": titles,
             }
         )
@@ -481,11 +494,13 @@ def compare_with_friend(
                 "my_percent": my_pct,
                 "my_platinum": mg["has_platinum"],
                 "my_hours": mg["playtime_hours"],
+                "my_rating": mg.get("user_rating"),
                 "friend_unlocked": fg["unlocked"],
                 "friend_total": fg["total"],
                 "friend_percent": fr_pct,
                 "friend_platinum": fg["has_platinum"],
                 "friend_hours": fg["playtime_hours"],
+                "friend_rating": fg.get("user_rating"),
                 "leader": leader,
                 "only_me_sample": only_me,
                 "only_friend_sample": only_friend,

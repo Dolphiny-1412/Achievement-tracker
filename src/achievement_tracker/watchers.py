@@ -2111,10 +2111,13 @@ class LiveWatcherManager:
         from .game_saves import (
             _find_game_id,
             discover_balatro_saves,
+            discover_brotato_saves,
             discover_celeste_saves,
             discover_cuphead_saves,
             discover_generic_save_files_for_game,
             discover_minecraft_saves,
+            discover_ror2_saves,
+            discover_slay_the_spire_saves,
             discover_stardew_saves,
             discover_subnautica_saves,
             discover_undertale_saves,
@@ -2132,6 +2135,9 @@ class LiveWatcherManager:
             ("balatro", "2379780", "Balatro", lambda: discover_balatro_saves()),
             ("undertale", "391540", "Undertale", lambda: discover_undertale_saves()),
             ("subnautica", "264710", "Subnautica", lambda: discover_subnautica_saves(conn)),
+            ("ror2", "632360", "Risk of Rain 2", lambda: discover_ror2_saves(conn)),
+            ("slay_the_spire", "646570", "Slay the Spire", lambda: discover_slay_the_spire_saves(conn)),
+            ("brotato", "1942280", "Brotato", lambda: discover_brotato_saves()),
         )
         hits: list[LiveWatchHit] = []
         handled_gids: set[int] = set()

@@ -40,7 +40,13 @@ from urllib.parse import parse_qs, urlsplit
 
 from . import __version__
 from .adapters import AdapterError, PrivacyBlockedError
-from .adapters.hoyolab import load_hoyolab_zzz_state, sync_hoyolab_zzz_summary
+from .adapters.hoyolab import (
+    load_hoyolab_all_state,
+    load_hoyolab_zzz_state,
+    sync_hoyolab_all_summaries,
+    sync_hoyolab_zzz_summary,
+)
+from .adapters.xbox import fetch_xbox_account, sync_xbox_account
 from .adapters.psn import (
     auto_match_psn_catalogs,
     auto_sync_psn_catalog_for_game,
@@ -178,6 +184,7 @@ from .registry import (
     set_game_category,
     set_game_devices,
     set_game_hidden,
+    set_game_rating_and_notes,
     sort_devices,
     unlink_game_platform_match,
 )
@@ -277,6 +284,9 @@ ACTION_ROUTES = frozenset(
         "/api/actions/import-gog-local",
         "/api/actions/sync-valorant",
         "/api/actions/sync-hoyolab-zzz",
+        "/api/actions/sync-hoyolab",
+        "/api/actions/import-xbox",
+        "/api/actions/set-game-review",
         "/api/actions/sync-playtime",
         "/api/actions/set-platform-playtime",
         "/api/actions/save-settings",
@@ -341,6 +351,7 @@ _PLUGIN_SECRETS = {
     "retroachievements": "ra_api_key",
     "valorant": "valorant_api_key",
     "hoyolab": "hoyolab_ltoken",
+    "xbox": "xbox_api_key",
 }
 _PLUGIN_ALL_SECRETS: dict[str, tuple[str, ...]] = {
     "steam": ("steam_api_key",),
@@ -348,6 +359,7 @@ _PLUGIN_ALL_SECRETS: dict[str, tuple[str, ...]] = {
     "retroachievements": ("ra_api_key",),
     "valorant": ("valorant_api_key",),
     "hoyolab": ("hoyolab_ltuid", "hoyolab_ltoken"),
+    "xbox": ("xbox_api_key",),
 }
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
 _ACCOUNT_PROFILES_FILE = "account_profiles.json"
@@ -455,6 +467,16 @@ def _resolve_account_label(
         if vname and vtag:
             vreg = str(vstate.get("region") or "").strip().upper()
             return f"{vname}#{vtag}" + (f" ({vreg})" if vreg else "")
+    elif pid == "xbox":
+        if allow_network and not in_pytest:
+            xkey = resolve_secret("xbox_api_key", store=store) or ""
+            if xkey:
+                try:
+                    _xuid, gt = fetch_xbox_account(api_key=xkey, data_dir=data_dir)
+                    if gt:
+                        return gt
+                except (AdapterError, PluginDisabledError, OSError):
+                    pass
     return None
 
 
@@ -751,7 +773,7 @@ def build_summary(
     app_count = 0
     hidden_count = 0
     for g in conn.execute(
-        "SELECT id, name, icon_path, hero_path, sidebar_icon_path, status, category, hidden, devices, disable_auto_match FROM games ORDER BY name COLLATE NOCASE"
+        "SELECT id, name, icon_path, hero_path, sidebar_icon_path, status, category, hidden, devices, disable_auto_match, user_rating, user_notes FROM games ORDER BY name COLLATE NOCASE"
     ):
         gid = int(g["id"])
         cat = str(g["category"] or "game")
@@ -819,6 +841,8 @@ def build_summary(
             "icon_aspect": icon_aspect,
             "hero_icon": hero_route,
             "status": g["status"],
+            "user_rating": g["user_rating"],
+            "user_notes": g["user_notes"],
             "category": cat,
             "hidden": is_hidden_game,
             "disable_auto_match": bool(g["disable_auto_match"]),
@@ -2445,15 +2469,17 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 },
             )
             return
-        if route == "/api/hoyolab-zzz-status":
+        if route in ("/api/hoyolab-zzz-status", "/api/hoyolab-status"):
             data_dir = self.server.db_path.parent
             hstate = load_hoyolab_zzz_state(data_dir)
+            hall = load_hoyolab_all_state(data_dir)
             enabled = "hoyolab" in load_enabled_plugins(data_dir)
             secret_ok = bool(resolve_secret("hoyolab_ltuid") and resolve_secret("hoyolab_ltoken"))
             self._send_json(
                 HTTPStatus.OK,
                 {
                     **hstate,
+                    "games": hall,
                     "enabled": enabled,
                     "secret_configured": secret_ok,
                 },
@@ -4049,6 +4075,25 @@ class DashboardHandler(BaseHTTPRequestHandler):
                         except (AdapterError, PluginDisabledError, OSError, ValueError):
                             pass
 
+                    xbox_new = 0
+                    xbox_games_created = 0
+                    xbox_key = resolve_secret("xbox_api_key", store=store) or ""
+                    if xbox_key and "xbox" in enabled_plugins_all and "PYTEST_CURRENT_TEST" not in os.environ:
+                        try:
+                            xb_sum = sync_xbox_account(
+                                conn,
+                                api_key=xbox_key,
+                                data_dir=data_dir,
+                                limit=30,
+                                clock=self.server.clock,
+                            )
+                            xbox_new = xb_sum.newly_unlocked
+                            xbox_games_created = xb_sum.games_created
+                            if xb_sum.gamertag:
+                                _save_account_profile(data_dir, "xbox", xb_sum.gamertag)
+                        except (AdapterError, PluginDisabledError, OSError, ValueError):
+                            pass
+
                     # 2. Combined Steam + PSN + Save-file playtime (strictly monotonic, never drops)
                     pt_steam = sync_steam_playtime(
                         conn, api_key=steam_key, data_dir=data_dir, clock=self.server.clock
@@ -4144,6 +4189,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
                             "psn_new": psn_new,
                             "psn_games_created": psn_games_created,
                             "ra_new": ra_new,
+                            "xbox_new": xbox_new,
+                            "xbox_games_created": xbox_games_created,
                             "playtime_steam_hours": round(pt_steam.total_hours_synced, 1),
                             "playtime_save_hours": round(pt_save_hours, 1),
                             "playtime_psn_hours": round(pt_psn_hours, 1),
@@ -4485,6 +4532,101 @@ class DashboardHandler(BaseHTTPRequestHandler):
                             "bangboos_count": hres.bangboos_count,
                             "world_level_name": hres.world_level_name,
                             "synced_at": hres.synced_at,
+                        },
+                    )
+                    return
+                if route == "/api/actions/sync-hoyolab":
+                    data_dir = self.server.db_path.parent
+                    all_res = sync_hoyolab_all_summaries(
+                        data_dir=data_dir,
+                        ltuid=resolve_secret("hoyolab_ltuid", store=self.server.credential_store) or "",
+                        ltoken=resolve_secret("hoyolab_ltoken", store=self.server.credential_store) or "",
+                        clock=self.server.clock,
+                    )
+                    summaries = all_res.get("summaries") if isinstance(all_res.get("summaries"), dict) else {}
+                    nick = str(all_res.get("nickname") or "").strip()
+                    if nick:
+                        _save_account_profile(data_dir, "hoyolab", nick)
+                    zzz_info = summaries.get("zzz") if isinstance(summaries.get("zzz"), dict) else {}
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "games": summaries,
+                            "synced_games": all_res.get("games_synced") or sorted(summaries.keys()),
+                            "nickname": nick or None,
+                            **({k: v for k, v in zzz_info.items() if k != "game"}),
+                        },
+                    )
+                    return
+                if route == "/api/actions/import-xbox":
+                    data_dir = self.server.db_path.parent
+                    icons_dir = data_dir / "cache" / "icons"
+                    raw_limit = body.get("limit")
+                    limit_val: int | None = None
+                    if raw_limit is not None and not isinstance(raw_limit, bool):
+                        try:
+                            limit_val = max(1, min(500, int(raw_limit)))
+                        except (TypeError, ValueError):
+                            raise ValueError("limit must be a positive integer")
+                    xkey = resolve_secret("xbox_api_key", store=self.server.credential_store) or ""
+                    xres = sync_xbox_account(
+                        conn,
+                        api_key=xkey,
+                        data_dir=data_dir,
+                        limit=limit_val,
+                        clock=self.server.clock,
+                    )
+                    if xres.gamertag:
+                        _save_account_profile(data_dir, "xbox", xres.gamertag)
+                    icons_dl = 0
+                    if body.get("cache_icons", True) and "PYTEST_CURRENT_TEST" not in os.environ:
+                        try:
+                            ic = cache_icons_for_database(conn, cache_dir=icons_dir, limit=200)
+                            icons_dl = ic.downloaded
+                        except (OSError, AdapterError):
+                            pass
+                    am_xb = auto_merge_duplicate_games(conn, clock=self.server.clock)
+                    sync_derived_platinums(conn, clock=self.server.clock)
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "gamertag": xres.gamertag,
+                            "xuid": xres.xuid,
+                            "titles_seen": xres.titles_seen,
+                            "titles_synced": xres.titles_synced,
+                            "games_created": xres.games_created,
+                            "definitions_seen": xres.definitions_seen,
+                            "newly_unlocked": xres.newly_unlocked,
+                            "already_unlocked": xres.already_unlocked,
+                            "skipped_errors": xres.skipped_errors,
+                            "icons_downloaded": icons_dl,
+                            "duplicates_merged": am_xb.games_removed,
+                        },
+                    )
+                    return
+                if route == "/api/actions/set-game-review":
+                    gid = _body_int(body, "game_id")
+                    has_rating = "rating" in body
+                    has_notes = "notes" in body
+                    if not has_rating and not has_notes:
+                        raise ValueError("provide rating and/or notes")
+                    new_rating, new_notes = set_game_rating_and_notes(
+                        conn,
+                        gid,
+                        rating=body.get("rating"),
+                        notes=body.get("notes"),
+                        update_rating=has_rating,
+                        update_notes=has_notes,
+                    )
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "game_id": gid,
+                            "user_rating": new_rating,
+                            "user_notes": new_notes,
                         },
                     )
                     return

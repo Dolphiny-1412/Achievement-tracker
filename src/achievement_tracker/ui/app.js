@@ -858,6 +858,11 @@ function renderSidebarLibrary() {
     if (state.gameSort === "playtime") {
       return (b.playtime_seconds || 0) - (a.playtime_seconds || 0) || a.name.localeCompare(b.name);
     }
+    if (state.gameSort === "rating") {
+      const ra = typeof a.user_rating === "number" ? a.user_rating : -1;
+      const rb = typeof b.user_rating === "number" ? b.user_rating : -1;
+      return rb - ra || (b.playtime_seconds || 0) - (a.playtime_seconds || 0) || a.name.localeCompare(b.name);
+    }
     if (state.gameSort === "name") {
       return a.name.localeCompare(b.name);
     }
@@ -1309,6 +1314,9 @@ function renderGameHero() {
   if (game.status && GAME_STATUS_LABELS[game.status]) {
     platNodes.unshift(el("span", GAME_STATUS_LABELS[game.status], `badge status-${game.status}`));
   }
+  if (typeof game.user_rating === "number" && game.user_rating >= 1 && game.user_rating <= 10) {
+    platNodes.unshift(el("span", `★ ${game.user_rating}/10`, "badge rating-badge"));
+  }
   if (game.category === "app") {
     platNodes.unshift(el("span", "App / Utility", "badge muted"));
   }
@@ -1401,6 +1409,50 @@ function renderGameHero() {
   fill.className = `progress-fill ${pct === 100 && tCount > 0 ? "done" : ""}`;
 
   renderGradePills(document.getElementById("game-hero-grades"), game.trophy_grades);
+
+  const heroNoteEl = document.getElementById("game-hero-note");
+  if (heroNoteEl) {
+    const noteText = String(game.user_notes || "").trim();
+    heroNoteEl.textContent = noteText;
+    heroNoteEl.classList.toggle("hidden", !noteText);
+  }
+  const reviewEditor = document.getElementById("hero-review-editor");
+  const ratingPillsWrap = document.getElementById("game-hero-rating-pills");
+  const notesInput = document.getElementById("game-hero-notes-input");
+  if (reviewEditor && ratingPillsWrap) {
+    const editorGameChanged = reviewEditor.dataset.gameId !== String(game.id);
+    if (editorGameChanged || reviewEditor.classList.contains("hidden")) {
+      reviewEditor.dataset.gameId = String(game.id);
+      reviewEditor.dataset.selectedRating =
+        typeof game.user_rating === "number" ? String(game.user_rating) : "";
+      if (notesInput) notesInput.value = String(game.user_notes || "");
+    }
+    const selVal = reviewEditor.dataset.selectedRating || "";
+    const pillNodes = [];
+    for (let n = 1; n <= 10; n++) {
+      const btn = el("button", String(n), `chip${selVal === String(n) ? " active" : ""}`);
+      btn.type = "button";
+      btn.title = `Rate ${n}/10`;
+      btn.addEventListener("click", () => {
+        reviewEditor.dataset.selectedRating = String(n);
+        for (const child of ratingPillsWrap.querySelectorAll("button.chip")) {
+          child.classList.toggle("active", child.textContent === String(n));
+        }
+      });
+      pillNodes.push(btn);
+    }
+    const clrBtn = el("button", "Clear", "chip");
+    clrBtn.type = "button";
+    clrBtn.title = "Clear personal rating";
+    clrBtn.addEventListener("click", () => {
+      reviewEditor.dataset.selectedRating = "";
+      for (const child of ratingPillsWrap.querySelectorAll("button.chip")) {
+        child.classList.remove("active");
+      }
+    });
+    pillNodes.push(clrBtn);
+    ratingPillsWrap.replaceChildren(...pillNodes);
+  }
 
   const devWrap = document.getElementById("game-hero-devices");
   if (devWrap) {
@@ -1498,9 +1550,19 @@ function renderGameHero() {
 
   const hoyoBox = document.getElementById("game-hero-hoyolab");
   if (hoyoBox) {
-    const isZzz = String(game.name || "").toLowerCase().includes("zenless zone zero");
+    const lowName = String(game.name || "").toLowerCase();
+    let hoyoKey = null;
+    if (lowName.includes("zenless zone zero")) hoyoKey = "zzz";
+    else if (lowName.includes("genshin impact")) hoyoKey = "genshin";
+    else if (lowName.includes("honkai") && lowName.includes("star rail")) hoyoKey = "hsr";
+
     const hz = state.hoyolabZzz;
-    const showHoyo = Boolean(isZzz && hz && (hz.synced_at || hz.enabled));
+    const gamesMap = (hz && hz.games && typeof hz.games === "object") ? hz.games : {};
+    let gData = hoyoKey ? (gamesMap[hoyoKey] || null) : null;
+    if (!gData && hoyoKey === "zzz" && hz && hz.synced_at) {
+      gData = hz;
+    }
+    const showHoyo = Boolean(hoyoKey && hz && ((gData && gData.synced_at) || hz.enabled));
     hoyoBox.classList.toggle("hidden", !showHoyo);
     if (showHoyo) {
       const titleEl = document.getElementById("game-hero-hoyolab-title");
@@ -1508,26 +1570,46 @@ function renderGameHero() {
       if (titleEl) {
         titleEl.replaceChildren();
         titleEl.appendChild(el("strong", "HoYoLAB Battle Chronicle"));
-        if (hz.nickname) {
-          const syncedTxt = hz.synced_at ? ` · Updated ${fmtDate(hz.synced_at)}` : "";
+        if (gData && gData.nickname) {
+          const syncedTxt = gData.synced_at ? ` · Updated ${fmtDate(gData.synced_at)}` : "";
           titleEl.appendChild(
-            el("span", ` · ${hz.nickname}${syncedTxt}`, "muted")
+            el("span", ` · ${gData.nickname}${syncedTxt}`, "muted")
           );
         }
       }
       if (statsEl) {
-        if (hz.synced_at) {
-          const pills = [
-            `Inter-Knot Lv. ${hz.inter_knot_level || 0}`,
-            `${(hz.achievement_count || 0).toLocaleString()} In-Game Achievements`,
-            `${hz.agents_count || 0} Agents`,
-            `${hz.bangboos_count || 0} Bangboos`,
-            `${hz.active_days || 0} Active Days`,
-          ];
+        if (gData && gData.synced_at) {
+          let pills = [];
+          if (hoyoKey === "zzz") {
+            pills = [
+              `Inter-Knot Lv. ${gData.inter_knot_level || 0}`,
+              `${(gData.achievement_count || 0).toLocaleString()} In-Game Achievements`,
+              `${gData.agents_count || 0} Agents`,
+              `${gData.bangboos_count || 0} Bangboos`,
+              `${gData.active_days || 0} Active Days`,
+            ];
+          } else if (hoyoKey === "genshin") {
+            pills = [
+              `Adventure Rank ${gData.adventure_rank || 0}`,
+              `${(gData.achievement_count || 0).toLocaleString()} In-Game Achievements`,
+              `${gData.characters_count || 0} Characters`,
+              ...(gData.spiral_abyss ? [`Spiral Abyss ${gData.spiral_abyss}`] : []),
+              `${(gData.chests_count || 0).toLocaleString()} Chests`,
+              `${gData.active_days || 0} Active Days`,
+            ];
+          } else if (hoyoKey === "hsr") {
+            pills = [
+              `Trailblaze Lv. ${gData.trailblaze_level || 0}`,
+              `${(gData.achievement_count || 0).toLocaleString()} In-Game Achievements`,
+              `${gData.characters_count || 0} Characters`,
+              ...(gData.forgotten_hall ? [`Forgotten Hall ${gData.forgotten_hall}`] : []),
+              `${gData.active_days || 0} Active Days`,
+            ];
+          }
           statsEl.replaceChildren(...pills.map((txt) => el("span", txt, "hero-hoyolab-stat")));
         } else {
           statsEl.replaceChildren(
-            el("span", "Click Refresh Chronicle to load your ZZZ Battle Chronicle stats.", "small muted")
+            el("span", "Click Refresh Chronicle to load your HoYoLAB Battle Chronicle stats.", "small muted")
           );
         }
       }
@@ -3042,16 +3124,32 @@ async function loadStartupStatus() {
   }
 }
 
+function _formatHoyolabSummaryText(gamesMap, fallbackZzz) {
+  const parts = [];
+  const zzz = (gamesMap && gamesMap.zzz && gamesMap.zzz.synced_at ? gamesMap.zzz : null) ||
+    (fallbackZzz && fallbackZzz.synced_at ? fallbackZzz : null);
+  const gi = gamesMap && gamesMap.genshin && gamesMap.genshin.synced_at ? gamesMap.genshin : null;
+  const hsr = gamesMap && gamesMap.hsr && gamesMap.hsr.synced_at ? gamesMap.hsr : null;
+  if (zzz) {
+    parts.push(`ZZZ (Lv.${zzz.inter_knot_level || 0} · ${zzz.achievement_count || 0} ach)`);
+  }
+  if (gi) {
+    parts.push(`Genshin (AR ${gi.adventure_rank || 0} · ${gi.achievement_count || 0} ach)`);
+  }
+  if (hsr) {
+    parts.push(`HSR (TB ${hsr.trailblaze_level || 0} · ${hsr.achievement_count || 0} ach)`);
+  }
+  return parts.join(" | ");
+}
+
 async function loadHoyolabZzzStatus() {
   try {
-    const data = await getJson("/api/hoyolab-zzz-status");
+    const data = await getJson("/api/hoyolab-status");
     state.hoyolabZzz = data;
     const info = document.getElementById("hoyolab-zzz-info");
-    if (info && data && data.synced_at) {
-      info.textContent =
-        `ZZZ (${data.nickname} · Inter-Knot Lv.${data.inter_knot_level}): ` +
-        `${data.achievement_count} in-game achievements · ${data.agents_count} Agents · ` +
-        `${data.bangboos_count} Bangboos · ${data.active_days} active days (updated ${fmtDate(data.synced_at)}).`;
+    const txt = _formatHoyolabSummaryText(data && data.games, data);
+    if (info && txt) {
+      info.textContent = `HoYoLAB Chronicle synced: ${txt}.`;
     }
     renderGameHero();
   } catch (_e) {
@@ -3063,13 +3161,14 @@ async function syncHoyolabZzzNow(triggerBtn, idleLabel) {
   const info = document.getElementById("hoyolab-zzz-info");
   if (triggerBtn) {
     triggerBtn.disabled = true;
-    triggerBtn.textContent = "Syncing ZZZ...";
+    triggerBtn.textContent = "Syncing HoYoLAB...";
   }
-  if (info) info.textContent = "Fetching Zenless Zone Zero Battle Chronicle from HoYoLAB...";
+  if (info) info.textContent = "Fetching ZZZ, Genshin Impact & Honkai: Star Rail Battle Chronicle from HoYoLAB...";
   try {
-    const res = await postAction("/api/actions/sync-hoyolab-zzz", {});
+    const res = await postAction("/api/actions/sync-hoyolab", {});
     state.hoyolabZzz = {
       enabled: true,
+      games: res.games || {},
       uid: res.uid,
       server: res.server,
       nickname: res.nickname,
@@ -3079,12 +3178,10 @@ async function syncHoyolabZzzNow(triggerBtn, idleLabel) {
       agents_count: res.agents_count,
       bangboos_count: res.bangboos_count,
       world_level_name: res.world_level_name || "",
-      synced_at: new Date().toISOString(),
+      synced_at: res.synced_at || new Date().toISOString(),
     };
-    const msg =
-      `ZZZ (${res.nickname} · Inter-Knot Lv.${res.inter_knot_level}): ` +
-      `${res.achievement_count} in-game achievements · ${res.agents_count} Agents · ` +
-      `${res.bangboos_count} Bangboos · ${res.active_days} active days.`;
+    const txt = _formatHoyolabSummaryText(res.games, state.hoyolabZzz);
+    const msg = txt ? `HoYoLAB synced: ${txt}.` : "HoYoLAB Battle Chronicle synced.";
     if (info) info.textContent = msg;
     renderGameHero();
     showToast(msg, true);
@@ -3456,8 +3553,14 @@ function renderFriendCompare() {
     for (const g of mutual.slice(0, 60)) {
       const myCell = el("span", `${g.my_unlocked}/${g.my_total} (${g.my_percent}%)${g.my_platinum ? " ★" : ""}`);
       if (g.leader === "me") myCell.className = "leader-me";
+      if (typeof g.my_rating === "number") {
+        myCell.appendChild(el("span", `★${g.my_rating}/10`, "friend-rating-tag"));
+      }
       const frCell = el("span", `${g.friend_unlocked}/${g.friend_total} (${g.friend_percent}%)${g.friend_platinum ? " ★" : ""}`);
       if (g.leader === "friend") frCell.className = "leader-friend";
+      if (typeof g.friend_rating === "number") {
+        frCell.appendChild(el("span", `★${g.friend_rating}/10`, "friend-rating-tag"));
+      }
       const leadTxt = g.leader === "me" ? "You" : g.leader === "friend" ? (fr.display_name || "Friend") : "Tied";
       const leadCls = g.leader === "me" ? "badge src-platform_import" : g.leader === "friend" ? "badge grade-gold" : "badge muted";
       const nameWrap = el("div", null);
@@ -4237,6 +4340,55 @@ function wireEvents() {
     heroMoreMenu.addEventListener("click", (e) => {
       if (e.target.closest(".menu-item")) {
         heroMoreMenu.open = false;
+      }
+    });
+  }
+
+  const btnHeroRateNotes = document.getElementById("btn-hero-rate-notes");
+  const reviewEditorEl = document.getElementById("hero-review-editor");
+  if (btnHeroRateNotes && reviewEditorEl) {
+    btnHeroRateNotes.addEventListener("click", () => {
+      reviewEditorEl.classList.toggle("hidden");
+      const moreMenu = document.getElementById("hero-more-menu");
+      if (moreMenu) moreMenu.open = false;
+      if (!reviewEditorEl.classList.contains("hidden")) {
+        const ta = document.getElementById("game-hero-notes-input");
+        if (ta) ta.focus();
+      }
+    });
+  }
+  const btnHeroReviewDone = document.getElementById("btn-hero-review-done");
+  if (btnHeroReviewDone && reviewEditorEl) {
+    btnHeroReviewDone.addEventListener("click", () => {
+      reviewEditorEl.classList.add("hidden");
+    });
+  }
+  const btnHeroReviewSave = document.getElementById("btn-hero-review-save");
+  if (btnHeroReviewSave && reviewEditorEl) {
+    btnHeroReviewSave.addEventListener("click", async () => {
+      if (!/^\d+$/.test(state.achGameFilter)) return;
+      const gid = Number(state.achGameFilter);
+      const rawRating = reviewEditorEl.dataset.selectedRating || "";
+      const ratingVal = rawRating ? Number(rawRating) : null;
+      const ta = document.getElementById("game-hero-notes-input");
+      const notesVal = ta ? ta.value : "";
+      btnHeroReviewSave.disabled = true;
+      try {
+        await postAction("/api/actions/set-game-review", {
+          game_id: gid,
+          rating: ratingVal,
+          notes: notesVal,
+        });
+        reviewEditorEl.classList.add("hidden");
+        showToast(
+          ratingVal ? `Saved rating (${ratingVal}/10) & notes.` : "Saved game review & notes.",
+          true
+        );
+        await refresh();
+      } catch (err) {
+        showToast(err.message, false);
+      } finally {
+        btnHeroReviewSave.disabled = false;
       }
     });
   }
@@ -5423,6 +5575,8 @@ function wireEvents() {
         if (res.psn_games_created > 0) parts.push(`${res.psn_games_created} PSN game(s) added`);
         if (res.psn_new > 0) parts.push(`${res.psn_new} new PSN trophies`);
         if (res.ra_new > 0) parts.push(`${res.ra_new} new RetroAchievements`);
+        if (res.xbox_games_created > 0) parts.push(`${res.xbox_games_created} Xbox game(s) added`);
+        if (res.xbox_new > 0) parts.push(`${res.xbox_new} new Xbox achievements`);
         if (res.playtime_steam_hours > 0 || res.playtime_psn_hours > 0) {
           parts.push(`playtime synced`);
         }
@@ -6211,6 +6365,7 @@ function wireEvents() {
     "HoYoLAB"
   );
   wireAccountConnect("form-connect-ra", "retroachievements", { ra_api_key: "ra_api_key" }, "ra-connect-info", "RetroAchievements");
+  wireAccountConnect("form-connect-xbox", "xbox", { xbox_api_key: "xbox_api_key" }, "xbox-connect-info", "Xbox / Game Pass");
 
   const wireBrowseFolder = (btnId, inputId, dialogTitle) => {
     const btn = document.getElementById(btnId);
@@ -6368,7 +6523,35 @@ function wireEvents() {
 
   const btnSyncHoyo = document.getElementById("btn-sync-hoyolab-zzz");
   if (btnSyncHoyo) {
-    btnSyncHoyo.addEventListener("click", () => syncHoyolabZzzNow(btnSyncHoyo, "Sync ZZZ Summary"));
+    btnSyncHoyo.addEventListener("click", () => syncHoyolabZzzNow(btnSyncHoyo, "Sync HoYoLAB Chronicle"));
+  }
+
+  const btnSyncXbox = document.getElementById("btn-sync-xbox");
+  if (btnSyncXbox) {
+    btnSyncXbox.addEventListener("click", async () => {
+      const info = document.getElementById("xbox-connect-info");
+      btnSyncXbox.disabled = true;
+      btnSyncXbox.textContent = "Syncing Xbox...";
+      if (info) info.textContent = "Syncing Xbox & PC Game Pass achievements via OpenXBL...";
+      try {
+        const res = await postAction("/api/actions/import-xbox", { cache_icons: true });
+        const who = res.gamertag ? ` (${res.gamertag})` : "";
+        const msg =
+          `Xbox sync complete${who}: ${res.titles_synced}/${res.titles_seen} title(s)` +
+          `${res.games_created > 0 ? ` (${res.games_created} new)` : ""}, ` +
+          `+${res.newly_unlocked} newly unlocked (${res.already_unlocked} already unlocked).`;
+        if (info) info.textContent = msg;
+        showToast(msg, true);
+        await loadPluginsStatus();
+        await refresh({ forceAchievements: true });
+      } catch (err) {
+        if (info) info.textContent = err.message;
+        showToast(err.message, false);
+      } finally {
+        btnSyncXbox.disabled = false;
+        btnSyncXbox.textContent = "Sync Xbox Achievements";
+      }
+    });
   }
 
   // First-Run Setup Wizard controls (visible on brand-new 0-game installs)

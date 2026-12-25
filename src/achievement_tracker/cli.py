@@ -21,7 +21,8 @@ from typing import Callable, Sequence
 
 from . import __version__
 from .adapters import AdapterError, PrivacyBlockedError
-from .adapters.hoyolab import sync_hoyolab_zzz_summary
+from .adapters.hoyolab import sync_hoyolab_all_summaries, sync_hoyolab_zzz_summary
+from .adapters.xbox import sync_xbox_account
 from .adapters.psn import (
     auto_sync_psn_catalog_for_game,
     import_psn_json_file,
@@ -354,6 +355,12 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("sync-hoyolab-zzz", help="anti-cheat-safe read-only HoYoLAB Battle Chronicle summary sync for Zenless Zone Zero")
     p.add_argument("--uid", default=None, help="optional ZZZ UID override (auto-detected from HoYoLAB cookies if omitted)")
     p.add_argument("--server", default=None, help="optional ZZZ server region (e.g. prod_gf_eu, prod_gf_us)")
+
+    sub.add_parser("sync-hoyolab", help="anti-cheat-safe read-only HoYoLAB Battle Chronicle sync for ZZZ, Genshin Impact, and Honkai: Star Rail")
+
+    p = sub.add_parser("import-xbox", help="read-only import of Xbox / PC Game Pass achievements via OpenXBL API key")
+    p.add_argument("--limit", type=int, default=None, help="optional max number of played titles to sync")
+    p.add_argument("--cache-icons", action="store_true", help="also download achievement icons into local cache")
 
     p = sub.add_parser("watch-file", help="manage user-configured read-only local JSON/INI achievement file watchers")
     wsub = p.add_subparsers(dest="watch_action", required=True)
@@ -3002,6 +3009,58 @@ def _cmd_sync_hoyolab_zzz(args, db_path: Path, _factory) -> int:
     return 0
 
 
+def _cmd_sync_hoyolab(_args, db_path: Path, _factory) -> int:
+    ltuid = resolve_secret("hoyolab_ltuid") or ""
+    ltoken = resolve_secret("hoyolab_ltoken") or ""
+    res = sync_hoyolab_all_summaries(
+        data_dir=db_path.parent,
+        ltuid=ltuid,
+        ltoken=ltoken,
+    )
+    summaries = res.get("summaries") or {}
+    for key, info in summaries.items():
+        if key == "zzz":
+            print(
+                f"ZZZ ({info.get('nickname')}): Inter-Knot Lv.{info.get('inter_knot_level')} | "
+                f"{info.get('achievement_count')} achievements | {info.get('agents_count')} Agents"
+            )
+        elif key == "genshin":
+            print(
+                f"Genshin Impact ({info.get('nickname')}): AR {info.get('adventure_rank')} | "
+                f"{info.get('achievement_count')} achievements | {info.get('characters_count')} Characters | "
+                f"Spiral Abyss {info.get('spiral_abyss') or '-'}"
+            )
+        elif key == "hsr":
+            print(
+                f"Honkai: Star Rail ({info.get('nickname')}): TB Lv.{info.get('trailblaze_level')} | "
+                f"{info.get('achievement_count')} achievements | {info.get('characters_count')} Characters"
+            )
+    return 0
+
+
+def _cmd_import_xbox(args, db_path: Path, _factory) -> int:
+    api_key = resolve_secret("xbox_api_key") or ""
+    conn = open_database(db_path)
+    try:
+        res = sync_xbox_account(
+            conn,
+            api_key=api_key,
+            data_dir=db_path.parent,
+            limit=args.limit,
+        )
+        print(
+            f"Xbox ({res.gamertag or 'account'}): synced {res.titles_synced}/{res.titles_seen} title(s), "
+            f"{res.games_created} new game(s), +{res.newly_unlocked} newly unlocked "
+            f"({res.already_unlocked} already unlocked)"
+        )
+        if args.cache_icons:
+            ic = cache_icons_for_database(conn, cache_dir=db_path.parent / "cache" / "icons")
+            print(f"cached {ic.downloaded} icon(s) ({ic.already_cached} already cached)")
+    finally:
+        conn.close()
+    return 0
+
+
 def _cmd_import_portable_data(args, db_path: Path, _factory) -> int:
     src = args.source_folder
     if not src:
@@ -3058,6 +3117,8 @@ _COMMANDS = {
     "import-gog-local": _cmd_import_gog_local,
     "import-valorant": _cmd_import_valorant,
     "sync-hoyolab-zzz": _cmd_sync_hoyolab_zzz,
+    "sync-hoyolab": _cmd_sync_hoyolab,
+    "import-xbox": _cmd_import_xbox,
     "watch-file": _cmd_watch_file,
     "hints": _cmd_hints,
     "sync-icons": _cmd_sync_icons,

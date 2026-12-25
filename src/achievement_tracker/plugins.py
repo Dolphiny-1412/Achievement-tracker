@@ -37,6 +37,7 @@ VALID_PERMISSIONS = frozenset(
         "network:psn",
         "network:valorant",
         "network:hoyolab",
+        "network:xbox",
         "read_files",
     }
 )
@@ -148,11 +149,20 @@ BUILTIN_MANIFESTS: dict[str, PluginManifest] = {
     ),
     "hoyolab": PluginManifest(
         id="hoyolab",
-        name="HoYoLAB Battle Chronicle (Read-Only, ZZZ Summary)",
-        version="1.0.0",
-        description="100% anti-cheat-safe read-only web sync of Zenless Zone Zero Battle Chronicle summary stats (Inter-Knot level, total in-game achievement count, agents & bangboos).",
+        name="HoYoLAB Battle Chronicle (Read-Only, ZZZ / Genshin / HSR)",
+        version="1.1.0",
+        description="100% anti-cheat-safe read-only web sync of Zenless Zone Zero, Genshin Impact, and Honkai: Star Rail Battle Chronicle summary stats.",
         source="platform_import",
         permissions=frozenset({"network:hoyolab"}),
+        trust="builtin",
+    ),
+    "xbox": PluginManifest(
+        id="xbox",
+        name="Xbox / PC Game Pass Achievements (Read-Only, OpenXBL)",
+        version="1.0.0",
+        description="Read-only import of Xbox / PC Game Pass achievements, Gamerscore, rarity, and icons via OpenXBL using a user-supplied API key.",
+        source="platform_import",
+        permissions=frozenset({"network:xbox"}),
         trust="builtin",
     ),
 }
