@@ -1205,10 +1205,14 @@ def build_windows_installer(
             resources=((payload_zip, "AchievementTracker.payload.zip"),),
         )
 
+    sha = _sha256_file(out_path)
+    out_path.with_name(out_path.name + ".sha256").write_text(
+        f"{sha}  {out_path.name}\n", encoding="utf-8"
+    )
     return InstallerBuildSummary(
         installer_exe=out_path,
         size_bytes=out_path.stat().st_size,
-        sha256=_sha256_file(out_path),
+        sha256=sha,
         version=__version__,
         embedded_python=True,
     )

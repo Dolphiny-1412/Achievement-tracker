@@ -38,6 +38,10 @@ portable.flag
 secrets/
 config.local.*
 
+# Local design prototypes (not part of release repo)
+docs/theme-prototypes/
+docs/ui-previews/
+
 # Editors and OS
 .vscode/*
 !.vscode/settings.json

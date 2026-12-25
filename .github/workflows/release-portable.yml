@@ -37,6 +37,14 @@ jobs:
           $url = "https://www.python.org/ftp/python/$ver/python-$ver-embed-amd64.zip"
           Invoke-WebRequest -Uri $url -OutFile "python-embed-amd64.zip"
 
+      - name: Build Windows Setup Wizard (.exe + .sha256)
+        shell: pwsh
+        run: |
+          achievement-tracker build-installer dist\AchievementTracker-Setup.exe `
+            --embed-python-zip python-embed-amd64.zip `
+            --embed-python-sha256 $env:PYTHON_EMBED_SHA256 `
+            --overwrite
+
       - name: Build standalone portable ZIP + SHA-256
         shell: pwsh
         run: |
@@ -57,11 +65,13 @@ jobs:
             exit 1
           }
 
-      - name: Upload portable release artifact
+      - name: Upload Windows release artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: AchievementTracker-Portable-win64
+          name: AchievementTracker-Windows-Release
           path: |
+            dist/AchievementTracker-Setup.exe
+            dist/AchievementTracker-Setup.exe.sha256
             dist/AchievementTracker-Portable-win64.zip
             dist/AchievementTracker-Portable-win64.zip.sha256
 
@@ -70,5 +80,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: |
+            dist/AchievementTracker-Setup.exe
+            dist/AchievementTracker-Setup.exe.sha256
             dist/AchievementTracker-Portable-win64.zip
             dist/AchievementTracker-Portable-win64.zip.sha256
