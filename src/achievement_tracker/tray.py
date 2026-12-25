@@ -11,15 +11,79 @@ Why pure Win32 ``ctypes`` instead of third-party tray packages:
 from __future__ import annotations
 
 import ctypes
+import hashlib
 import struct
 import sys
 import webbrowser
 from ctypes import wintypes
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Sequence
 
 STARTUP_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 STARTUP_VALUE_NAME = "AchievementTracker"
+
+
+def compute_package_fingerprint(
+    package_dir: Path | None = None,
+    *,
+    include_ui: bool = False,
+) -> str:
+    """Fast deterministic fingerprint of installed package source files for hot-reload detection."""
+    root = (package_dir or Path(__file__).resolve().parent).resolve()
+    h = hashlib.sha256()
+    entries: list[tuple[str, int, int]] = []
+    try:
+        for p in root.rglob("*"):
+            if not p.is_file():
+                continue
+            rel = p.relative_to(root).as_posix()
+            if "__pycache__" in rel:
+                continue
+            low = rel.lower()
+            is_code = low.endswith(".py") or (low.startswith("migrations/") and low.endswith(".sql"))
+            is_ui = include_ui and low.startswith("ui/") and low.endswith((".html", ".js", ".css"))
+            if not (is_code or is_ui):
+                continue
+            try:
+                st = p.stat()
+                entries.append((rel, int(st.st_mtime_ns), int(st.st_size)))
+            except OSError:
+                continue
+    except OSError:
+        return "unknown"
+    entries.sort()
+    for rel, mtime_ns, size in entries:
+        h.update(f"{rel}:{mtime_ns}:{size}\n".encode("utf-8"))
+    return h.hexdigest()[:16]
+
+
+def build_restart_tray_args(
+    *,
+    db_path: Path | None = None,
+    port: int = 8765,
+    with_connector: bool = False,
+    connector_port: int = 8766,
+    interval: float = 2.0,
+    grace: float = 10.0,
+    no_notify: bool = False,
+    rules: Path | None = None,
+) -> list[str]:
+    """Build clean ``-m achievement_tracker tray`` arguments for seamless background self-restart."""
+    args: list[str] = ["-m", "achievement_tracker"]
+    if db_path is not None:
+        args.extend(["--db", str(db_path)])
+    args.extend(["tray", "--port", str(port), "--no-browser", "--wait-port"])
+    if with_connector:
+        args.extend(["--with-connector", "--connector-port", str(connector_port)])
+    if interval != 2.0:
+        args.extend(["--interval", str(interval)])
+    if grace != 10.0:
+        args.extend(["--grace", str(grace)])
+    if no_notify:
+        args.append("--no-notify")
+    if rules is not None:
+        args.extend(["--rules", str(rules)])
+    return args
 
 
 class TrayError(RuntimeError):
@@ -199,12 +263,16 @@ def run_windows_tray(
     *,
     dashboard_url: str,
     icon_path: Path,
-    on_evaluate: Callable[[], str],
+    on_evaluate: Callable[[], str] | None = None,
     on_backup: Callable[[], str],
     on_quit: Callable[[], None],
+    on_restart: Callable[[], None] | None = None,
+    on_wake: Callable[[], None] | None = None,
+    data_dir: Path | None = None,
+    controller: dict[str, Callable[[], None]] | None = None,
     tooltip: str = "Achievement Tracker",
 ) -> None:
-    """Run a native Win32 system tray icon until the user clicks Quit."""
+    """Run a native Win32 system tray icon until the user clicks Quit or restarts."""
     if sys.platform != "win32":
         raise TrayError("Windows system tray is only supported on Windows")
 
@@ -216,8 +284,13 @@ def run_windows_tray(
 
     WM_DESTROY = 0x0002
     WM_COMMAND = 0x0111
+    WM_POWERBROADCAST = 0x0218
+    PBT_APMRESUMESUSPEND = 0x0007
+    PBT_APMRESUMEAUTOMATIC = 0x0012
     WM_USER = 0x0400
     WM_TRAYICON = WM_USER + 20
+    WM_APP_RESTART = WM_USER + 21
+    WM_APP_QUIT = WM_USER + 22
     WM_LBUTTONUP = 0x0202
     WM_LBUTTONDBLCLK = 0x0203
     WM_RBUTTONUP = 0x0205
@@ -237,9 +310,12 @@ def run_windows_tray(
     TPM_RIGHTBUTTON = 0x0002
 
     ID_OPEN = 1001
-    ID_EVALUATE = 1002
+    ID_RESTART = 1005
     ID_BACKUP = 1003
     ID_QUIT = 1004
+
+    WM_TASKBARCREATED = int(user32.RegisterWindowMessageW("TaskbarCreated"))
+    restart_requested = [False]
 
     WNDPROC = ctypes.WINFUNCTYPE(
         ctypes.c_ssize_t, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM
@@ -291,11 +367,15 @@ def run_windows_tray(
     user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
     user32.DefWindowProcW.restype = ctypes.c_ssize_t
 
+    resolved_data_dir = data_dir or icon_path.parent
+    nid_holder: list[NOTIFYICONDATAW | None] = [None]
+
     def _show_menu(hwnd: int) -> None:
         menu = user32.CreatePopupMenu()
         try:
             user32.AppendMenuW(menu, MF_STRING, ID_OPEN, "Open Achievement Tracker")
-            user32.AppendMenuW(menu, MF_STRING, ID_EVALUATE, "Evaluate Layer 1 Rules")
+            if on_restart is not None:
+                user32.AppendMenuW(menu, MF_STRING, ID_RESTART, "Restart Tracker")
             user32.AppendMenuW(menu, MF_STRING, ID_BACKUP, "Create Live Backup")
             user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
             user32.AppendMenuW(menu, MF_STRING, ID_QUIT, "Quit")
@@ -313,10 +393,28 @@ def run_windows_tray(
         from .browser_auth import open_dashboard_window
         from .settings import load_user_settings
 
-        want_app = load_user_settings(icon_path.parent).launch_mode == "app"
+        want_app = load_user_settings(resolved_data_dir).launch_mode == "app"
         open_dashboard_window(dashboard_url, app_window=want_app)
 
     def _wnd_proc(hwnd: int, msg: int, wparam: int, lparam: int) -> int:
+        if WM_TASKBARCREATED and msg == WM_TASKBARCREATED:
+            if nid_holder[0] is not None:
+                shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(nid_holder[0]))
+            return 0
+        if msg == WM_POWERBROADCAST:
+            if wparam in (PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND) and on_wake is not None:
+                try:
+                    on_wake()
+                except Exception:
+                    pass
+            return 1
+        if msg == WM_APP_RESTART:
+            restart_requested[0] = True
+            user32.DestroyWindow(hwnd)
+            return 0
+        if msg == WM_APP_QUIT:
+            user32.DestroyWindow(hwnd)
+            return 0
         if msg == WM_TRAYICON:
             event = lparam & 0xFFFF
             if event in (WM_LBUTTONUP, WM_LBUTTONDBLCLK):
@@ -329,11 +427,9 @@ def run_windows_tray(
             cmd = wparam & 0xFFFF
             if cmd == ID_OPEN:
                 _open_dash()
-            elif cmd == ID_EVALUATE:
-                try:
-                    on_evaluate()
-                except Exception:
-                    pass
+            elif cmd == ID_RESTART:
+                restart_requested[0] = True
+                user32.DestroyWindow(hwnd)
             elif cmd == ID_BACKUP:
                 try:
                     on_backup()
@@ -373,10 +469,15 @@ def run_windows_tray(
     nid.uCallbackMessage = WM_TRAYICON
     nid.hIcon = hicon
     nid.szTip = tooltip[:127]
+    nid_holder[0] = nid
 
     if not shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(nid)):
         user32.DestroyWindow(hwnd)
         raise TrayError("Shell_NotifyIconW(NIM_ADD) failed")
+
+    if controller is not None:
+        controller["request_restart"] = lambda: user32.PostMessageW(hwnd, WM_APP_RESTART, 0, 0)
+        controller["request_quit"] = lambda: user32.PostMessageW(hwnd, WM_APP_QUIT, 0, 0)
 
     msg = wintypes.MSG()
     try:
@@ -388,3 +489,5 @@ def run_windows_tray(
         if hicon:
             user32.DestroyIcon(hicon)
         on_quit()
+        if restart_requested[0] and on_restart is not None:
+            on_restart()

@@ -158,7 +158,7 @@ from .playtime import (
     sync_steam_playtime,
 )
 from .settings import load_user_settings, save_user_settings
-from .tray import TrayError, get_windows_startup, set_windows_startup
+from .tray import TrayError, compute_package_fingerprint, get_windows_startup, set_windows_startup
 from .plugins import (
     BUILTIN_MANIFESTS,
     PluginDisabledError,
@@ -296,6 +296,7 @@ ACTION_ROUTES = frozenset(
         "/api/actions/sync-game-icons",
         "/api/actions/set-game-icon",
         "/api/actions/set-startup",
+        "/api/actions/restart-app",
         "/api/actions/toggle-plugin",
         "/api/actions/merge-games",
         "/api/actions/auto-merge-duplicates",
@@ -499,6 +500,11 @@ class DashboardServer(ThreadingHTTPServer):
         self.provider_factory = provider_factory or default_process_provider
         self.credential_store = credential_store
         self.connector_port: int | None = None
+        self.code_fingerprint: str = compute_package_fingerprint(include_ui=False)
+        self.on_restart_requested: Callable[[], None] | None = None
+
+    def current_build_id(self) -> str:
+        return f"{self.code_fingerprint}:{compute_package_fingerprint(include_ui=True)}"
 
     @property
     def allowed_hosts(self) -> set[str]:
@@ -2178,6 +2184,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 {
                     "status": "ok",
                     "version": __version__,
+                    "build_id": self.server.current_build_id(),
                     "api_version": 1,
                     "mode": "portable" if is_portable() else "installed",
                     "connector_port": self.server.connector_port,
@@ -2354,12 +2361,16 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.OK, {"csrf_token": self.server.csrf_token})
             return
         if route == "/api/summary":
+            build_id = self.server.current_build_id()
             self._api_read(
-                lambda conn, q: build_summary(
-                    conn,
-                    self.server.clock,
-                    cache_dir=self.server.db_path.parent / "cache" / "icons",
-                ),
+                lambda conn, q: {
+                    **build_summary(
+                        conn,
+                        self.server.clock,
+                        cache_dir=self.server.db_path.parent / "cache" / "icons",
+                    ),
+                    "build_id": build_id,
+                },
                 parts.query,
             )
             return
@@ -2498,7 +2509,12 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     cmd = None
             self._send_json(
                 HTTPStatus.OK,
-                {"supported": supported, "enabled": bool(cmd), "command": cmd},
+                {
+                    "supported": supported,
+                    "enabled": bool(cmd),
+                    "command": cmd,
+                    "restart_supported": self.server.on_restart_requested is not None,
+                },
             )
             return
         if route == "/api/watchers":
@@ -3215,6 +3231,19 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     self._send_json(HTTPStatus.OK, {"ok": True, "icon": _local_icon_route(rel)})
                     return
 
+                if route == "/api/actions/restart-app":
+                    cb = self.server.on_restart_requested
+                    if cb is None:
+                        self._send_json(
+                            HTTPStatus.BAD_REQUEST,
+                            {"error": "Background auto-restart is only available when running via the Windows tray launcher."},
+                        )
+                        return
+                    import threading
+
+                    threading.Timer(0.15, cb).start()
+                    self._send_json(HTTPStatus.OK, {"ok": True, "restarting": True})
+                    return
                 if route == "/api/actions/set-startup":
                     if not isinstance(body.get("enabled"), bool):
                         raise ValueError("enabled must be a boolean")

@@ -1197,7 +1197,10 @@
                   <input id="set-discord-app-id" name="discord_app_id" class="input" maxlength="20" placeholder="e.g. 1234567890123456789">
                 </label>
                 <div class="stack sub-form">
-                  <button type="button" id="btn-toggle-startup" class="btn">Start with Windows (System Tray)</button>
+                  <div class="btn-row">
+                    <button type="button" id="btn-toggle-startup" class="btn">Start with Windows (System Tray)</button>
+                    <button type="button" id="btn-restart-app" class="btn hidden">Restart Background App</button>
+                  </div>
                   <p id="startup-status-info" class="muted small"></p>
                 </div>
               </div>

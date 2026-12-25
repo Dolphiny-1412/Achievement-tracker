@@ -12,6 +12,7 @@ import getpass
 import json
 import os
 import sqlite3
+import subprocess
 import sys
 import threading
 import time
@@ -434,12 +435,14 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("tray", help="run dashboard + process monitor silently in the Windows system tray")
     p.add_argument("--port", type=int, default=8765)
     p.add_argument("--no-browser", action="store_true", help="do not open a browser tab on launch")
+    p.add_argument("--browser-tab", action="store_true", help="open in a normal browser tab instead of a standalone app window")
     p.add_argument("--with-connector", action="store_true", help="also run the loopback TCP connector server")
     p.add_argument("--connector-port", type=int, default=8766)
     p.add_argument("--interval", type=float, default=2.0)
     p.add_argument("--grace", type=float, default=10.0)
     p.add_argument("--no-notify", action="store_true", help="disable Windows desktop unlock popup notifications")
     p.add_argument("--rules", type=Path, default=None, help="custom JSON rules file")
+    p.add_argument("--wait-port", action="store_true", help=argparse.SUPPRESS)
 
     p = sub.add_parser("startup", help="manage per-user Start-with-Windows tray login entry (HKCU Run)")
     p.add_argument("startup_action", choices=["status", "enable", "disable"])
@@ -2531,26 +2534,40 @@ def _cmd_startup(args, db_path: Path, _factory) -> int:
 
 
 def _cmd_tray(args, db_path: Path, factory: ProviderFactory) -> int:
+    from .browser_auth import open_dashboard_window
     from .server import make_server
+    from .settings import load_user_settings
+    from .tray import build_restart_tray_args, compute_package_fingerprint
 
     rules = _load_rules_arg(args.rules) if args.rules is not None else None
     open_database(db_path).close()
-    try:
-        server = make_server(db_path, port=args.port)
-    except OSError as exc:
-        if getattr(exc, "winerror", None) == 10048 or exc.errno in (48, 98, 10048):
-            print(
-                f"Achievement Tracker is already running on http://127.0.0.1:{args.port}/ "
-                "(check your Windows System Tray or another terminal window and quit it first, "
-                "or pass --port <number>).",
-                file=sys.stderr,
-            )
-            return 1
-        raise
+
+    # Retry briefly when restarting in-place so the outgoing tray releases the port cleanly
+    server = None
+    deadline = time.monotonic() + (8.0 if getattr(args, "wait_port", False) else 0.0)
+    while True:
+        try:
+            server = make_server(db_path, port=args.port)
+            break
+        except OSError as exc:
+            if getattr(exc, "winerror", None) == 10048 or exc.errno in (48, 98, 10048):
+                if time.monotonic() < deadline:
+                    time.sleep(0.15)
+                    continue
+                print(
+                    f"Achievement Tracker is already running on http://127.0.0.1:{args.port}/ "
+                    "(check your Windows System Tray or another terminal window and quit it first, "
+                    "or pass --port <number>).",
+                    file=sys.stderr,
+                )
+                return 1
+            raise
+
     port = server.server_address[1]
     url = f"http://127.0.0.1:{port}/"
     stop = threading.Event()
     provider = factory()
+    tray_ctrl: dict[str, Callable[[], None]] = {}
 
     server_thread = threading.Thread(
         target=server.serve_forever, kwargs={"poll_interval": 0.5}, name="dashboard", daemon=True
@@ -2592,23 +2609,53 @@ def _cmd_tray(args, db_path: Path, factory: ProviderFactory) -> int:
         )
 
     if not args.no_browser:
-        import webbrowser
+        want_app = (not getattr(args, "browser_tab", False)) and (
+            load_user_settings(db_path.parent).launch_mode == "app"
+        )
+        open_dashboard_window(url, app_window=want_app)
 
-        webbrowser.open(url)
+    def _request_restart() -> None:
+        fn = tray_ctrl.get("request_restart")
+        if fn is not None:
+            fn()
 
-    def _on_eval() -> str:
-        c = open_database(db_path)
-        try:
-            res = evaluate_database(c, rules)
-        finally:
-            c.close()
-        return f"evaluated: {len(res)} new"
+    server.on_restart_requested = _request_restart
+
+    # Automatic background self-reload whenever package code updates on disk (zero manual restarts!)
+    initial_code_fp = compute_package_fingerprint(include_ui=False)
+    if "PYTEST_CURRENT_TEST" not in os.environ:
+        def _auto_reload_loop() -> None:
+            pending_fp: str | None = None
+            pending_since = 0.0
+            while not stop.wait(3.0):
+                cur_fp = compute_package_fingerprint(include_ui=False)
+                if cur_fp == initial_code_fp or cur_fp == "unknown":
+                    pending_fp = None
+                    continue
+                if cur_fp != pending_fp:
+                    pending_fp = cur_fp
+                    pending_since = time.monotonic()
+                    continue
+                # Wait until multi-file updates settle for >= 1.5s before restarting
+                if time.monotonic() - pending_since >= 1.5:
+                    _request_restart()
+                    return
+
+        threading.Thread(target=_auto_reload_loop, name="auto-reload", daemon=True).start()
 
     def _on_backup() -> str:
         stamp = utc_now().strftime("%Y%m%d-%H%M%S")
         dest = db_path.parent / "backups" / f"tracker-{stamp}.db"
         backup_database(db_path, dest)
         return str(dest)
+
+    def _on_wake() -> None:
+        # Touch DB cleanly on Windows resume so WAL/sessions recover right away
+        try:
+            c = open_database(db_path)
+            c.close()
+        except Exception:
+            pass
 
     def _on_quit() -> None:
         stop.set()
@@ -2624,12 +2671,45 @@ def _cmd_tray(args, db_path: Path, factory: ProviderFactory) -> int:
         monitor_thread.join(timeout=3)
         server_thread.join(timeout=3)
 
+    def _on_restart() -> None:
+        exe = Path(sys.executable)
+        pyw = exe.with_name("pythonw.exe")
+        launcher = str(pyw if pyw.is_file() else exe)
+        restart_args = build_restart_tray_args(
+            db_path=db_path if getattr(args, "db", None) else None,
+            port=port,
+            with_connector=bool(args.with_connector),
+            connector_port=int(args.connector_port),
+            interval=float(args.interval),
+            grace=float(args.grace),
+            no_notify=bool(args.no_notify),
+            rules=args.rules,
+        )
+        flags = 0
+        if sys.platform == "win32":
+            flags = (
+                getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+                | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+                | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+            )
+        try:
+            subprocess.Popen(
+                [launcher, *restart_args],
+                close_fds=True,
+                creationflags=flags,
+            )
+        except OSError:
+            pass
+
     run_windows_tray(
         dashboard_url=url,
         icon_path=db_path.parent / "cache" / "tray.ico",
-        on_evaluate=_on_eval,
+        data_dir=db_path.parent,
         on_backup=_on_backup,
         on_quit=_on_quit,
+        on_restart=_on_restart,
+        on_wake=_on_wake,
+        controller=tray_ctrl,
         tooltip=f"Achievement Tracker (127.0.0.1:{port})",
     )
     return 0

@@ -272,3 +272,72 @@ def test_gog_local_readonly_import_cli_and_api(tmp_path: Path, capsys) -> None:
         srv.shutdown()
         srv.server_close()
         t.join(timeout=3)
+
+
+def test_tray_auto_reload_fingerprint_and_restart_api(tmp_path: Path) -> None:
+    from achievement_tracker.tray import build_restart_tray_args, compute_package_fingerprint
+
+    # Fingerprint changes when a .py file changes
+    pkg = tmp_path / "fakepkg"
+    (pkg / "ui").mkdir(parents=True)
+    py_file = pkg / "mod.py"
+    ui_file = pkg / "ui" / "app.js"
+    py_file.write_text("x = 1\n", encoding="utf-8")
+    ui_file.write_text("console.log(1);\n", encoding="utf-8")
+
+    fp_code_1 = compute_package_fingerprint(pkg, include_ui=False)
+    fp_ui_1 = compute_package_fingerprint(pkg, include_ui=True)
+    ui_file.write_text("console.log(222);\n", encoding="utf-8")
+    assert compute_package_fingerprint(pkg, include_ui=False) == fp_code_1
+    assert compute_package_fingerprint(pkg, include_ui=True) != fp_ui_1
+
+    py_file.write_text("x = 9999\n", encoding="utf-8")
+    assert compute_package_fingerprint(pkg, include_ui=False) != fp_code_1
+
+    # Restart argv always sets --no-browser and --wait-port cleanly
+    rargs = build_restart_tray_args(port=8799, with_connector=True, connector_port=8800)
+    assert "--no-browser" in rargs and "--wait-port" in rargs
+    assert "--with-connector" in rargs and "8799" in rargs
+
+    # Server exposes build_id and CSRF-protected /api/actions/restart-app
+    db_path = tmp_path / "tracker.db"
+    open_database(db_path).close()
+    srv = make_server(db_path, port=0)
+    restarted = threading.Event()
+    srv.on_restart_requested = restarted.set
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    t.start()
+    try:
+        c = HTTPConnection("127.0.0.1", port, timeout=5)
+        c.request("GET", "/api/v1/health", headers={"Host": f"127.0.0.1:{port}"})
+        h = json.loads(c.getresponse().read())
+        assert isinstance(h.get("build_id"), str) and ":" in h["build_id"]
+
+        c.request("GET", "/api/startup-status", headers={"Host": f"127.0.0.1:{port}"})
+        st = json.loads(c.getresponse().read())
+        assert st["restart_supported"] is True
+
+        c.request("GET", "/api/csrf", headers={"Host": f"127.0.0.1:{port}"})
+        csrf = json.loads(c.getresponse().read())["csrf_token"]
+        body = b"{}"
+        c.request(
+            "POST",
+            "/api/actions/restart-app",
+            body=body,
+            headers={
+                "Host": f"127.0.0.1:{port}",
+                "Origin": f"http://127.0.0.1:{port}",
+                "Content-Type": "application/json",
+                "X-CSRF-Token": csrf,
+                "Content-Length": str(len(body)),
+            },
+        )
+        resp = c.getresponse()
+        assert resp.status == 200
+        assert json.loads(resp.read())["restarting"] is True
+        assert restarted.wait(timeout=2.0)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        t.join(timeout=3)

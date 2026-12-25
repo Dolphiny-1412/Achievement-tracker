@@ -122,6 +122,9 @@ const state = {
   timelineGrade: "all",
   timelineGame: "all",
   customSounds: { unlock: false, platinum: false },
+  buildId: null,
+  reloadPending: false,
+  restarting: false,
   achGameFilter: "all",
   achPlatformFilter: "all",
   achSourceFilter: "all",
@@ -3098,10 +3101,14 @@ async function loadUserSettings({ applySort = false } = {}) {
 
 async function loadStartupStatus() {
   const btn = document.getElementById("btn-toggle-startup");
+  const restartBtn = document.getElementById("btn-restart-app");
   const info = document.getElementById("startup-status-info");
   if (!btn) return;
   try {
     const data = await getJson("/api/startup-status");
+    if (restartBtn) {
+      restartBtn.classList.toggle("hidden", !Boolean(data.restart_supported));
+    }
     state.startupSupported = Boolean(data.supported);
     state.startupEnabled = Boolean(data.enabled);
     if (!state.startupSupported) {
@@ -4186,6 +4193,32 @@ async function refresh({ forceAchievements = false } = {}) {
       getJson("/api/summary"),
       getJson(`/api/sessions?days=${STRIP_DAYS + 1}`),
     ]);
+    if (summary && summary.build_id) {
+      if (state.buildId && state.buildId !== summary.build_id) {
+        const modal = document.getElementById("ach-modal");
+        const modalOpen = Boolean(modal && !modal.classList.contains("hidden"));
+        const activeTag = document.activeElement ? document.activeElement.tagName : "";
+        const isTyping = activeTag === "INPUT" || activeTag === "TEXTAREA";
+        if (!modalOpen && !isTyping) {
+          showToast("Tracker updated — refreshing automatically...", true);
+          window.setTimeout(() => window.location.reload(), 450);
+          return;
+        }
+        state.reloadPending = true;
+      } else {
+        state.buildId = summary.build_id;
+      }
+    }
+    if (state.reloadPending) {
+      const modal = document.getElementById("ach-modal");
+      const modalOpen = Boolean(modal && !modal.classList.contains("hidden"));
+      const activeTag = document.activeElement ? document.activeElement.tagName : "";
+      const isTyping = activeTag === "INPUT" || activeTag === "TEXTAREA";
+      if (!modalOpen && !isTyping) {
+        window.location.reload();
+        return;
+      }
+    }
     const prevUnlocks = state.lastUnlockCount;
     const curUnlocks = summary.total_unlocks || 0;
     const unlocksChanged = curUnlocks !== prevUnlocks;
@@ -4995,6 +5028,41 @@ function wireEvents() {
       showToast(err.message, false);
     }
   });
+  const btnRestartApp = document.getElementById("btn-restart-app");
+  if (btnRestartApp) {
+    btnRestartApp.addEventListener("click", async () => {
+      btnRestartApp.disabled = true;
+      btnRestartApp.textContent = "Restarting...";
+      state.restarting = true;
+      showToast("Restarting background tracker — reconnecting automatically...", true);
+      try {
+        await postAction("/api/actions/restart-app", {});
+      } catch (_err) {
+        // Expected if socket closes mid-response
+      }
+      // Wait up to 10s for the fresh background process to bind and respond, then reload
+      const started = Date.now();
+      const pollBack = async () => {
+        try {
+          const resp = await fetch("/api/v1/health", { cache: "no-store" });
+          if (resp.ok) {
+            window.location.reload();
+            return;
+          }
+        } catch (_e) {}
+        if (Date.now() - started < 10000) {
+          window.setTimeout(pollBack, 350);
+        } else {
+          state.restarting = false;
+          btnRestartApp.disabled = false;
+          btnRestartApp.textContent = "Restart Background App";
+          showToast("Background tracker took longer than expected — refresh the page to reconnect.", false);
+        }
+      };
+      window.setTimeout(pollBack, 650);
+    });
+  }
+
   document.getElementById("btn-toggle-startup").addEventListener("click", async (e) => {
     const btn = e.currentTarget;
     btn.disabled = true;
