@@ -2574,20 +2574,27 @@ def _cmd_tray(args, db_path: Path, factory: ProviderFactory) -> int:
     )
     server_thread.start()
 
-    monitor_thread = threading.Thread(
-        target=run_monitor,
-        args=(db_path, provider),
-        kwargs={
-            "interval": args.interval,
-            "grace": args.grace,
-            "stop": stop,
-            "rules": rules,
-            "enable_notifications": not args.no_notify,
-        },
-        name="monitor",
-        daemon=True,
-    )
-    monitor_thread.start()
+    monitor_holder: list[threading.Thread] = []
+
+    def _start_monitor_thread() -> threading.Thread:
+        t = threading.Thread(
+            target=run_monitor,
+            args=(db_path, provider),
+            kwargs={
+                "interval": args.interval,
+                "grace": args.grace,
+                "stop": stop,
+                "rules": rules,
+                "enable_notifications": not args.no_notify,
+            },
+            name="monitor",
+            daemon=True,
+        )
+        t.start()
+        monitor_holder[:] = [t]
+        return t
+
+    monitor_thread = _start_monitor_thread()
 
     connector_srv = None
     connector_thread = None
@@ -2621,13 +2628,26 @@ def _cmd_tray(args, db_path: Path, factory: ProviderFactory) -> int:
 
     server.on_restart_requested = _request_restart
 
-    # Automatic background self-reload whenever package code updates on disk (zero manual restarts!)
+    # Self-healing watchdog + automatic background self-reload whenever package code updates on disk
     initial_code_fp = compute_package_fingerprint(include_ui=False)
     if "PYTEST_CURRENT_TEST" not in os.environ:
         def _auto_reload_loop() -> None:
             pending_fp: str | None = None
             pending_since = 0.0
             while not stop.wait(3.0):
+                # 1. Self-heal if monitor or dashboard thread ever stopped unexpectedly
+                if not stop.is_set():
+                    if not server_thread.is_alive():
+                        _request_restart()
+                        return
+                    cur_mon = monitor_holder[0] if monitor_holder else None
+                    if cur_mon is None or not cur_mon.is_alive():
+                        try:
+                            _start_monitor_thread()
+                        except Exception:
+                            _request_restart()
+                            return
+                # 2. Hot-reload cleanly whenever installed code updates on disk
                 cur_fp = compute_package_fingerprint(include_ui=False)
                 if cur_fp == initial_code_fp or cur_fp == "unknown":
                     pending_fp = None
@@ -2650,12 +2670,18 @@ def _cmd_tray(args, db_path: Path, factory: ProviderFactory) -> int:
         return str(dest)
 
     def _on_wake() -> None:
-        # Touch DB cleanly on Windows resume so WAL/sessions recover right away
+        # Touch DB cleanly on Windows resume and ensure monitor thread is alive
         try:
             c = open_database(db_path)
             c.close()
         except Exception:
             pass
+        cur_mon = monitor_holder[0] if monitor_holder else None
+        if not stop.is_set() and (cur_mon is None or not cur_mon.is_alive()):
+            try:
+                _start_monitor_thread()
+            except Exception:
+                pass
 
     def _on_quit() -> None:
         stop.set()
@@ -2668,7 +2694,8 @@ def _cmd_tray(args, db_path: Path, factory: ProviderFactory) -> int:
             handshake_path.unlink(missing_ok=True)
         if connector_thread is not None:
             connector_thread.join(timeout=3)
-        monitor_thread.join(timeout=3)
+        cur_mon = monitor_holder[0] if monitor_holder else monitor_thread
+        cur_mon.join(timeout=3)
         server_thread.join(timeout=3)
 
     def _on_restart() -> None:
