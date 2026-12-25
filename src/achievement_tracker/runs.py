@@ -147,6 +147,45 @@ def delete_game_run(conn: sqlite3.Connection, run_id: int) -> dict[str, Any]:
     return {"id": int(row["id"]), "game_id": int(row["game_id"]), "name": str(row["name"])}
 
 
+def _maybe_award_run_platinum(
+    conn: sqlite3.Connection, run_id: int, gid: int, now_iso: str
+) -> dict[str, Any] | None:
+    """Auto-award the game's Platinum inside a Replay Run once all Base Game non-Platinums are re-earned."""
+    unified = load_deduplicated_achievements(conn, game_id=gid)
+    run_done = {
+        int(x[0])
+        for x in conn.execute(
+            "SELECT achievement_id FROM game_run_unlocks WHERE run_id = ?",
+            (run_id,),
+        )
+    }
+    platinums = [x for x in unified if str(x.get("grade") or "").lower() == "platinum"]
+    non_plats = [
+        x
+        for x in unified
+        if str(x.get("grade") or "").lower() != "platinum" and not bool(x.get("is_dlc"))
+    ]
+    if (
+        platinums
+        and len(non_plats) >= 1
+        and all(int(x["achievement_id"]) in run_done for x in non_plats)
+    ):
+        for p in platinums:
+            pid = int(p["achievement_id"])
+            if pid not in run_done:
+                conn.execute(
+                    "INSERT OR IGNORE INTO game_run_unlocks (run_id, achievement_id, unlocked_at) VALUES (?, ?, ?)",
+                    (run_id, pid, now_iso),
+                )
+                return {
+                    "achievement_id": pid,
+                    "title": str(p.get("title") or "Platinum"),
+                    "description": p.get("description"),
+                    "grade": "platinum",
+                }
+    return None
+
+
 def toggle_run_unlock(
     conn: sqlite3.Connection,
     run_id: int,
@@ -178,39 +217,7 @@ def toggle_run_unlock(
                 "INSERT OR IGNORE INTO game_run_unlocks (run_id, achievement_id, unlocked_at) VALUES (?, ?, ?)",
                 (run_id, achievement_id, now_iso),
             )
-            # Auto-award the game's Platinum inside this replay run when all Base Game non-Platinums are re-earned!
-            unified = load_deduplicated_achievements(conn, game_id=gid)
-            run_done = {
-                int(x[0])
-                for x in conn.execute(
-                    "SELECT achievement_id FROM game_run_unlocks WHERE run_id = ?",
-                    (run_id,),
-                )
-            }
-            platinums = [x for x in unified if str(x.get("grade") or "").lower() == "platinum"]
-            non_plats = [
-                x
-                for x in unified
-                if str(x.get("grade") or "").lower() != "platinum" and not bool(x.get("is_dlc"))
-            ]
-            if (
-                platinums
-                and len(non_plats) >= 1
-                and all(int(x["achievement_id"]) in run_done for x in non_plats)
-            ):
-                for p in platinums:
-                    pid = int(p["achievement_id"])
-                    if pid not in run_done:
-                        conn.execute(
-                            "INSERT OR IGNORE INTO game_run_unlocks (run_id, achievement_id, unlocked_at) VALUES (?, ?, ?)",
-                            (run_id, pid, now_iso),
-                        )
-                        platinum_awarded = {
-                            "achievement_id": pid,
-                            "title": str(p.get("title") or "Platinum"),
-                            "description": p.get("description"),
-                            "grade": "platinum",
-                        }
+            platinum_awarded = _maybe_award_run_platinum(conn, run_id, gid, now_iso)
         else:
             conn.execute(
                 "DELETE FROM game_run_unlocks WHERE run_id = ? AND achievement_id = ?",
@@ -235,16 +242,35 @@ def toggle_run_unlock(
     }
 
 
+# Tracks keys observed as FALSE/absent inside a save file AFTER a Replay Run began,
+# so loading & re-saving an original 100% save never spills old flags into the run,
+# while starting a fresh save (flags absent -> later earned) still auto-unlocks live!
+_RUN_OBSERVED_RESET_KEYS: dict[int, set[str]] = {}
+
+
 def record_active_run_unlocks_by_keys(
     conn: sqlite3.Connection,
     game_id: int,
     unlocked_keys_with_times: Sequence[tuple[str, str | None]],
     *,
+    has_per_item_timestamps: bool = True,
+    allow_preexisting: bool = False,
+    observed_all_keys: Sequence[str] | None = None,
     clock: Clock = utc_now,
 ) -> int:
-    """Auto-record achievements unlocked in a fresh local save into the game's active Replay Run."""
-    if not unlocked_keys_with_times:
-        return 0
+    """Auto-record fresh post-run unlocks into the game's active Replay Run.
+
+    Safeguard against original save files:
+    * When ``has_per_item_timestamps=True`` (e.g. ``achievements.json``/``.ini``),
+      only entries whose own unlock timestamp is ``>= run.started_at`` are counted.
+    * When ``has_per_item_timestamps=False`` (boolean save files like Elden Ring,
+      Stardew Valley, Cuphead, Print I Love U whose timestamp is the file's mtime),
+      any achievement that was already permanently unlocked before ``run.started_at``
+      is **ignored** unless it was first observed locked/absent during the run (e.g.
+      on a fresh save slot) and then flipped to achieved afterwards.
+    * When ``allow_preexisting=True`` (live visual Screen Watcher event), any
+      currently observed unlock is mirrored immediately into the active Replay Run.
+    """
     rrow = conn.execute(
         "SELECT id, started_at FROM game_runs WHERE game_id = ? AND active = 1 ORDER BY id DESC LIMIT 1",
         (game_id,),
@@ -254,17 +280,61 @@ def record_active_run_unlocks_by_keys(
     run_id = int(rrow["id"])
     started_at = str(rrow["started_at"])
     now_iso = to_iso(clock())
-    by_key = {
-        str(r["key"]).casefold(): int(r["id"])
-        for r in conn.execute("SELECT id, key FROM achievements WHERE game_id = ?", (game_id,))
-    }
+
+    by_key: dict[str, int] = {}
+    for r in conn.execute(
+        """
+        SELECT id, key FROM achievements
+        WHERE game_id = ?
+        ORDER BY CASE source WHEN 'platform_import' THEN 0 WHEN 'emulator' THEN 1 ELSE 2 END, id
+        """,
+        (game_id,),
+    ):
+        k_low = str(r["key"]).casefold()
+        if k_low not in by_key:
+            by_key[k_low] = int(r["id"])
+
+    # Determine keys that were ALREADY permanently unlocked before this Replay Run began
+    preexisting_keys: set[str] = set()
+    if not has_per_item_timestamps and not allow_preexisting:
+        for pr in conn.execute(
+            """
+            SELECT DISTINCT lower(a.key) AS k
+            FROM achievements a
+            JOIN achievement_unlocks u ON u.achievement_id = a.id
+            WHERE a.game_id = ?
+              AND (u.unlocked_at < ? OR u.recorded_at < ?)
+            """,
+            (game_id, started_at, started_at),
+        ):
+            preexisting_keys.add(str(pr["k"]))
+
+        # Record any keys currently NOT achieved in this save scan as reset/fresh for this run
+        unlocked_now = {k.casefold() for k, _ in unlocked_keys_with_times}
+        universe = (
+            {k.casefold() for k in observed_all_keys}
+            if observed_all_keys is not None
+            else set(by_key.keys())
+        )
+        reset_bucket = _RUN_OBSERVED_RESET_KEYS.setdefault(run_id, set())
+        for missing_k in universe - unlocked_now:
+            reset_bucket.add(missing_k)
+
+    if not unlocked_keys_with_times:
+        return 0
+
     added = 0
+    reset_bucket = _RUN_OBSERVED_RESET_KEYS.get(run_id, set())
     with transaction(conn):
         for raw_key, ts_iso in unlocked_keys_with_times:
-            # Only auto-count unlocks whose timestamp is at/after the run started (prevents old saves re-triggering)
-            if ts_iso is None or ts_iso < started_at:
-                continue
-            aid = by_key.get(raw_key.casefold())
+            k_low = raw_key.casefold()
+            if not allow_preexisting:
+                if ts_iso is None or ts_iso < started_at:
+                    continue
+                if not has_per_item_timestamps and k_low in preexisting_keys and k_low not in reset_bucket:
+                    # Safeguard: pre-existing flag from original save file (never seen reset in this run)
+                    continue
+            aid = by_key.get(k_low)
             if aid is None:
                 continue
             cur = conn.execute(
@@ -273,4 +343,6 @@ def record_active_run_unlocks_by_keys(
             )
             if cur.rowcount == 1:
                 added += 1
+        if added > 0:
+            _maybe_award_run_platinum(conn, run_id, game_id, now_iso)
     return added

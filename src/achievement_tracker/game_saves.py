@@ -241,8 +241,13 @@ def _enrich_and_record(
             for it in enriched
             if it.achieved
         ]
-        if fresh:
-            record_active_run_unlocks_by_keys(conn, game_id, fresh, clock=clock)
+        record_active_run_unlocks_by_keys(
+            conn,
+            game_id,
+            fresh,
+            has_per_item_timestamps=False,
+            clock=clock,
+        )
     except sqlite3.Error:
         pass
     sync_derived_platinums(conn, clock=clock)

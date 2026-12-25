@@ -240,3 +240,78 @@ def test_custom_visual_rules_crud_and_server_api(tmp_path: Path) -> None:
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_replay_run_old_save_safeguard_and_screen_watcher_reunlock(tmp_path: Path) -> None:
+    from achievement_tracker.runs import (
+        list_game_runs,
+        record_active_run_unlocks_by_keys,
+        start_game_run,
+    )
+
+    conn = open_database(tmp_path / "tracker.db")
+    try:
+        gid = add_game(conn, "God of War Ragnarok")
+        t_old = lambda: datetime(2026, 5, 1, 10, 0, tzinfo=timezone.utc)
+        t_run = lambda: datetime(2026, 6, 1, 10, 0, tzinfo=timezone.utc)
+        t_later = lambda: datetime(2026, 6, 1, 10, 30, tzinfo=timezone.utc)
+
+        # Permanently earn 100% (including Platinum) BEFORE starting Replay Run
+        record_imported_achievements(
+            conn,
+            game_id=gid,
+            source="platform_import",
+            origin="platform_import",
+            verification_level="platform_verified",
+            adapter_id="psn",
+            items=[
+                ImportedAchievement(key="BOSS_1", title="The Bear and the Wolf", description=None, achieved=True, unlocked_at=t_old(), grade="gold"),
+                ImportedAchievement(key="PLAT", title="The Bear and the Wolf Platinum", description=None, achieved=True, unlocked_at=t_old(), grade="platinum"),
+            ],
+            clock=t_old,
+        )
+
+        # Start a fresh Replay Run at t_run
+        run = start_game_run(conn, gid, name="NG+ Run", clock=t_run)
+        assert run.unlocked_ids == ()
+
+        # 1. Safeguard: re-saving original 100% boolean save at t_later MUST NOT spill old flags into Replay Run!
+        spilled = record_active_run_unlocks_by_keys(
+            conn,
+            gid,
+            [("BOSS_1", "2026-06-01T10:30:00.000Z")],
+            has_per_item_timestamps=False,
+            clock=t_later,
+        )
+        assert spilled == 0
+        assert list_game_runs(conn, gid)[0].unlocked_ids == ()
+
+        # 2. Fresh save observed empty first (flag absent -> reset), then earned later -> DOES unlock + auto-Platinum!
+        assert record_active_run_unlocks_by_keys(
+            conn,
+            gid,
+            [],
+            has_per_item_timestamps=False,
+            clock=t_later,
+        ) == 0
+        fresh_added = record_active_run_unlocks_by_keys(
+            conn,
+            gid,
+            [("BOSS_1", "2026-06-01T10:35:00.000Z")],
+            has_per_item_timestamps=False,
+            clock=t_later,
+        )
+        assert fresh_added == 1
+        # BOSS_1 + auto-awarded Replay Platinum!
+        assert len(list_game_runs(conn, gid)[0].unlocked_ids) == 2
+
+        # 3. Screen Watcher on a 100% Platinum game with a new Replay Run DOES re-unlock live via OCR!
+        run2 = start_game_run(conn, gid, name="Remote Play Run", clock=t_later)
+        assert run2.unlocked_ids == ()
+        worker = _FakeOcrWorker([{"top_right": "Trophy Earned: The Bear and the Wolf"}])
+        watcher = LiveScreenWatcher(data_dir=tmp_path, worker=worker, poll_interval_seconds=0.0)
+        hits = watcher.poll(conn, active_game_ids=[gid], enabled=True, clock=t_later)
+        assert len(hits) == 1
+        assert len(list_game_runs(conn, gid)[0].unlocked_ids) == 2  # BOSS_1 + auto-Platinum
+    finally:
+        conn.close()

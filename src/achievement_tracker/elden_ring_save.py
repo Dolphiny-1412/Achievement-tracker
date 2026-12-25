@@ -686,7 +686,7 @@ def sync_elden_ring_saves(
                     """,
                     (it.progress_current, it.progress_current, it.progress_target, it.progress_unit, gid, it.key.upper()),
                 )
-        # Mirror fresh post-run unlocks into active Replay Runs if any
+        # Mirror fresh post-run unlocks into active Replay Runs (safeguarded against old saves)
         try:
             from .runs import record_active_run_unlocks_by_keys
 
@@ -695,8 +695,13 @@ def sync_elden_ring_saves(
                 for it in active_items
                 if it.achieved
             ]
-            if fresh:
-                record_active_run_unlocks_by_keys(conn, gid, fresh, clock=clock)
+            record_active_run_unlocks_by_keys(
+                conn,
+                gid,
+                fresh,
+                has_per_item_timestamps=False,
+                clock=clock,
+            )
         except sqlite3.Error:
             pass
         sync_derived_platinums(conn, clock=clock)

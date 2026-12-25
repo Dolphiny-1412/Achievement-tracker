@@ -34,7 +34,8 @@ from typing import Any, Mapping, Sequence
 from .dedup import normalize_achievement_title
 from .plugins import ImportedAchievement
 from .registry import canonical_title_key, find_game_loose
-from .timeutil import Clock, utc_now
+from .runs import record_active_run_unlocks_by_keys
+from .timeutil import Clock, to_iso, utc_now
 from .unlocks import record_imported_achievements, sync_derived_platinums
 
 VISUAL_RULES_FILENAME = "visual_rules.json"
@@ -801,7 +802,30 @@ class LiveScreenWatcher:
             if any(r.zone in ("center", "any") for r in rules):
                 need_center = True
 
-            # Locked achievements for this game (skip keys already unlocked under any source)
+            # Check if this game has an active Replay Run — if so, also watch achievements
+            # not yet re-earned in that Replay Run (even if permanently unlocked!)
+            active_run_row = conn.execute(
+                "SELECT id FROM game_runs WHERE game_id = ? AND active = 1 ORDER BY id DESC LIMIT 1",
+                (gid,),
+            ).fetchone()
+            active_run_id = int(active_run_row["id"]) if active_run_row is not None else None
+            run_unlocked_keys: set[str] = set()
+            run_unlocked_titles: set[str] = set()
+            if active_run_id is not None:
+                for rr in conn.execute(
+                    """
+                    SELECT a.key, a.title
+                    FROM achievements a
+                    JOIN game_run_unlocks ru ON ru.achievement_id = a.id
+                    WHERE ru.run_id = ?
+                    """,
+                    (active_run_id,),
+                ):
+                    run_unlocked_keys.add(str(rr["key"]).casefold())
+                    if rr["title"]:
+                        run_unlocked_titles.add(normalize_achievement_title(str(rr["title"])))
+
+            # Locked achievements for this game (permanently locked, OR locked in the active Replay Run)
             unlocked_keys: set[str] = set()
             unlocked_titles: set[str] = set()
             for ur in conn.execute(
@@ -831,7 +855,15 @@ class LiveScreenWatcher:
             ):
                 k_low = str(ar["key"]).casefold()
                 nt = normalize_achievement_title(str(ar["title"] or ""))
-                if k_low in unlocked_keys or (nt and nt in unlocked_titles) or k_low in seen_lk:
+                if k_low in seen_lk:
+                    continue
+                perm_done = k_low in unlocked_keys or (bool(nt) and nt in unlocked_titles)
+                run_done = (
+                    active_run_id is None
+                    or k_low in run_unlocked_keys
+                    or (bool(nt) and nt in run_unlocked_titles)
+                )
+                if perm_done and run_done:
                     continue
                 seen_lk.add(k_low)
                 locked.append(dict(ar))
@@ -963,14 +995,24 @@ class LiveScreenWatcher:
                 adapter_id="screen_watcher",
                 clock=clock,
             )
+            run_added = record_active_run_unlocks_by_keys(
+                conn,
+                gid,
+                [(it.key, to_iso(now_dt)) for it in items],
+                has_per_item_timestamps=True,
+                allow_preexisting=True,
+                clock=clock,
+            )
+            total_new = summary.newly_unlocked + (run_added if summary.newly_unlocked == 0 else 0)
             if summary.newly_unlocked > 0:
                 sync_derived_platinums(conn, game_id=gid, clock=clock)
+            if total_new > 0:
                 self.suppress_briefly(6.0)
                 hits.append(
                     ScreenWatchHit(
                         game_id=gid,
                         game_name=gname,
-                        newly_unlocked=summary.newly_unlocked,
+                        newly_unlocked=total_new,
                         matched_titles=tuple(it.title for it in items),
                     )
                 )
