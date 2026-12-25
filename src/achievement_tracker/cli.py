@@ -1270,6 +1270,13 @@ def run_monitor(
     conn = open_database(db_path)
     notify_cursor = to_iso(utc_now() - timedelta(milliseconds=1))
     discord_state: dict[str, Any] = {"client": None, "next_check": 0.0}
+    screen_watcher = None
+    screen_cfg_checked_at = 0.0
+    screen_watcher_on = False
+    if not once and enable_watchers and "PYTEST_CURRENT_TEST" not in os.environ:
+        from .screen_watcher import LiveScreenWatcher
+
+        screen_watcher = LiveScreenWatcher(data_dir=db_path.parent)
     bg_thread: threading.Thread | None = None
     if not once and enable_watchers and "PYTEST_CURRENT_TEST" not in os.environ:
         bg_thread = threading.Thread(
@@ -1372,6 +1379,29 @@ def run_monitor(
                         )
                 except Exception as exc:
                     print(f"warning: watcher poll error: {exc}", file=sys.stderr, flush=True)
+            if screen_watcher is not None and not poll_result.error:
+                try:
+                    now_m = time.monotonic()
+                    if now_m - screen_cfg_checked_at >= 4.0:
+                        from .settings import load_user_settings
+
+                        screen_watcher_on = bool(
+                            load_user_settings(db_path.parent).screen_watcher_enabled
+                        )
+                        screen_cfg_checked_at = now_m
+                    for shit in screen_watcher.poll(
+                        conn,
+                        active_game_ids=list(tracker.active_sessions.keys()),
+                        enabled=screen_watcher_on,
+                    ):
+                        watcher_got_new = True
+                        print(
+                            f"live unlock [screen_watcher] {shit.game_name}: "
+                            f"{shit.newly_unlocked} new achievement(s)",
+                            flush=True,
+                        )
+                except Exception as exc:
+                    print(f"warning: screen watcher error: {exc}", file=sys.stderr, flush=True)
             if watcher_got_new:
                 from .unlocks import sync_derived_platinums
 
@@ -1388,12 +1418,14 @@ def run_monitor(
                     print(f"warning: exit sync error: {exc}", file=sys.stderr, flush=True)
             if active_notifier is not None and not poll_result.error:
                 try:
-                    _, notify_cursor = dispatch_unlock_notifications(
+                    notified_n, notify_cursor = dispatch_unlock_notifications(
                         conn,
                         since_iso=notify_cursor,
                         notifier=active_notifier,
                         cache_root=cache_root,
                     )
+                    if notified_n > 0 and screen_watcher is not None:
+                        screen_watcher.suppress_briefly(6.0)
                 except Exception as exc:
                     print(f"warning: notification dispatch error: {exc}", file=sys.stderr, flush=True)
             if not once and "PYTEST_CURRENT_TEST" not in os.environ:
@@ -1404,6 +1436,11 @@ def run_monitor(
             if once or stop.wait(interval):
                 break
     finally:
+        if screen_watcher is not None:
+            try:
+                screen_watcher.stop()
+            except Exception:
+                pass
         if discord_state.get("client") is not None:
             try:
                 discord_state["client"].close()

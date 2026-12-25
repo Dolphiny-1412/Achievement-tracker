@@ -158,6 +158,12 @@ from .playtime import (
     sync_steam_playtime,
 )
 from .settings import load_user_settings, save_user_settings
+from .screen_watcher import (
+    add_custom_visual_rule,
+    list_all_visual_rules,
+    remove_custom_visual_rule,
+    test_windows_ocr_now,
+)
 from .tray import TrayError, compute_package_fingerprint, get_windows_startup, set_windows_startup
 from .plugins import (
     BUILTIN_MANIFESTS,
@@ -297,6 +303,9 @@ ACTION_ROUTES = frozenset(
         "/api/actions/set-game-icon",
         "/api/actions/set-startup",
         "/api/actions/restart-app",
+        "/api/actions/test-screen-ocr",
+        "/api/actions/add-visual-rule",
+        "/api/actions/remove-visual-rule",
         "/api/actions/toggle-plugin",
         "/api/actions/merge-games",
         "/api/actions/auto-merge-duplicates",
@@ -2499,6 +2508,19 @@ class DashboardHandler(BaseHTTPRequestHandler):
         if route == "/api/settings":
             self._send_json(HTTPStatus.OK, load_user_settings(self.server.db_path.parent).to_dict())
             return
+        if route == "/api/screen-watcher":
+            data_dir = self.server.db_path.parent
+            us = load_user_settings(data_dir)
+            rules = [r.to_dict() for r in list_all_visual_rules(data_dir)]
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "enabled": bool(us.screen_watcher_enabled),
+                    "supported": sys.platform == "win32",
+                    "rules": rules,
+                },
+            )
+            return
         if route == "/api/startup-status":
             supported = sys.platform == "win32"
             cmd = None
@@ -3231,6 +3253,45 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     self._send_json(HTTPStatus.OK, {"ok": True, "icon": _local_icon_route(rel)})
                     return
 
+                if route == "/api/actions/test-screen-ocr":
+                    res = test_windows_ocr_now()
+                    self._send_json(HTTPStatus.OK, res)
+                    return
+                if route == "/api/actions/add-visual-rule":
+                    game = _body_str(body, "game")
+                    ach_title = _body_str(body, "achievement_title")
+                    ach_key = _body_opt_str(body, "achievement_key") or ach_title
+                    raw_phrases = body.get("phrases")
+                    if isinstance(raw_phrases, str):
+                        phrases = [p.strip() for p in raw_phrases.split(",") if p.strip()]
+                    elif isinstance(raw_phrases, list):
+                        phrases = [str(p).strip() for p in raw_phrases if str(p).strip()]
+                    else:
+                        phrases = []
+                    raw_ctx = body.get("context_phrases")
+                    if isinstance(raw_ctx, str):
+                        ctx = [p.strip() for p in raw_ctx.split(",") if p.strip()]
+                    elif isinstance(raw_ctx, list):
+                        ctx = [str(p).strip() for p in raw_ctx if str(p).strip()]
+                    else:
+                        ctx = []
+                    zone = _body_opt_str(body, "zone") or "any"
+                    rule = add_custom_visual_rule(
+                        self.server.db_path.parent,
+                        game=game,
+                        achievement_key=ach_key,
+                        achievement_title=ach_title,
+                        phrases=phrases,
+                        zone=zone,
+                        context_phrases=ctx,
+                    )
+                    self._send_json(HTTPStatus.OK, {"ok": True, "rule": rule.to_dict()})
+                    return
+                if route == "/api/actions/remove-visual-rule":
+                    rid = _body_str(body, "rule_id")
+                    removed = remove_custom_visual_rule(self.server.db_path.parent, rid)
+                    self._send_json(HTTPStatus.OK, {"ok": True, "removed": removed, "rule_id": rid})
+                    return
                 if route == "/api/actions/restart-app":
                     cb = self.server.on_restart_requested
                     if cb is None:

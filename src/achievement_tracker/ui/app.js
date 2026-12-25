@@ -158,6 +158,7 @@ const state = {
     launch_mode: "app",
     discord_rpc_enabled: false,
     discord_app_id: "",
+    screen_watcher_enabled: false,
     ra_username: "",
     game_folders: [],
   },
@@ -3051,6 +3052,7 @@ function applyUserSettings(s, { applySort = false } = {}) {
   setChk("set-sound-enabled", state.settings.sound_enabled !== false);
   setChk("set-combine-playtime", state.settings.combine_platform_playtime !== false);
   setChk("set-discord-rpc-enabled", Boolean(state.settings.discord_rpc_enabled));
+  setChk("set-screen-watcher", Boolean(state.settings.screen_watcher_enabled));
   renderSavedGameFolders();
 }
 
@@ -3096,6 +3098,49 @@ async function loadUserSettings({ applySort = false } = {}) {
     applyUserSettings(data, { applySort });
   } catch {
     // Keep defaults if unavailable
+  }
+}
+
+async function loadVisualRules() {
+  const list = document.getElementById("visual-rules-list");
+  if (!list) return;
+  try {
+    const data = await getJson("/api/screen-watcher");
+    const rules = Array.isArray(data.rules) ? data.rules : [];
+    if (rules.length === 0) {
+      list.replaceChildren(el("p", "No visual triggers configured yet.", "small muted"));
+      return;
+    }
+    const rows = rules.map((r) => {
+      const box = el("div", null, "row-gap");
+      const phrasesTxt = (r.all_phrases || []).join(" + ");
+      const ctxTxt = (r.context_phrases || []).length ? ` (after: ${r.context_phrases.join(" / ")})` : "";
+      const tag = r.builtin ? "Built-in" : "Custom";
+      box.appendChild(el("span", tag, r.builtin ? "badge muted" : "badge src-game_connector"));
+      box.appendChild(
+        el("span", `${r.game} → ${r.achievement_title}: "${phrasesTxt}"${ctxTxt} [${r.zone}]`, "small")
+      );
+      if (!r.builtin) {
+        const del = el("button", "Remove", "btn btn-tiny");
+        del.type = "button";
+        del.addEventListener("click", async () => {
+          del.disabled = true;
+          try {
+            await postAction("/api/actions/remove-visual-rule", { rule_id: r.id });
+            showToast(`Removed visual trigger for "${r.achievement_title}".`, true);
+            await loadVisualRules();
+          } catch (err) {
+            del.disabled = false;
+            showToast(err.message, false);
+          }
+        });
+        box.appendChild(del);
+      }
+      return box;
+    });
+    list.replaceChildren(...rows);
+  } catch (_e) {
+    // Non-fatal
   }
 }
 
@@ -5028,6 +5073,52 @@ function wireEvents() {
       showToast(err.message, false);
     }
   });
+  const btnTestOcr = document.getElementById("btn-test-screen-ocr");
+  if (btnTestOcr) {
+    btnTestOcr.addEventListener("click", async () => {
+      const info = document.getElementById("screen-watcher-info");
+      btnTestOcr.disabled = true;
+      btnTestOcr.textContent = "Testing OCR...";
+      if (info) info.textContent = "Running 1-shot offline Windows OCR check in RAM...";
+      try {
+        const res = await postAction("/api/actions/test-screen-ocr", {});
+        const msg = res.ok
+          ? `Offline Windows OCR ready (${res.language}) — scanned in ${res.elapsed_ms} ms (${res.chars_detected} chars visible).`
+          : (res.error || "Windows OCR is unavailable.");
+        if (info) info.textContent = msg;
+        showToast(msg, Boolean(res.ok));
+      } catch (err) {
+        if (info) info.textContent = err.message;
+        showToast(err.message, false);
+      } finally {
+        btnTestOcr.disabled = false;
+        btnTestOcr.textContent = "Test Offline OCR";
+      }
+    });
+  }
+
+  const formAddVr = document.getElementById("form-add-visual-rule");
+  if (formAddVr) {
+    formAddVr.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      try {
+        const res = await postAction("/api/actions/add-visual-rule", {
+          game: String(fd.get("game") || "").trim(),
+          achievement_title: String(fd.get("achievement_title") || "").trim(),
+          phrases: String(fd.get("phrases") || "").trim(),
+          context_phrases: String(fd.get("context_phrases") || "").trim(),
+          zone: String(fd.get("zone") || "any").trim(),
+        });
+        e.target.reset();
+        showToast(`Added visual trigger for "${res.rule.achievement_title}".`, true);
+        await loadVisualRules();
+      } catch (err) {
+        showToast(err.message, false);
+      }
+    });
+  }
+
   const btnRestartApp = document.getElementById("btn-restart-app");
   if (btnRestartApp) {
     btnRestartApp.addEventListener("click", async () => {
@@ -5756,6 +5847,7 @@ function wireEvents() {
       combine_platform_playtime: Boolean(document.getElementById("set-combine-playtime").checked),
       discord_rpc_enabled: Boolean(document.getElementById("set-discord-rpc-enabled") && document.getElementById("set-discord-rpc-enabled").checked),
       discord_app_id: String((document.getElementById("set-discord-app-id") && document.getElementById("set-discord-app-id").value) || "").trim(),
+      screen_watcher_enabled: Boolean(document.getElementById("set-screen-watcher") && document.getElementById("set-screen-watcher").checked),
     };
     try {
       const res = await postAction("/api/actions/save-settings", payload);
@@ -6816,6 +6908,7 @@ loadUserSettings({ applySort: true }).then(() => {
 loadHoyolabZzzStatus();
 loadFriends();
 loadCustomSoundsStatus();
+loadVisualRules();
 const initialGame = new URLSearchParams(window.location.search).get("game");
 if (initialGame && /^\d+$/.test(initialGame)) {
   state.achGameFilter = initialGame;

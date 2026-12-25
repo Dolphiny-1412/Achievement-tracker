@@ -1196,6 +1196,17 @@
                 <label>Discord Application ID (optional — free from discord.com/developers/applications)
                   <input id="set-discord-app-id" name="discord_app_id" class="input" maxlength="20" placeholder="e.g. 1234567890123456789">
                 </label>
+                <label class="setting-toggle">
+                  <input type="checkbox" id="set-screen-watcher" name="screen_watcher_enabled">
+                  <span>
+                    <strong>Watch gameplay screen for popups &amp; milestones (Offline OCR · Beta)</strong>
+                    <span class="small muted setting-desc">Off by default. 100% offline in RAM via Windows OCR — zero screenshots saved, zero network calls, anti-cheat safe. Catches on-screen achievement popups &amp; visual milestone banners while playing.</span>
+                  </span>
+                </label>
+                <div class="btn-row">
+                  <button type="button" id="btn-test-screen-ocr" class="btn btn-tiny">Test Offline OCR</button>
+                  <span id="screen-watcher-info" class="small muted"></span>
+                </div>
                 <div class="stack sub-form">
                   <div class="btn-row">
                     <button type="button" id="btn-toggle-startup" class="btn">Start with Windows (System Tray)</button>
@@ -1211,6 +1222,32 @@
               <span id="settings-info" class="muted small"></span>
             </div>
           </form>
+
+          <details class="sub-form" id="visual-rules-details">
+            <summary class="small muted"><strong>Visual Milestone Triggers</strong> (built-in Nightreign / Print I Love U + add custom on-screen text rules)</summary>
+            <div class="stack sub-step">
+              <p class="small muted">When Screen Watcher is enabled, these triggers watch for specific on-screen text (like boss victory banners or secret screens) and unlock the matching achievement automatically.</p>
+              <form id="form-add-visual-rule" class="stack">
+                <div class="filters">
+                  <input id="vr-game" name="game" class="input" required placeholder="Game name (e.g. Print I Love U)">
+                  <input id="vr-title" name="achievement_title" class="input" required placeholder="Achievement title (e.g. Oxytocin)">
+                </div>
+                <div class="filters">
+                  <input id="vr-phrases" name="phrases" class="input" required placeholder="Text on screen to match (comma-separated, e.g. NIGHTLORD FELLED)">
+                  <input id="vr-context" name="context_phrases" class="input" placeholder="Optional boss/context seen earlier (e.g. GLADIUS, TRICEPHALOS)">
+                  <select id="vr-zone" name="zone" class="input compact-select" aria-label="Screen area to watch">
+                    <option value="any">Area: Any watched zone</option>
+                    <option value="center">Area: Center screen banner</option>
+                    <option value="bottom_right">Area: Bottom-right popup</option>
+                    <option value="top_right">Area: Top-right popup</option>
+                    <option value="top_center">Area: Top-center banner</option>
+                  </select>
+                  <button type="submit" class="btn primary small-btn">Add Trigger</button>
+                </div>
+              </form>
+              <div id="visual-rules-list" class="stack"></div>
+            </div>
+          </details>
         </section>
       </div>
     </main>

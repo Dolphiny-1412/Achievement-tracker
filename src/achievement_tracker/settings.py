@@ -53,6 +53,7 @@ class UserSettings:
     launch_mode: str = "app"
     discord_rpc_enabled: bool = False
     discord_app_id: str = ""
+    screen_watcher_enabled: bool = False
     ra_username: str = ""
     game_folders: tuple[str, ...] = ()
 
@@ -218,6 +219,7 @@ def _coerce_settings(updates: Mapping[str, Any], *, base: UserSettings) -> UserS
         launch_mode=launch_mode,
         discord_rpc_enabled=_bool_field("discord_rpc_enabled", base.discord_rpc_enabled),
         discord_app_id=discord_app_id,
+        screen_watcher_enabled=_bool_field("screen_watcher_enabled", base.screen_watcher_enabled),
         ra_username=ra_username,
         game_folders=game_folders,
     )
