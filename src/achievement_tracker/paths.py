@@ -76,3 +76,44 @@ def default_backups_dir(*, app_dir: Path | None = None) -> Path:
 
 def default_icons_dir(*, app_dir: Path | None = None) -> Path:
     return default_data_dir(app_dir=app_dir) / "cache" / "icons"
+
+
+def is_dev_checkout(app_dir: Path | None = None) -> bool:
+    """Return True when running from a source/development checkout (not frozen or portable)."""
+    if app_dir is None and getattr(sys, "frozen", False):
+        return False
+    root = app_dir if app_dir is not None else app_root()
+    if is_portable(root):
+        return False
+    return (root / "pyproject.toml").is_file()
+
+
+def migration_backups_dir(
+    *,
+    app_dir: Path | None = None,
+    override_dir: str | Path | None = None,
+) -> Path:
+    """Resolve the pre-migration backup destination (Decision B Option B1 + Decision G Option 1A).
+
+    Precedence (strictly deterministic; never targets the executable install dir
+    and never altered by ``$ACHIEVEMENT_TRACKER_DB``):
+    1. Explicit ``override_dir`` if provided.
+    2. Portable mode (``portable.flag`` present): ``<portable_root>/data/backups/``.
+    3. Development checkout (``pyproject.toml`` present, not frozen, not portable):
+       ``<project_root>/backups/``.
+    4. Installed mode: ``<installed_data_dir>/backups/``
+       (``%LOCALAPPDATA%\\AchievementTracker\\backups\\`` on Windows).
+    """
+    if override_dir is not None:
+        return Path(override_dir)
+    root = app_dir if app_dir is not None else app_root()
+    if is_portable(root):
+        return root / "data" / "backups"
+    if is_dev_checkout(root):
+        return root / "backups"
+    return installed_data_dir() / "backups"
+
+
+def local_device_id_path() -> Path:
+    """Host-local path for ``local_device_id.json`` (stays host-PC local even in Portable USB mode)."""
+    return installed_data_dir() / "local_device_id.json"
